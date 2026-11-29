@@ -7,8 +7,11 @@ name: test-weights
 # changes, then commit the artifact's file.
 #
 # Per-test times need libtest's unstable JSON output, so this workflow, and
-# only this one, sets RUSTC_BOOTSTRAP. It runs the same shards the ci workflow
-# runs, serially within each shard, under the same leftover check.
+# only this one, sets RUSTC_BOOTSTRAP. It deals the suite into six shards only
+# to measure in parallel, runs each serially, and runs it the way the ci
+# workflow does: under the same leftover check, with BAUDE_GIT_TEMPLATE_DIR set,
+# so fixture repositories are copied from templates as they are in CI and the
+# weights measure the suite CI actually runs.
 
 on:
   workflow_dispatch:
@@ -41,6 +44,10 @@ jobs:
         run: |
           # The leftover check keeps its own stdout for its verdict and sends the
           # suite's output to stderr, so the shard writes its events to a file.
+          # The template dir sits beside the suite TMPDIR, as in ci.yml, so the
+          # leftover check never counts a template as a fixture entry.
+          BAUDE_GIT_TEMPLATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/git-templates.XXXXXX")"
+          export BAUDE_GIT_TEMPLATE_DIR
           bash scripts/assert-no-test-leftovers.sh run "$(mktemp -d "${TMPDIR:-/tmp}/suite-tmp.XXXXXX")" -- \
             bash -c 'bash scripts/test-shard.sh "$1" 6 > "$2"' shard ${{ matrix.shard }} "$PWD/events.jsonl"
           jq -R -r 'fromjson? | select(.type == "test" and .event == "ok" and .exec_time != null) | "\(.exec_time)\t\(.name)"' events.jsonl > weights.part
