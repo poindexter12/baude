@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{anyhow, Result};
@@ -1248,6 +1248,9 @@ pub enum DefaultWorktreeOutcome {
 #[derive(Debug)]
 pub enum EnsureDefaultWorktreeError {
     PathCollision(PathBuf),
+    /// The default branch is checked out in a worktree another workspace
+    /// manages. See [`ManagedScope`].
+    HeldByOtherWorkspace(HeldBranch),
     CreateParent {
         path: PathBuf,
         source: std::io::Error,
@@ -1269,6 +1272,7 @@ impl fmt::Display for EnsureDefaultWorktreeError {
                 "managed worktree path collision at {}; the path is not registered by Git",
                 path.display()
             ),
+            Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
             Self::CreateParent { path, source } => {
                 write!(
                     f,
@@ -1301,10 +1305,14 @@ impl std::error::Error for EnsureDefaultWorktreeError {
 }
 
 /// Reuse or create the exact verified default checkout without changing the main checkout.
+///
+/// A linked worktree on the default branch that another workspace manages is
+/// refused, never reused: `scope` says which managed directories are not ours.
 pub fn ensure_default_worktree(
     snapshot: &RepositorySnapshot,
     default: &DefaultBranch,
     managed_path: &Path,
+    scope: &ManagedScope,
 ) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
     if let Some(main) = snapshot.worktrees.first() {
         if main.branch.as_deref() == Some(default.local_ref.as_str()) {
@@ -1317,6 +1325,9 @@ pub fn ensure_default_worktree(
         .skip(1)
         .find(|record| record.branch.as_deref() == Some(default.local_ref.as_str()))
     {
+        if let Some(held) = scope.held_elsewhere(&default.local_branch, &linked.path) {
+            return Err(EnsureDefaultWorktreeError::HeldByOtherWorkspace(held));
+        }
         return Ok(DefaultWorktreeOutcome::ExistingLinked(linked.clone()));
     }
     if managed_path.exists() {
@@ -1452,6 +1463,9 @@ pub enum BranchActivationError {
     DefaultUnavailable(DefaultBranchUnavailable),
     DefaultLocalRefMissing(String),
     PathCollision(PathBuf),
+    /// The branch is checked out in a worktree another workspace manages. See
+    /// [`ManagedScope`].
+    HeldByOtherWorkspace(HeldBranch),
     PathInspection {
         path: PathBuf,
         source: std::io::Error,
@@ -1493,6 +1507,7 @@ impl fmt::Display for BranchActivationError {
                 refs.join(", ")
             ),
             Self::DefaultUnavailable(error) => write!(f, "resolve repository default: {error}"),
+            Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
             Self::DefaultLocalRefMissing(reference) => write!(
                 f,
                 "verified default local ref {reference} is missing; reopen the repository primary first"
@@ -1805,21 +1820,23 @@ pub fn activate_branch(
     repository_child: &Path,
     literal: &str,
     managed_path: &Path,
+    scope: &ManagedScope,
 ) -> std::result::Result<BranchActivationOutcome, BranchActivationError> {
-    activate_branch_with_post_add_hook(repository_child, literal, managed_path, || {})
+    activate_branch_with_post_add_hook(repository_child, literal, managed_path, scope, || {})
 }
 
 fn activate_branch_with_post_add_hook(
     repository_child: &Path,
     literal: &str,
     managed_path: &Path,
+    scope: &ManagedScope,
     after_add: impl FnOnce(),
 ) -> std::result::Result<BranchActivationOutcome, BranchActivationError> {
     let snapshot =
         discover_repository(repository_child).map_err(BranchActivationError::Discovery)?;
     let activation = classify_branch(&snapshot, literal)?;
-    if let BranchActivation::Occupied { record, .. } = activation {
-        return Ok(BranchActivationOutcome::Reused(record));
+    if let BranchActivation::Occupied { name, record, .. } = activation {
+        return reuse_occupied(scope, &name, record);
     }
     require_unoccupied_candidate(&snapshot, managed_path)?;
     if let Some(parent) = managed_path.parent() {
@@ -1841,8 +1858,8 @@ fn activate_branch_with_post_add_hook(
         ));
     }
     let activation = classify_branch(&fresh, literal)?;
-    if let BranchActivation::Occupied { record, .. } = activation {
-        return Ok(BranchActivationOutcome::Reused(record));
+    if let BranchActivation::Occupied { name, record, .. } = activation {
+        return reuse_occupied(scope, &name, record);
     }
     require_unoccupied_candidate(&fresh, managed_path)?;
 
@@ -2061,6 +2078,116 @@ pub fn managed_branch_worktree_path(
         .join(&crate::workspace::active().name)
         .join(format!("repository-{repository_key}"))
         .join(format!("{label}-{checkout_key}"))
+}
+
+/// Reuse the worktree that already has the branch checked out, unless another
+/// workspace manages it.
+fn reuse_occupied(
+    scope: &ManagedScope,
+    branch: &str,
+    record: WorktreeRecord,
+) -> std::result::Result<BranchActivationOutcome, BranchActivationError> {
+    match scope.held_elsewhere(branch, &record.path) {
+        Some(held) => Err(BranchActivationError::HeldByOtherWorkspace(held)),
+        None => Ok(BranchActivationOutcome::Reused(record)),
+    }
+}
+
+/// Which managed worktree directories belong to this workspace.
+///
+/// Git keeps one worktree inventory per repository, and every baude workspace
+/// that adds the repository reads the same one, so a worktree another workspace
+/// created under `<managed root>/<that workspace>/` shows up here too. It is
+/// recorded in that workspace's state, and taking it into this one leaves a
+/// row that goes missing as soon as the other workspace removes it (#127).
+/// Git checks a branch out in at most one worktree, so a branch held there
+/// cannot be checked out here either: callers refuse rather than adopt.
+#[derive(Clone, Debug)]
+pub struct ManagedScope {
+    base: PathBuf,
+    workspace: String,
+}
+
+impl ManagedScope {
+    /// `base` is the managed root that holds one directory per workspace, and
+    /// `workspace` names this workspace's directory under it.
+    pub fn new(base: impl Into<PathBuf>, workspace: impl Into<String>) -> Self {
+        Self {
+            base: base.into(),
+            workspace: workspace.into(),
+        }
+    }
+
+    /// The scope of the active workspace under the managed root.
+    pub fn active() -> Self {
+        Self::new(worktrees_base(), crate::workspace::active().name.clone())
+    }
+
+    /// The other workspace whose managed directory holds `path`, if any. A
+    /// path outside the managed root, or in this workspace's directory, is
+    /// nobody else's. Both paths are compared as given and canonicalized,
+    /// because Git reports canonical paths and the root may sit under a
+    /// symlink such as macOS `/var`.
+    pub fn foreign_workspace(&self, path: &Path) -> Option<String> {
+        let bases = spellings(&self.base);
+        for candidate in spellings(path) {
+            for base in &bases {
+                let Ok(rest) = candidate.strip_prefix(base) else {
+                    continue;
+                };
+                return match rest.components().next() {
+                    Some(Component::Normal(name)) if name != self.workspace.as_str() => {
+                        Some(name.to_string_lossy().into_owned())
+                    }
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn held_elsewhere(&self, branch: &str, path: &Path) -> Option<HeldBranch> {
+        self.foreign_workspace(path).map(|workspace| HeldBranch {
+            branch: branch.to_owned(),
+            workspace,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+fn spellings(path: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![path.to_path_buf()];
+    if let Ok(canonical) = path.canonicalize() {
+        if canonical != path {
+            spellings.push(canonical);
+        }
+    }
+    spellings
+}
+
+/// A branch this workspace cannot check out because another workspace's
+/// managed worktree has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBranch {
+    pub branch: String,
+    pub workspace: String,
+    pub path: PathBuf,
+}
+
+impl fmt::Display for HeldBranch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "branch {} is checked out in workspace {}'s worktree {}; Git checks a branch out in \
+             only one worktree, so remove that worktree in workspace {} or check {} out in this \
+             repository's main checkout first",
+            self.branch,
+            self.workspace,
+            self.path.display(),
+            self.workspace,
+            self.branch
+        )
+    }
 }
 
 /// A repo named for cloning: where it lives and the URL to clone with.
@@ -3710,13 +3837,19 @@ mod tests {
         removal_status_arguments, remove_verified_worktree,
         remove_verified_worktree_with_post_remove_hook, resolve_default_branch,
         verified_remove_arguments, BranchActivation, BranchActivationError,
-        BranchActivationOutcome, DefaultBranchUnavailable, DefaultWorktreeOutcome, InspectionError,
-        ReconciliationUnavailable, RemovalBlocker, RemovalPostconditionFailure, RemovalSafety,
-        RemoveVerifiedError, RepositoryDiscoveryError,
+        BranchActivationOutcome, DefaultBranchUnavailable, DefaultWorktreeOutcome,
+        EnsureDefaultWorktreeError, InspectionError, ManagedScope, ReconciliationUnavailable,
+        RemovalBlocker, RemovalPostconditionFailure, RemovalSafety, RemoveVerifiedError,
+        RepositoryDiscoveryError,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    /// A scope no fixture path sits under, for tests about something else.
+    fn unscoped() -> ManagedScope {
+        ManagedScope::new("/nonexistent/baude-managed-root", "test")
+    }
 
     struct GitFixture {
         root: crate::testing::FixtureRoot,
@@ -4283,6 +4416,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn foreign_workspace_names_only_another_workspaces_directory() {
+        let fixture = GitFixture::new();
+        let base = fixture.root.join("managed");
+        std::fs::create_dir_all(base.join("smoke/repository-1/primary-3")).unwrap();
+        std::fs::create_dir_all(base.join("claude/repository-1/primary-1")).unwrap();
+        let scope = ManagedScope::new(&base, "claude");
+
+        assert_eq!(
+            scope.foreign_workspace(&base.join("smoke/repository-1/primary-3")),
+            Some("smoke".into())
+        );
+        // Git reports the canonical spelling; the root may not be canonical.
+        assert_eq!(
+            scope.foreign_workspace(
+                &base
+                    .join("smoke/repository-1/primary-3")
+                    .canonicalize()
+                    .unwrap()
+            ),
+            Some("smoke".into())
+        );
+        assert_eq!(
+            scope.foreign_workspace(&base.join("claude/repository-1/primary-1")),
+            None
+        );
+        assert_eq!(scope.foreign_workspace(&base), None);
+        assert_eq!(
+            scope.foreign_workspace(&fixture.root.join("elsewhere")),
+            None
+        );
+        // A workspace whose name only starts like ours is still another one.
+        assert_eq!(
+            scope.foreign_workspace(&base.join("claude-smoke/repository-1")),
+            Some("claude-smoke".into())
+        );
+    }
+
     mod default_worktree {
         use super::*;
 
@@ -4294,7 +4465,7 @@ mod tests {
             let snapshot = discover_repository(&main).unwrap();
             let default = resolve_default_branch(&snapshot).unwrap();
             assert!(matches!(
-                ensure_default_worktree(&snapshot, &default, &fixture.root.join("unused"))
+                ensure_default_worktree(&snapshot, &default, &fixture.root.join("unused"), &unscoped())
                     .unwrap(),
                 DefaultWorktreeOutcome::Main(record) if record.path == main.canonicalize().unwrap()
             ));
@@ -4305,10 +4476,47 @@ mod tests {
             let snapshot = discover_repository(&linked_repo).unwrap();
             let default = resolve_default_branch(&snapshot).unwrap();
             assert!(matches!(
-                ensure_default_worktree(&snapshot, &default, &fixture.root.join("also unused"))
+                ensure_default_worktree(&snapshot, &default, &fixture.root.join("also unused"), &unscoped())
                     .unwrap(),
                 DefaultWorktreeOutcome::ExistingLinked(record)
                     if record.path == linked.canonicalize().unwrap()
+            ));
+        }
+
+        /// #127: another workspace added the same repository and its managed
+        /// default worktree holds the branch. Git's inventory is shared, so this
+        /// workspace sees it, and must refuse it rather than record it as its own.
+        #[test]
+        fn refuses_a_default_held_by_another_workspaces_managed_worktree() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("held default");
+            fixture.remote_head(&repo, "origin", "trunk");
+            let held =
+                fixture.linked_worktree(&repo, "managed/smoke/repository-1/primary-3", "trunk");
+            let snapshot = discover_repository(&repo).unwrap();
+            let default = resolve_default_branch(&snapshot).unwrap();
+            let before = snapshot.worktrees.len();
+            let managed = fixture.root.join("managed/claude/repository-1/primary-1");
+            let scope = ManagedScope::new(fixture.root.join("managed"), "claude");
+
+            let error = ensure_default_worktree(&snapshot, &default, &managed, &scope).unwrap_err();
+            let EnsureDefaultWorktreeError::HeldByOtherWorkspace(found) = &error else {
+                panic!("expected a refusal naming the other workspace, got {error:?}");
+            };
+            assert_eq!(found.workspace, "smoke");
+            assert_eq!(found.branch, "trunk");
+            assert_eq!(found.path, held.canonicalize().unwrap());
+            let message = error.to_string();
+            assert!(message.contains("workspace smoke"), "{message}");
+            assert!(!managed.exists());
+            assert_eq!(discover_repository(&repo).unwrap().worktrees.len(), before);
+
+            // The workspace that owns the worktree still reuses it.
+            let own = ManagedScope::new(fixture.root.join("managed"), "smoke");
+            assert!(matches!(
+                ensure_default_worktree(&snapshot, &default, &managed, &own).unwrap(),
+                DefaultWorktreeOutcome::ExistingLinked(record)
+                    if record.path == held.canonicalize().unwrap()
             ));
         }
 
@@ -4333,7 +4541,8 @@ mod tests {
             let snapshot = discover_repository(&repo).unwrap();
             let default = resolve_default_branch(&snapshot).unwrap();
             let managed = fixture.root.join("managed/default");
-            let outcome = ensure_default_worktree(&snapshot, &default, &managed).unwrap();
+            let outcome =
+                ensure_default_worktree(&snapshot, &default, &managed, &unscoped()).unwrap();
             assert!(matches!(
                 outcome,
                 DefaultWorktreeOutcome::CreatedManaged(record)
@@ -4375,7 +4584,8 @@ mod tests {
             let default = resolve_default_branch(&snapshot).unwrap();
             let managed = fixture.root.join("remote-created");
 
-            let outcome = ensure_default_worktree(&snapshot, &default, &managed).unwrap();
+            let outcome =
+                ensure_default_worktree(&snapshot, &default, &managed, &unscoped()).unwrap();
             assert!(matches!(outcome, DefaultWorktreeOutcome::CreatedManaged(_)));
             git_ok(
                 &repo,
@@ -4398,7 +4608,7 @@ mod tests {
             let snapshot = discover_repository(&repo).unwrap();
             let default = resolve_default_branch(&snapshot).unwrap();
 
-            let error = ensure_default_worktree(&snapshot, &default, &collision)
+            let error = ensure_default_worktree(&snapshot, &default, &collision, &unscoped())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("collision"));
@@ -5099,7 +5309,8 @@ mod tests {
                 assert_ne!(default_oid, child_oid);
 
                 let managed = fixture.root.join("managed/new literal");
-                let outcome = activate_branch(&child, "feature/literal", &managed).unwrap();
+                let outcome =
+                    activate_branch(&child, "feature/literal", &managed, &unscoped()).unwrap();
                 assert!(matches!(
                     outcome,
                     BranchActivationOutcome::CreatedManaged(_)
@@ -5128,7 +5339,7 @@ mod tests {
                 );
 
                 let managed = fixture.root.join("managed/existing");
-                let outcome = activate_branch(&repo, "existing", &managed).unwrap();
+                let outcome = activate_branch(&repo, "existing", &managed, &unscoped()).unwrap();
                 assert!(matches!(
                     outcome,
                     BranchActivationOutcome::ActivatedManaged(_)
@@ -5150,6 +5361,31 @@ mod tests {
             }
 
             #[test]
+            fn occupied_branch_in_another_workspaces_worktree_is_refused() {
+                let fixture = GitFixture::new();
+                let repo = fixture.repo("held branch");
+                let held = fixture.linked_worktree(
+                    &repo,
+                    "managed/smoke/repository-1/feature-4",
+                    "feature",
+                );
+                let managed = fixture.root.join("managed/claude/repository-1/feature-2");
+                let scope = ManagedScope::new(fixture.root.join("managed"), "claude");
+
+                let error = activate_branch(&repo, "feature", &managed, &scope).unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        BranchActivationError::HeldByOtherWorkspace(found)
+                            if found.workspace == "smoke"
+                                && found.path == held.canonicalize().unwrap()
+                    ),
+                    "{error:?}"
+                );
+                assert!(!managed.exists());
+            }
+
+            #[test]
             fn occupied_branch_reuses_inventory_record_without_second_add() {
                 let fixture = GitFixture::new();
                 let repo = fixture.repo("occupied");
@@ -5161,9 +5397,13 @@ mod tests {
                     BranchActivation::Occupied { ref record, .. }
                         if record.path == external.canonicalize().unwrap()
                 ));
-                let outcome =
-                    activate_branch(&repo, "occupied", &fixture.root.join("must-not-be-created"))
-                        .unwrap();
+                let outcome = activate_branch(
+                    &repo,
+                    "occupied",
+                    &fixture.root.join("must-not-be-created"),
+                    &unscoped(),
+                )
+                .unwrap();
                 assert!(matches!(
                     outcome,
                     BranchActivationOutcome::Reused(record)
@@ -5250,14 +5490,19 @@ mod tests {
                 let managed = fixture.root.join("post-add-managed");
                 let hook_path = managed.clone();
 
-                let error =
-                    activate_branch_with_post_add_hook(&repo, "post-add-failure", &managed, || {
+                let error = activate_branch_with_post_add_hook(
+                    &repo,
+                    "post-add-failure",
+                    &managed,
+                    &unscoped(),
+                    || {
                         git_ok(
                             &hook_path,
                             &[OsStr::new("checkout"), OsStr::new("--detach")],
                         );
-                    })
-                    .unwrap_err();
+                    },
+                )
+                .unwrap_err();
 
                 assert!(
                     matches!(error, BranchActivationError::Verification(_)),
@@ -5294,6 +5539,7 @@ mod tests {
                     &repo,
                     "post-add-stranded",
                     &managed,
+                    &unscoped(),
                     || {
                         std::fs::write(hook_path.join("untracked"), b"retain me\n").unwrap();
                         git_ok(
@@ -5361,7 +5607,8 @@ mod tests {
                         2 => std::os::unix::fs::symlink(&repo, &candidate).unwrap(),
                         _ => continue,
                     }
-                    let error = activate_branch(&repo, "existing", &candidate).unwrap_err();
+                    let error =
+                        activate_branch(&repo, "existing", &candidate, &unscoped()).unwrap_err();
                     assert!(
                         matches!(error, BranchActivationError::PathCollision(path) if path == candidate)
                     );
@@ -5394,7 +5641,7 @@ mod tests {
                     .iter()
                     .any(|record| record.path == registered));
                 assert!(matches!(
-                    activate_branch(&repo, "existing", &registered),
+                    activate_branch(&repo, "existing", &registered, &unscoped()),
                     Err(BranchActivationError::PathCollision(path)) if path == registered
                 ));
             }
