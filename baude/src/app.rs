@@ -2658,7 +2658,12 @@ impl App {
             .physical_key(repository_key)
             .ok_or_else(|| anyhow::anyhow!("Repository key not found in state"))?;
         let managed_path = git::managed_default_worktree_path(physical_key, checkout_key.get());
-        let outcome = git::ensure_default_worktree(&snapshot, &default, &managed_path)?;
+        let outcome = git::ensure_default_worktree(
+            &snapshot,
+            &default,
+            &managed_path,
+            &git::ManagedScope::active(),
+        )?;
         let (record, managed_by_baude) = match outcome {
             git::DefaultWorktreeOutcome::Main(record)
             | git::DefaultWorktreeOutcome::ExistingLinked(record) => (record, false),
@@ -2737,8 +2742,14 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| snapshot.main_worktree.display().to_string());
+        // Another workspace's managed worktrees are in Git's inventory too, but
+        // they belong to that workspace's state, never to this one (#127).
+        let scope = git::ManagedScope::active();
         for record in &snapshot.worktrees {
             if record.bare || record.detached || record.locked || record.prunable {
+                continue;
+            }
+            if scope.foreign_workspace(&record.path).is_some() {
                 continue;
             }
             let Some(branch_ref) = record.branch.as_deref() else {
@@ -10491,6 +10502,145 @@ mod tests {
         assert!(restarted.message.is_none(), "got: {:?}", restarted.message);
         restarted.repository_state.validate().unwrap();
         kill_all_and_reap(&mut restarted);
+    }
+
+    /// The managed root every workspace's directory sits under, as this
+    /// fixture's redirect resolves it.
+    fn managed_root() -> PathBuf {
+        let allocated = baude_core::git::managed_default_worktree_path("1", 1);
+        allocated.ancestors().nth(3).unwrap().to_path_buf()
+    }
+
+    /// #127, in the shape it happened: a second workspace adds the same cloned
+    /// repository while its main checkout is off the default branch, so that
+    /// workspace creates a managed default worktree on `main`. Git's inventory is
+    /// shared, so this workspace then sees `main` checked out there. It must refuse
+    /// the repository, naming the workspace, and keep no row pointing into it.
+    #[test]
+    fn admit_repository_refuses_a_default_held_by_another_workspace() {
+        let fixture = admission_repo_cloned("held-default");
+        let repo = fixture.path().to_path_buf();
+        let root = repo.parent().unwrap().to_path_buf();
+        git(&repo, &["switch", "-c", "feature/work"]);
+
+        let smoke_dir = managed_root().join("smoke");
+        {
+            let _smoke = baude_core::workspace::override_for_test(
+                &baude_core::persist::Config {
+                    workspace: Some("smoke".into()),
+                    ..baude_core::persist::Config::default()
+                },
+                None,
+            );
+            let smoke_state = root.join("smoke-state");
+            std::fs::create_dir_all(&smoke_state).unwrap();
+            let mut smoke = App::new(repo.clone());
+            smoke.remote = None;
+            smoke.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            smoke.persistence_root_for_test = Some(smoke_state);
+            smoke
+                .admit_repository(&repo)
+                .unwrap()
+                .expect("smoke runtime");
+            let held = smoke
+                .repository_state
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
+                .expect("smoke primary default")
+                .session
+                .cwd
+                .to_path_buf();
+            assert!(
+                held.starts_with(smoke_dir.canonicalize().unwrap()),
+                "smoke must create its default under its own directory: {}",
+                held.display()
+            );
+            kill_all_and_reap(&mut smoke);
+        }
+
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let mut app = App::new(repo.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root);
+        let error = app
+            .admit_repository(&repo)
+            .expect_err("a default held by another workspace is refused")
+            .to_string();
+        assert!(error.contains("workspace smoke"), "{error}");
+        let smoke_canonical = smoke_dir.canonicalize().unwrap();
+        assert!(
+            app.repository_state
+                .checkouts
+                .iter()
+                .all(|checkout| !checkout
+                    .observed_path
+                    .to_path_buf()
+                    .starts_with(&smoke_canonical)),
+            "no row may point into another workspace: {:?}",
+            app.repository_state.checkouts
+        );
+        kill_all_and_reap(&mut app);
+    }
+
+    /// The admission sweep skips another workspace's managed worktrees, so a
+    /// branch worktree that workspace created never becomes a row here.
+    #[test]
+    fn admission_sweep_skips_another_workspaces_managed_worktrees() {
+        let fixture = admission_repo_cloned("foreign-sweep");
+        let repo = fixture.path().to_path_buf();
+        let root = repo.parent().unwrap().to_path_buf();
+        let foreign = managed_root().join("smoke/repository-1/feature-4");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/smoke",
+                foreign.to_str().unwrap(),
+            ],
+        );
+        let own_linked = root.join("wt-own");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/own",
+                own_linked.to_str().unwrap(),
+            ],
+        );
+
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let mut app = App::new(repo.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root);
+        app.admit_repository(&repo)
+            .unwrap()
+            .expect("initial runtime");
+
+        let paths: Vec<PathBuf> = app
+            .repository_state
+            .checkouts
+            .iter()
+            .map(|checkout| checkout.observed_path.to_path_buf())
+            .collect();
+        assert!(
+            paths.contains(&own_linked.canonicalize().unwrap()),
+            "the user's own worktree is still admitted: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&foreign.canonicalize().unwrap()),
+            "another workspace's managed worktree is not admitted: {paths:?}"
+        );
+        kill_all_and_reap(&mut app);
     }
 
     #[test]

@@ -2503,6 +2503,7 @@ fn execute_activation_with_post_git_hook(
         repository_child,
         &prepared.request.branch,
         &prepared.request.managed_path,
+        &git::ManagedScope::active(),
     ) {
         Ok(outcome) => outcome,
         Err(error @ BranchActivationError::PostAddCompensationFailed { .. }) => {
