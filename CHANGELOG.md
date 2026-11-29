@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.6](https://github.com/poindexter12/baude/compare/v2.8.5...v2.8.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* refuse another workspace's managed worktrees instead of adopting them ([#149](https://github.com/poindexter12/baude/issues/149)) ([7920bc5](https://github.com/poindexter12/baude/commit/7920bc514a7d8b748956b01a66864bcef03aa62a)), closes [#127](https://github.com/poindexter12/baude/issues/127)
+
 ## [2.8.5](https://github.com/poindexter12/baude/compare/v2.8.4...v2.8.5) (2026-11-25)
 
 
