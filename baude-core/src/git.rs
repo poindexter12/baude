@@ -5937,6 +5937,466 @@ mod tests {
             );
         }
 
+        /// What one remote looks like in a precedence row.
+        struct RemoteSetup {
+            /// `Some(head)`: a real bare repository whose HEAD names `head`;
+            /// `None`: a configured remote whose URL does not exist.
+            live: Option<&'static str>,
+            recorded: Recorded,
+            /// Branches with a local `refs/remotes/<remote>/<branch>`: fetched
+            /// from a live remote, written directly for an unreachable one.
+            tracking: &'static [&'static str],
+        }
+
+        /// What `refs/remotes/<remote>/HEAD` is recorded as.
+        enum Recorded {
+            Nothing,
+            Verified(&'static str),
+            Dangling,
+            Malformed,
+        }
+
+        /// One contact's expected outcome.
+        #[derive(Debug)]
+        enum Expect {
+            Default {
+                remote: &'static str,
+                branch: &'static str,
+                source: Kind,
+                /// Remote HEADs the online apply must change, with their new
+                /// target. Every other remote HEAD must be byte-identical.
+                writes: &'static [(&'static str, &'static str)],
+            },
+            Malformed(&'static str),
+            Dangling(&'static str),
+            Unfetched(&'static str, &'static str),
+        }
+
+        #[derive(Debug)]
+        enum Kind {
+            Recorded,
+            Remote,
+            Corrected(&'static str),
+            KeptRecorded,
+            Fallback { recorded: bool },
+        }
+
+        impl Kind {
+            fn matches(&self, source: &DefaultBranchSource) -> bool {
+                match (self, source) {
+                    (Kind::Recorded, DefaultBranchSource::Recorded)
+                    | (Kind::Remote, DefaultBranchSource::Remote)
+                    | (Kind::KeptRecorded, DefaultBranchSource::KeptRecorded { .. }) => true,
+                    (Kind::Corrected(expected), DefaultBranchSource::Corrected { from }) => {
+                        from == expected
+                    }
+                    (
+                        Kind::Fallback { recorded: expected },
+                        DefaultBranchSource::NameFallback { recorded, .. },
+                    ) => recorded == expected,
+                    _ => false,
+                }
+            }
+        }
+
+        struct PrecedenceRow {
+            name: &'static str,
+            upstream: RemoteSetup,
+            origin: RemoteSetup,
+            online: Expect,
+            offline: Expect,
+        }
+
+        const PRECEDENCE_REMOTES: [&str; 2] = ["upstream", "origin"];
+
+        /// One remote of a row, built into `repo`. A live remote gets a fresh
+        /// bare repository holding every branch the row names for it, and only
+        /// the `tracking` ones are fetched, with `followRemoteHEAD=never` so
+        /// the fetch never records a HEAD on git 2.48 and later.
+        fn build_remote(repo: &Path, bare_dir: &Path, remote: &str, setup: &RemoteSetup) {
+            let url = bare_dir.join(format!("{remote}.git"));
+            let url_text = url.to_str().unwrap();
+            if let Some(head) = setup.live {
+                std::fs::create_dir_all(&url).unwrap();
+                git_run(&url, &["init", "--bare", "-q", "-b", head]);
+                let mut branches: Vec<&str> = setup.tracking.to_vec();
+                branches.push(head);
+                for branch in branches {
+                    let target = format!("HEAD:refs/heads/{branch}");
+                    git_run(repo, &["push", "-q", url_text, &target]);
+                }
+            }
+            git_run(repo, &["remote", "add", remote, url_text]);
+            for branch in setup.tracking {
+                let tracking = format!("refs/remotes/{remote}/{branch}");
+                if setup.live.is_some() {
+                    let follow = format!("remote.{remote}.followRemoteHEAD=never");
+                    let refspec = format!("+refs/heads/{branch}:{tracking}");
+                    git_run(repo, &["-c", &follow, "fetch", "-q", remote, &refspec]);
+                } else {
+                    git_run(repo, &["update-ref", &tracking, "HEAD"]);
+                }
+            }
+            let head = format!("refs/remotes/{remote}/HEAD");
+            let target = match setup.recorded {
+                Recorded::Nothing => None,
+                Recorded::Verified(branch) => Some(format!("refs/remotes/{remote}/{branch}")),
+                Recorded::Dangling => Some(format!("refs/remotes/{remote}/gone")),
+                Recorded::Malformed => Some("refs/heads/topic".to_owned()),
+            };
+            if let Some(target) = target {
+                git_run(repo, &["symbolic-ref", &head, &target]);
+            }
+        }
+
+        /// A fresh repository for one row and one contact, in its own fixture
+        /// directory, whose main branch's upstream remote is `upstream`.
+        fn build_row(fixture: &GitFixture, row: &PrecedenceRow, contact: &str) -> PathBuf {
+            let dir = format!("{}-{contact}", row.name);
+            let repo = fixture.repo(format!("{dir}/repo"));
+            let bare_dir = fixture.root.join(format!("{dir}/remotes"));
+            build_remote(&repo, &bare_dir, "upstream", &row.upstream);
+            build_remote(&repo, &bare_dir, "origin", &row.origin);
+            fixture.set_main_upstream_remote(&repo, "upstream");
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &[
+                        "for-each-ref",
+                        "--format=%(upstream:remotename)",
+                        "refs/heads/topic"
+                    ]
+                ),
+                (Some(0), "upstream".to_owned()),
+                "{}: the main branch's upstream remote must be upstream",
+                row.name
+            );
+            for (remote, setup) in [("upstream", &row.upstream), ("origin", &row.origin)] {
+                if setup.live.is_none() {
+                    assert_ne!(
+                        git_read(&repo, &["ls-remote", remote]).0,
+                        Some(0),
+                        "{}: {remote} must be unreachable",
+                        row.name
+                    );
+                }
+            }
+            repo
+        }
+
+        /// The immediate state of every remote HEAD, read without following
+        /// it: the first link of a symref (dangling or not), else a direct
+        /// ref's line, else nothing.
+        fn remote_heads(repo: &Path) -> Vec<(Option<i32>, String, String)> {
+            PRECEDENCE_REMOTES
+                .iter()
+                .map(|remote| {
+                    let head = format!("refs/remotes/{remote}/HEAD");
+                    let (status, symbolic) =
+                        git_read(repo, &["symbolic-ref", "-q", "--no-recurse", &head]);
+                    let (_, direct) = git_read(
+                        repo,
+                        &["for-each-ref", "--format=%(refname) %(objectname)", &head],
+                    );
+                    (status, symbolic, direct)
+                })
+                .collect()
+        }
+
+        /// Check one contact's result against its expectation, including which
+        /// remote HEADs changed between `before` and `after`.
+        fn check_expect(
+            row: &str,
+            contact: &str,
+            expect: &Expect,
+            result: &Result<DefaultBranch, DefaultBranchUnavailable>,
+            before: &[(Option<i32>, String, String)],
+            after: &[(Option<i32>, String, String)],
+        ) {
+            let label = format!("{row} {contact}");
+            let mut writes: &[(&str, &str)] = &[];
+            match expect {
+                Expect::Default {
+                    remote,
+                    branch,
+                    source,
+                    writes: expected_writes,
+                } => {
+                    let default = result
+                        .as_ref()
+                        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                    assert_eq!(default.remote, *remote, "{label}");
+                    assert_eq!(default.local_branch, *branch, "{label}");
+                    assert_eq!(
+                        default.remote_ref,
+                        format!("refs/remotes/{remote}/{branch}"),
+                        "{label}"
+                    );
+                    assert!(
+                        source.matches(&default.source),
+                        "{label}: expected {source:?}, got {:?}",
+                        default.source
+                    );
+                    if contact == "online" {
+                        writes = expected_writes;
+                    }
+                }
+                Expect::Malformed(remote) => assert!(
+                    matches!(
+                        result,
+                        Err(DefaultBranchUnavailable::MalformedTarget { remote: got, .. })
+                            if got == remote
+                    ),
+                    "{label}: {result:?}"
+                ),
+                Expect::Dangling(remote) => assert!(
+                    matches!(
+                        result,
+                        Err(DefaultBranchUnavailable::DanglingTarget { remote: got, .. })
+                            if got == remote
+                    ),
+                    "{label}: {result:?}"
+                ),
+                Expect::Unfetched(remote, branch) => assert!(
+                    matches!(
+                        result,
+                        Err(DefaultBranchUnavailable::UnfetchedRemoteDefault {
+                            remote: got_remote,
+                            branch: got_branch,
+                        }) if got_remote == remote && got_branch == branch
+                    ),
+                    "{label}: {result:?}"
+                ),
+            }
+            for (index, remote) in PRECEDENCE_REMOTES.iter().enumerate() {
+                match writes.iter().find(|(written, _)| written == remote) {
+                    Some((_, branch)) => assert_eq!(
+                        (after[index].0, after[index].1.as_str()),
+                        (Some(0), format!("refs/remotes/{remote}/{branch}").as_str()),
+                        "{label}: {remote}/HEAD must now name {branch}"
+                    ),
+                    None => assert_eq!(
+                        after[index], before[index],
+                        "{label}: {remote}/HEAD must be unchanged"
+                    ),
+                }
+            }
+        }
+
+        /// The two-tier precedence contract ratified in 23-01-PLAN.md
+        /// `<interfaces>`: evidence remote by remote, the main branch's
+        /// upstream remote before origin, the first remote with evidence
+        /// deciding (its own answer when asked, else its verified recorded
+        /// HEAD); only then `<remote>/main` then `<remote>/master`, remote by
+        /// remote. Each row is built twice, once per contact, so an online
+        /// apply can never change the evidence the offline expectation reads.
+        #[test]
+        fn default_branch_precedence_follows_the_contract_table() {
+            use Recorded::{Dangling, Malformed, Nothing, Verified};
+            let unreachable = |recorded: Recorded, tracking: &'static [&'static str]| RemoteSetup {
+                live: None,
+                recorded,
+                tracking,
+            };
+            let rows = [
+                PrecedenceRow {
+                    name: "P1 upstream live vs origin recorded",
+                    upstream: RemoteSetup {
+                        live: Some("trunk"),
+                        recorded: Nothing,
+                        tracking: &["trunk"],
+                    },
+                    origin: unreachable(Verified("main"), &["main"]),
+                    online: Expect::Default {
+                        remote: "upstream",
+                        branch: "trunk",
+                        source: Kind::Remote,
+                        writes: &[("upstream", "trunk")],
+                    },
+                    offline: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Recorded,
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P2 upstream malformed and silent vs origin recorded",
+                    upstream: unreachable(Malformed, &[]),
+                    origin: unreachable(Verified("main"), &["main"]),
+                    // Refuses online: no convergence step.
+                    online: Expect::Malformed("upstream"),
+                    offline: Expect::Malformed("upstream"),
+                },
+                PrecedenceRow {
+                    name: "P3 upstream live corrects its malformed HEAD vs origin recorded",
+                    upstream: RemoteSetup {
+                        live: Some("trunk"),
+                        recorded: Malformed,
+                        tracking: &["trunk"],
+                    },
+                    origin: unreachable(Verified("main"), &["main"]),
+                    online: Expect::Default {
+                        remote: "upstream",
+                        branch: "trunk",
+                        source: Kind::Corrected("refs/heads/topic"),
+                        writes: &[("upstream", "trunk")],
+                    },
+                    offline: Expect::Malformed("upstream"),
+                },
+                PrecedenceRow {
+                    name: "P4 upstream dangling and silent vs origin recorded",
+                    upstream: unreachable(Dangling, &[]),
+                    origin: unreachable(Verified("main"), &["main"]),
+                    online: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::KeptRecorded,
+                        writes: &[],
+                    },
+                    offline: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Recorded,
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P5 upstream silent with nothing vs origin live",
+                    upstream: unreachable(Nothing, &[]),
+                    origin: RemoteSetup {
+                        live: Some("main"),
+                        recorded: Nothing,
+                        tracking: &["main"],
+                    },
+                    online: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Remote,
+                        writes: &[("origin", "main")],
+                    },
+                    offline: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Fallback { recorded: false },
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P6 upstream recorded and silent vs origin live",
+                    upstream: unreachable(Verified("trunk"), &["trunk"]),
+                    origin: RemoteSetup {
+                        live: Some("main"),
+                        recorded: Nothing,
+                        tracking: &["main"],
+                    },
+                    online: Expect::Default {
+                        remote: "upstream",
+                        branch: "trunk",
+                        source: Kind::KeptRecorded,
+                        writes: &[],
+                    },
+                    offline: Expect::Default {
+                        remote: "upstream",
+                        branch: "trunk",
+                        source: Kind::Recorded,
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P7 upstream master vs origin main by name",
+                    upstream: unreachable(Nothing, &["master"]),
+                    origin: unreachable(Nothing, &["main"]),
+                    online: Expect::Default {
+                        remote: "upstream",
+                        branch: "master",
+                        source: Kind::Fallback { recorded: true },
+                        writes: &[("upstream", "master")],
+                    },
+                    offline: Expect::Default {
+                        remote: "upstream",
+                        branch: "master",
+                        source: Kind::Fallback { recorded: false },
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P8 upstream answers an unfetched branch vs origin recorded",
+                    upstream: RemoteSetup {
+                        live: Some("moved"),
+                        recorded: Nothing,
+                        tracking: &[],
+                    },
+                    origin: unreachable(Verified("main"), &["main"]),
+                    // Refuses online: no convergence step.
+                    online: Expect::Unfetched("upstream", "moved"),
+                    offline: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Recorded,
+                        writes: &[],
+                    },
+                },
+                PrecedenceRow {
+                    name: "P9 upstream dangling vs origin main by name",
+                    upstream: unreachable(Dangling, &[]),
+                    origin: unreachable(Nothing, &["main"]),
+                    // Refuses online: no convergence step.
+                    online: Expect::Dangling("upstream"),
+                    offline: Expect::Dangling("upstream"),
+                },
+                PrecedenceRow {
+                    name: "P10 upstream main by name vs origin recorded",
+                    upstream: unreachable(Nothing, &["main"]),
+                    origin: unreachable(Verified("main"), &["main"]),
+                    online: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::KeptRecorded,
+                        writes: &[],
+                    },
+                    offline: Expect::Default {
+                        remote: "origin",
+                        branch: "main",
+                        source: Kind::Recorded,
+                        writes: &[],
+                    },
+                },
+            ];
+            assert_eq!(rows.len(), 10);
+
+            let fixture = GitFixture::new();
+            for row in &rows {
+                let offline_repo = build_row(&fixture, row, "offline");
+                let before = remote_heads(&offline_repo);
+                let offline = resolve_default_branch(&discover_repository(&offline_repo).unwrap());
+                let after = remote_heads(&offline_repo);
+                check_expect(row.name, "offline", &row.offline, &offline, &before, &after);
+                assert_eq!(before, after, "{}: offline writes nothing", row.name);
+
+                let online_repo = build_row(&fixture, row, "online");
+                assert_ne!(online_repo, offline_repo);
+                let before = remote_heads(&online_repo);
+                let online = ask_and_apply(&discover_repository(&online_repo).unwrap(), BOUND);
+                let after = remote_heads(&online_repo);
+                check_expect(row.name, "online", &row.online, &online, &before, &after);
+
+                // Convergence: what online recorded, offline reads back.
+                if let Ok(online) = &online {
+                    let again = resolve_default_branch(&discover_repository(&online_repo).unwrap())
+                        .unwrap_or_else(|error| {
+                            panic!("{}: offline after online: {error:?}", row.name)
+                        });
+                    assert_eq!(
+                        (again.remote.as_str(), again.local_branch.as_str()),
+                        (online.remote.as_str(), online.local_branch.as_str()),
+                        "{}: offline after online must converge",
+                        row.name
+                    );
+                }
+            }
+        }
+
         const BOUND: Duration = Duration::from_secs(8);
 
         /// `git fetch <remote>` that never writes `refs/remotes/<remote>/HEAD`:
