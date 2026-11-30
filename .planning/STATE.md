@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.8
-status: Awaiting next milestone
-stopped_at: Milestone v2.8 completed and archived; next is /gsd-new-milestone
-last_updated: "2026-11-18T02:16:40.361Z"
-last_activity: 2026-11-17
-last_activity_desc: Milestone v2.8 completed and archived
-state_head: 3d112618ddfd8035b09be2313dc4c0fa8b5688ce
+milestone: v3.0
+milestone_name: Default Branch Fidelity
+status: planning
+last_updated: "2026-11-30T00:12:51.901Z"
+last_activity: 2026-11-29
 progress:
-  total_phases: 6
-  completed_phases: 6
-  total_plans: 49
-  completed_plans: 49
-  percent: 100
-milestone_name: Project Removal
-current_phase: "22.1"
-current_phase_name: v2.8 Cleanup
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -29,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-11-16)
 
 ## Current Position
 
-Phase: Milestone v2.8 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-17 - Completed quick task 261117-mep: Cut test suite git spawns via template fixture repos
+Status: Defining requirements
+Last activity: 2026-11-29 — Milestone v3.0 started
+
 
 ## Performance Metrics
 

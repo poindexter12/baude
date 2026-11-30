@@ -18,9 +18,15 @@ and act on it — whether you're at the terminal or on your phone.
 
 v2.8.1 is the current release. GSD milestone v2.8 Project Removal (phases 18 to 22.1, archived under `milestones/v2.8-*`) shipped as v2.8.0 on 2026-11-15, and its cleanup phase 22.1 shipped as v2.8.1 on 2026-11-16. Any row, a repository with all its children, a checkout, a worktree or a standalone folder, can now be removed in one confirmed action from the TUI, the daemon REST API or the PWA, even while its runtime is live. The codebase is about 95.5k lines of Rust across `baude-core`, `baude`, and `bauded`, tests included.
 
-## Next Milestone
+## Current Milestone: v3.0 Default Branch Fidelity
 
-Not yet defined. Start it with `/gsd-new-milestone`. Candidates from the backlog: first-frame latency, CI suite time on macOS, BL-12 production job-control leak, BL-13 remote TUI handling of 503 Busy, issue #127 cross-workspace primary_default path.
+**Goal:** A repository's default row always sits on the remote's default branch (main in nearly every repo), and existing state is moved there automatically on first load.
+
+**Target features:**
+- Default rows stay pinned to the default branch: when the user's own main checkout moves off it, that row becomes the main-checkout row and baude creates or reuses a dedicated default worktree; a baude-made default worktree that drifts is flagged, not followed
+- One-time automatic migration of existing state on first load under v3, so every drifted default row is transitioned without user action (8 such rows in the 2026-11-29 audit of live state)
+- Default-branch resolution when `refs/remotes/<remote>/HEAD` is missing asks the remote with a bounded, non-interactive `git ls-remote --symref`, then falls back to `origin/main` and `origin/master`, else refuses with a `git remote set-head` hint; the rule that adopts the main checkout's current branch (#73) is removed
+- Breaking change, released as v3.0.0 and merged by hand per the release policy
 
 ## Requirements
 
@@ -74,7 +80,13 @@ Not yet defined. Start it with `/gsd-new-milestone`. Candidates from the backlog
 
 <!-- Current milestone scope. -->
 
-No milestone is active. Carried forward, not yet scheduled:
+v3.0 Default Branch Fidelity (requirements in REQUIREMENTS.md):
+
+- [ ] Default rows stay on the remote's default branch instead of following a `git switch`
+- [ ] Existing drifted default rows are migrated automatically on first load under v3
+- [ ] A missing remote HEAD is resolved from the remote, then `origin/main`, then `origin/master`, never from the branch the main checkout happens to be on
+
+Carried forward, not yet scheduled:
 
 - [ ] Reduce first-frame latency. v2.3 made startup *measurable* and idle *quiet*, which it set out to do, but the measured `first_frame` is 5,537 ms of a 6,859 ms total on a release binary with an empty state. Cutting that was never in v2.3's scope and is still open.
 - [ ] Production session kill sweeps the recorded session so job-control children cannot outlive it (BL-12, KILL-02 related).
@@ -152,6 +164,7 @@ No milestone is active. Carried forward, not yet scheduled:
 | Insert Phase 22.1 to clear the v2.8 audit's tech debt before closing, after v2.8.0 had already shipped (2026-11-15) | Suppression sync, test leftovers, PWA wording and the whole-removal mutex were small enough to fix now and would each have aged into a harder problem | ✓ Good — shipped as v2.8.1; integration findings F2 and F3 closed |
 | WR-06: hold the daemon manager lock only to reserve and to save and publish; run kill and delete unlocked, and answer 503 Busy on any route touching a held repository, folder or session (2026-11-15) | One removal blocked every other request for its whole duration; a narrow lock keeps T-21-14, T-21-28 and T-21-53 mitigated while the rest of the daemon stays responsive | ✓ Good — window tests pin the unlocked stage; remote TUI message quality is BL-13 |
 | Close v2.8 by override on phases 18 to 21 whose verification went stale only because 22.1 edited covered files (2026-11-16) | Phases 22 and 22.1 were re-verified against the final tree and the re-audit found every flow intact; re-verifying four older phases would re-check the same code | — Pending — third milestone in a row closed by override, now with a fresh re-audit behind it |
+| Narrow the v2.0 rule "opening never silently switches branches, fetches, or guesses a default branch": baude still never switches the user's branches, but when `refs/remotes/<remote>/HEAD` is missing it may ask the remote with a bounded non-interactive `ls-remote`, then fall back to `origin/main` and `origin/master`, and records what it chose (2026-11-29) | Adopting the main checkout's current branch as the default (#73) put default rows on feature branches; the remote's own HEAD is the authority and main is right in nearly every repo | — Pending — v3.0 |
 
 ## Evolution
 
@@ -171,4 +184,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-16 after v2.8 milestone*
+*Last updated: 2026-11-29 after starting milestone v3.0*
