@@ -115,11 +115,20 @@ MILESTONES.md.
 **Plans:** 6 plans
 
 Plans:
+**Wave 1**
 - [ ] 23-01-PLAN.md — baude-core asks the remote: ls-remote symref parse, verify, record, correct a stale HEAD
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, one deadline, group kill, ssh double, Linux gate
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 23-04-PLAN.md — TUI add asks the remote in the background; row shows resolving; offline routes stay offline
 - [ ] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default without holding the manager lock
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default; hints, help, README; full and Linux gates
 
 ### Phase 24: Pinned Default Rows
