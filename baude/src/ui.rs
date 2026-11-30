@@ -3269,6 +3269,120 @@ mod tests {
         assert!(rendered.contains("press any key to close"), "{rendered}");
     }
 
+    /// Plan 23-07: the help modal names `r` on repository rows. The r line is
+    /// rewritten in place, so the modal keeps its 45 rows; rendering at the
+    /// modal's own height catches a vertical clip through the closing line,
+    /// and asserting the whole r line catches a horizontal one.
+    #[test]
+    fn help_modal_names_r_on_repository_rows() {
+        let (_fixture, mut app, _) = hierarchy_fixture();
+        app.focus = Focus::Sidebar;
+        app.modal = Modal::Help;
+        let (rendered, _) = render(&app, 80, 45);
+        assert!(
+            rendered.contains("r           restart/retry; repo: refresh default branch"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("press any key to close"), "{rendered}");
+    }
+
+    /// Plan 23-07: a repository parent, available or not, names `r refresh`
+    /// at both widths, ahead of whatever retry capability its kind carries,
+    /// because `r` there refreshes the default branch (plan 23-06). Checkout
+    /// and remote rows keep their hints byte for byte.
+    #[test]
+    fn repository_parent_status_hint_names_r_refresh() {
+        use crate::hierarchy::{action_view, ActionSelection};
+        use baude_core::lifecycle::LifecycleCapability;
+
+        let available = action_view(ActionSelection::Repository { available: true }, false, None);
+        let unavailable = action_view(
+            ActionSelection::Repository { available: false },
+            false,
+            None,
+        );
+        let unavailable_with_capability = action_view(
+            ActionSelection::Repository { available: false },
+            false,
+            Some(LifecycleCapability::RetryReopen),
+        );
+        for (view, wide, narrow) in [
+            (
+                available,
+                "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help",
+                "enter open · w branch · r refresh · D rm · ? more",
+            ),
+            (
+                unavailable,
+                "i details · r refresh default · D remove* · ? help",
+                "i details · r refresh · D rm · ? more",
+            ),
+            (
+                unavailable_with_capability,
+                "i details · r refresh default · D remove* · ? help",
+                "i details · r refresh · D rm · ? more",
+            ),
+        ] {
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 160),
+                wide
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 80),
+                wide
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 79),
+                narrow
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 59),
+                narrow
+            );
+        }
+
+        // An unavailable checkout is not a repository parent: no refresh.
+        let unavailable_checkout = action_view(
+            ActionSelection::Checkout {
+                role: CheckoutRole::Main,
+                managed_by_baude: false,
+                available: false,
+            },
+            false,
+            None,
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(unavailable_checkout), 160),
+            "i details · D remove* · ? help"
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(unavailable_checkout), 59),
+            "i details · D remove* · ? help"
+        );
+        let retry_checkout = action_view(
+            ActionSelection::Checkout {
+                role: CheckoutRole::ManagedBranch,
+                managed_by_baude: true,
+                available: false,
+            },
+            false,
+            Some(LifecycleCapability::RetryReopen),
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(retry_checkout), 160),
+            "i details · r recheck and reopen · D remove* · ? help"
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(retry_checkout), 59),
+            "i details · r reopen · D rm · ? more"
+        );
+        let remote = action_view(ActionSelection::Remote, true, None);
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(remote), 59),
+            "enter attach · r restart · x close · D remove* · ? help"
+        );
+    }
+
     #[test]
     fn archived_rows_hide_behind_z_and_fully_archived_repository_collapses() {
         // Mixed repository: the archived child hides, the footer counts it,
@@ -3453,7 +3567,11 @@ mod tests {
         app.selected_id = Some(SelId::Repository(repository));
         assert_eq!(
             super::status_hint(&app, 160),
-            "enter open default · w branch · e edit · i info · D remove* · ? help"
+            "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help"
+        );
+        assert_eq!(
+            super::status_hint(&app, 59),
+            "enter open · w branch · r refresh · D rm · ? more"
         );
         app.selected_id = app.hierarchy_rows().into_iter().find_map(|row| match row {
             crate::hierarchy::LocalRow::Checkout(child) if child.managed_by_baude => {
@@ -3555,7 +3673,7 @@ mod tests {
             (
                 Focus::Sidebar,
                 Some(repository),
-                "enter open default · w branch · e edit · i info · D remove* · ? help",
+                "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help",
             ),
             (
                 Focus::Sidebar,
