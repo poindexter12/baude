@@ -12797,6 +12797,529 @@ mod tests {
         );
     }
 
+    /// The whole frame, one string per row, as the terminal would show it.
+    fn render_frame(app: &App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// An ssh double that connects and never answers, the shape of an SSH
+    /// agent waiting on an unapproved sign request, wired as `repo`'s origin
+    /// through its own `core.sshCommand`.
+    fn hang_double(fixture: &AdmissionRepo, repo: &Path) -> baude_core::testing::SshDouble {
+        let double = baude_core::testing::ssh_double(
+            &fixture.root().join("ssh-double"),
+            baude_core::testing::SshBehavior::Hang,
+        );
+        baude_core::testing::use_ssh_double(repo, "origin", &double);
+        double
+    }
+
+    /// Another pushed-shape repository inside the same fixture root, so it
+    /// shares the fixture's redirect: `<root>/<name>` pushed to
+    /// `<root>/<name>.git` on main.
+    fn pushed_sibling(fixture: &AdmissionRepo, name: &str) -> PathBuf {
+        let origin = fixture.root().join(format!("{name}.git"));
+        let repo = fixture.root().join(name);
+        baude_core::testing::pushed_repo(
+            &origin,
+            &repo,
+            &baude_core::testing::CommittedRepo {
+                branch: Some("main"),
+                file: "file",
+                contents: b"one",
+                name: "Test",
+                email: "test@example.com",
+                message: "initial",
+            },
+        );
+        repo
+    }
+
+    /// The primary default row's key for the repository at `common_dir`.
+    fn primary_key_of(app: &App, common_dir: &Path) -> Option<CheckoutKey> {
+        let common = PersistedPath::from_path(common_dir);
+        let repository = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)?
+            .key;
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == repository
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.key)
+    }
+
+    /// The common dirs of the repositories in the state file under
+    /// `state_root`, read back from disk.
+    fn saved_common_dirs(state_root: &Path) -> Vec<PersistedPath> {
+        let state_file = baude_core::workspace::active().state_file("state");
+        persist::load_current_at(state_root, &state_file)
+            .expect("the state file was written")
+            .state
+            .repositories
+            .into_iter()
+            .map(|repository| repository.observed_common_dir)
+            .collect()
+    }
+
+    /// Scope the sidebar to `kept`'s default row, so `hidden`'s rows are
+    /// outside the folder context. Both are admitted offline first.
+    fn scope_to(app: &mut App, kept: &Path, hidden: &Path) {
+        app.admit_repository(kept).unwrap().expect("kept runtime");
+        app.admit_repository(hidden)
+            .unwrap()
+            .expect("hidden runtime");
+        app.enable_folder_context_for_test(kept);
+        let kept_primary = primary_key_of(app, &common_dir_of(kept)).expect("kept primary");
+        app.record_context_use(SelId::Checkout(kept_primary));
+        let hidden_primary = primary_key_of(app, &common_dir_of(hidden)).expect("hidden primary");
+        assert!(
+            !app.visible_hierarchy_rows()
+                .iter()
+                .any(|row| matches!(row, LocalRow::Checkout(child) if child.key == hidden_primary)),
+            "folder scoping is on and hides the other repository's rows"
+        );
+    }
+
+    /// Replace the repository folder with a byte-identical copy at the same
+    /// path, as a restore from backup or a re-clone produces: same branch,
+    /// tracking refs and config, but a new directory object. Returns where
+    /// the original went.
+    fn replace_with_identical_copy(repo: &Path) -> PathBuf {
+        let aside = repo.with_file_name(format!(
+            "{}-aside",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(repo, &aside).unwrap();
+        let copied = Command::new("cp")
+            .arg("-R")
+            .arg(&aside)
+            .arg(repo)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp -R restored the copy");
+        aside
+    }
+
+    /// T-23-09: the add returns at once with a silent remote, the sidebar
+    /// shows a transient `resolving…` line, also with folder scoping on, and
+    /// the answer lands through origin/main within one bound.
+    #[test]
+    fn pending_add_shows_a_resolving_line_and_keeps_the_tui_responsive() {
+        let fixture = admission_repo("pending-line");
+        let repo = fixture.path().to_path_buf();
+        let kept = pushed_sibling(&fixture, "kept-sibling");
+        let hidden = pushed_sibling(&fixture, "hidden-sibling");
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        scope_to(&mut app, &kept, &hidden);
+        let common_dir = common_dir_of(&repo);
+
+        let started = std::time::Instant::now();
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let open_took = started.elapsed();
+        let frame = render_frame(&app, 60, 12);
+        let resolving_line = frame
+            .iter()
+            .any(|line| line.contains("repo") && line.contains("resolving…"));
+
+        drain_default_resolutions(&mut app);
+        let primary = primary_key_of(&app, &common_dir).and_then(|key| {
+            app.repository_state
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .and_then(|checkout| checkout.observed_branch.clone())
+        });
+        let recorded = recorded_origin_head(&repo);
+        let after = render_frame(&app, 60, 12);
+        let line_gone = !after.iter().any(|line| line.contains("resolving…"));
+        let pid = baude_core::testing::SshDouble::recorded_pid(&double.pid_file);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            open_took < std::time::Duration::from_millis(500),
+            "open returned in {open_took:?}, not at once"
+        );
+        assert!(
+            resolving_line,
+            "the pending add shows a resolving line:\n{}",
+            frame.join("\n")
+        );
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(line_gone, "the line is gone:\n{}", after.join("\n"));
+        let pid = pid.expect("git ran the ssh double before the bound");
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the ssh double is gone"
+        );
+    }
+
+    /// The empty-sidebar heading must not hide a pending add.
+    #[test]
+    fn pending_add_line_renders_on_an_empty_sidebar() {
+        let fixture = admission_repo("pending-empty");
+        let repo = fixture.path().to_path_buf();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let frame = render_frame(&app, 60, 12);
+        app.kill_all();
+
+        assert!(
+            frame
+                .iter()
+                .any(|line| line.contains("repo") && line.contains("resolving…")),
+            "the resolving line renders:\n{}",
+            frame.join("\n")
+        );
+        assert!(
+            !frame.iter().any(|line| line.contains("no sessions yet")),
+            "not the empty-sidebar heading:\n{}",
+            frame.join("\n")
+        );
+    }
+
+    /// T-23-19: launch-directory admission stays offline even for a
+    /// repository new to state.
+    #[test]
+    fn launch_directory_admission_never_contacts_the_remote() {
+        let fixture = admission_repo("launch-offline");
+        let repo = fixture.path().to_path_buf();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::LaunchDirectory);
+        let pending = app.pending_default_resolution_count();
+        let primary = primary_default_branch(&app);
+        let recorded = recorded_origin_head(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 0, "nothing is pending");
+        assert_eq!(primary.as_deref(), Some("refs/heads/main"));
+        assert!(!double.pid_file.exists(), "the ssh double never ran");
+        assert_eq!(recorded, None, "offline admission writes nothing");
+    }
+
+    /// T-23-19: reopening a repository already in state stays offline.
+    #[test]
+    fn reopening_a_known_repository_never_contacts_the_remote() {
+        let fixture = admission_repo("reopen-offline");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let added = has_repository(&app, &common_dir_of(&repo));
+
+        let double = hang_double(&fixture, &repo);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        kill_all_and_reap(&mut app);
+
+        assert!(added, "the first open added the repository");
+        assert_eq!(pending, 0, "the reopen asks nothing");
+        assert!(!double.pid_file.exists(), "the ssh double never ran");
+    }
+
+    /// T-23-10: one query in flight per repository, and no offline
+    /// derivation ahead of the remote's answer.
+    #[test]
+    fn second_open_while_resolving_starts_no_second_query() {
+        let fixture = admission_repo("second-open");
+        let repo = fixture.path().to_path_buf();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        let message = last_message(&app).map(str::to_owned);
+        let row_before = has_repository(&app, &common_dir);
+        drain_default_resolutions(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 1, "exactly one query is pending");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("still asking")),
+            "message: {message:?}"
+        );
+        assert!(!row_before, "no repository row before the answer");
+    }
+
+    /// T-23-08, T-23-32, T-23-45: quitting mid-add, as main.rs does with
+    /// save then kill_all, saves no row, keeps the removal decision, and
+    /// cancels and reaps the query.
+    #[test]
+    fn quitting_mid_add_saves_no_row_and_reaps_the_query() {
+        let fixture = admission_repo("quit-mid-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_secs(10);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pid = baude_core::testing::SshDouble::await_pid(
+            &double.pid_file,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("git ran the ssh double");
+        app.save();
+        let started = std::time::Instant::now();
+        app.kill_all();
+        let kill_took = started.elapsed();
+
+        assert!(
+            kill_took < std::time::Duration::from_secs(2),
+            "kill_all took {kill_took:?}"
+        );
+        assert!(
+            !saved_common_dirs(&state_root).contains(&PersistedPath::from_path(&common_dir)),
+            "the state file holds no row for the pending add"
+        );
+        assert!(
+            is_suppressed(&repo),
+            "a cancelled add keeps the removal decision"
+        );
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the query was cancelled and reaped"
+        );
+        assert_eq!(app.pending_default_resolution_count(), 0, "nothing pending");
+    }
+
+    /// T-23-31, success arm: a byte-identical copy restored at the same path
+    /// passes every ref recheck, so only the identity can refuse it.
+    #[test]
+    fn stale_add_completion_records_nothing() {
+        let fixture = admission_repo("stale-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let aside = replace_with_identical_copy(&repo);
+        drain_default_resolutions(&mut app);
+        app.save();
+        let in_memory = has_repository(&app, &common_dir);
+        let saved = saved_common_dirs(&state_root);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending when the folder was replaced");
+        assert!(!in_memory, "no repository row in memory");
+        assert!(
+            saved.is_empty(),
+            "no repository in the state file: {saved:?}"
+        );
+        assert_eq!(recorded_origin_head(&repo), None, "the copy is untouched");
+        assert_eq!(
+            recorded_origin_head(&aside),
+            None,
+            "the original is untouched"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("nothing was recorded")),
+            "message: {message:?}"
+        );
+    }
+
+    /// T-23-31, failure arm: the refusal shape must not save an unavailable
+    /// parent for a replacement, nor lift the removal decision.
+    #[test]
+    fn stale_failed_add_completion_records_nothing() {
+        let fixture = admission_repo("stale-failed-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        git(&repo, &["branch", "-m", "main", "trunk"]);
+        git(&repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let aside = replace_with_identical_copy(&repo);
+        drain_default_resolutions(&mut app);
+        app.save();
+        let in_memory = has_repository(&app, &common_dir);
+        let saved = saved_common_dirs(&state_root);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending when the folder was replaced");
+        assert!(!in_memory, "no repository row in memory");
+        assert!(
+            saved.is_empty(),
+            "no repository in the state file: {saved:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("nothing was recorded")),
+            "message: {message:?}"
+        );
+        assert!(is_suppressed(&repo), "the removal decision stands");
+        assert_eq!(recorded_origin_head(&repo), None, "the copy is untouched");
+        assert_eq!(
+            recorded_origin_head(&aside),
+            None,
+            "the original is untouched"
+        );
+    }
+
+    /// T-23-56: a completed add leaves the user on the session they are
+    /// typing in, while the new default row still gets its runtime.
+    #[test]
+    fn add_completion_never_steals_focus_from_a_pane() {
+        let fixture = admission_repo("focus-a");
+        let a = fixture.path().to_path_buf();
+        let b = pushed_sibling(&fixture, "focus-b");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&a).unwrap().expect("A runtime");
+        let a_primary = primary_key_of(&app, &common_dir_of(&a)).expect("A primary");
+
+        app.open_repo_session_via(b.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir_of(&b));
+        app.selected_id = Some(SelId::Checkout(a_primary));
+        app.focus = Focus::Claude;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        drain_default_resolutions(&mut app);
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let b_primary = primary_key_of(&app, &common_dir_of(&b));
+        let b_runtime = b_primary.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "B's add was pending");
+        assert_eq!(selected, Some(SelId::Checkout(a_primary)), "selection kept");
+        assert_eq!(focus, Focus::Claude, "pane focus kept");
+        assert!(
+            b_primary.is_some(),
+            "B's default row exists; message: {message:?}"
+        );
+        assert!(b_runtime.is_some(), "B's default row got its runtime");
+    }
+
+    /// With the sidebar focused, the completed add selects the new checkout
+    /// and moves to its pane, as `n` always has.
+    #[test]
+    fn add_completion_takes_focus_when_the_sidebar_has_it() {
+        let fixture = admission_repo("focus-sidebar-a");
+        let a = fixture.path().to_path_buf();
+        let b = pushed_sibling(&fixture, "focus-sidebar-b");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&a).unwrap().expect("A runtime");
+        let a_primary = primary_key_of(&app, &common_dir_of(&a)).expect("A primary");
+
+        app.open_repo_session_via(b.clone(), LocalAdmissionRoute::Open);
+        app.selected_id = Some(SelId::Checkout(a_primary));
+        app.focus = Focus::Sidebar;
+        drain_default_resolutions(&mut app);
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let b_primary = primary_key_of(&app, &common_dir_of(&b));
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            b_primary.is_some(),
+            "B's default row exists; message: {message:?}"
+        );
+        assert_eq!(selected, b_primary.map(SelId::Checkout), "B is selected");
+        assert_ne!(focus, Focus::Sidebar, "focus moved to a pane");
+    }
+
+    /// T-23-46: persistence turning unsafe after dispatch stops the Git write,
+    /// the row and the lift.
+    #[test]
+    fn add_completion_discards_its_answer_when_persistence_blocks_meanwhile() {
+        let fixture = admission_repo("persistence-meanwhile");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        app.persistence_dirty = true;
+        drain_default_resolutions(&mut app);
+        let in_memory = has_repository(&app, &common_dir);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending");
+        assert!(!in_memory, "no repository row");
+        assert_eq!(recorded_origin_head(&repo), None, "the Git write never ran");
+        assert!(is_suppressed(&repo), "the removal decision stands");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains(super::PERSISTENCE_ACTION_REFUSAL)),
+            "message: {message:?}"
+        );
+    }
+
+    /// The online add is refused at dispatch while persistence is dirty.
+    #[test]
+    fn add_dispatch_is_refused_while_persistence_is_dirty() {
+        let fixture = admission_repo("persistence-dispatch");
+        let repo = fixture.path().to_path_buf();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.persistence_dirty = true;
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ran = double.pid_file.exists();
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 0, "no query started");
+        assert!(!ran, "the ssh double never ran");
+        assert_eq!(message.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
+    }
+
     #[test]
     fn lifecycle_create_activate_local_persists_once_and_reuses_runtime() {
         let fixture = admission_repo("branch-activation");
