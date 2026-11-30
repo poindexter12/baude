@@ -5,16 +5,16 @@ milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
 status: executing
-stopped_at: Completed 23-01-PLAN.md
-last_updated: "2026-11-30T18:20:18.544Z"
+stopped_at: Completed 23-02-PLAN.md
+last_updated: "2026-11-30T18:44:44.680Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 23 execution started
-state_head: 46c130f506c47c5158af36606dbcbcfb72ad2e21
+state_head: 0ee1c28b17abbe4c4796cc0fd209574833655776
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
-Plan: 2 of 7
+Plan: 3 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 23 execution started
 
@@ -134,6 +134,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 21 P06 | 22h commit span, active time not measured | 3 tasks | 3 files |
 | Phase 21 P11 | 3h | 3 tasks | 1 files |
 | Phase 23 P01 | 24min | 3 tasks | 1 files |
+| Phase 23 P02 | 21min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -331,6 +332,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: Online default-branch resolve is propose then apply: the ls-remote answer never writes; apply rechecks repository identity (common dir plus device and inode), the immediate remote HEAD, the relied-on resolved target and the exact tracking ref
 - [Phase 23]: A direct refs/remotes/<remote>/HEAD is never written over on any git version; DirectRemoteHead names git remote set-head <remote> <branch>
 - [Phase 23]: git_probe is built on scoped_git, so every default-branch lookup, the ls-remote query and the HEAD write ignore inherited GIT_DIR and related overrides
+- [Phase 23]: 23-02: the name fallback reuses each remote's HEAD observed in the loop as its write baseline; relied_target is None because it runs only when every recorded HEAD was missing or direct
+- [Phase 23]: 23-02: activation hints name both git branch --track and the --no-track form instead of re-implementing Git's refspec tracking rule; an existing but unreadable local default gives DefaultLocalRefUnverifiable naming git branch -f --track
+- [Phase 23]: 23-02: the #73 adoption rule is deleted; a checkout's or linked worktree's branch never chooses the default, and the main branch's upstream only chooses which remote is asked first
 
 ### Pending Todos
 
@@ -436,8 +440,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T18:20:18.491Z
-Stopped at: Completed 23-01-PLAN.md
+Last session: 2026-11-30T18:44:44.652Z
+Stopped at: Completed 23-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

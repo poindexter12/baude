@@ -206,3 +206,10 @@ None. No external service configuration is required.
 ---
 *Phase: 23-remote-authoritative-default-branch*
 *Completed: 2026-11-30*
+
+## Self-Check: PASSED
+
+- Commits found on this branch: 645f496, 897e062, b811084, 10b9d1f, c974f13, 0ee1c28
+- Files found: baude-core/src/git.rs, baude/src/app.rs, 23-02-SUMMARY.md
+- evaluation-scope resolved the plan commits on this branch
+- Every task acceptance criterion re-run and passing; plan verification: workspace suite, fmt, clippy and the Linux gate all exit 0
