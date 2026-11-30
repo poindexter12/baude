@@ -9560,6 +9560,109 @@ mod tests {
 
         removal_teardown(&shared, &root);
     }
+
+    /// `POST /repositories/{key}/refresh-default` (phase 23 plan 05): the
+    /// daemon asks a repository's remote for its default branch and records
+    /// the answer in Git, on the pushed shape `gh repo create` leaves.
+    mod refresh_default {
+        use super::*;
+
+        /// One pushed repository admitted through `POST /sessions`, behind a
+        /// persisting daemon. Fields drop in declaration order, so the root
+        /// directory goes last, after the redirects and the manager.
+        struct RefreshFixture {
+            app: Router,
+            shared: Shared,
+            repo_path: PathBuf,
+            origin: PathBuf,
+            key: u64,
+            _workspace: Workspace,
+            _repo: FixtureRepo,
+            root: FixtureRoot,
+        }
+
+        impl Drop for RefreshFixture {
+            fn drop(&mut self) {
+                removal_teardown(&self.shared, &self.root);
+            }
+        }
+
+        /// The fixture repository pushed to a bare `origin.git` with `push -u`,
+        /// which records no `refs/remotes/origin/HEAD`, then admitted.
+        async fn refresh_fixture(label: &str) -> RefreshFixture {
+            let (root, repo, workspace, shared, app) = removal_setup(label);
+            push_to_bare_origin(&root, repo.path());
+            let repo_path = repo.path().canonicalize().unwrap();
+            admit_removal_session(&shared, &app, &repo_path, None).await;
+            let rows = rows_body(&app).await;
+            let key = rows["repositories"][0]["repository_key"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("an admitted repository has a key: {rows}"));
+            RefreshFixture {
+                app,
+                shared,
+                origin: root.join("origin.git"),
+                repo_path,
+                key,
+                _workspace: workspace,
+                _repo: repo,
+                root,
+            }
+        }
+
+        /// What `refs/remotes/origin/HEAD` names, or `None` when
+        /// `git symbolic-ref -q` exits non-zero because none is recorded.
+        fn recorded_origin_head(repo: &Path) -> Option<String> {
+            let out = Command::new("git")
+                .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
+
+        fn refresh_request(key: u64) -> Request<Body> {
+            Request::post(format!("/repositories/{key}/refresh-default"))
+                .body(Body::empty())
+                .unwrap()
+        }
+
+        /// The status and the raw body text of one refresh.
+        async fn refresh(app: &Router, key: u64) -> (StatusCode, String) {
+            let response = app.clone().oneshot(refresh_request(key)).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        #[tokio::test]
+        async fn refresh_default_records_the_remote_answer() {
+            let fixture = refresh_fixture("refresh-default").await;
+            assert_eq!(
+                recorded_origin_head(&fixture.repo_path),
+                None,
+                "push -u records no origin/HEAD"
+            );
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["remote"], "origin", "{body}");
+            assert_eq!(json["branch"], "main", "{body}");
+            assert_eq!(json["outcome"], "remote", "{body}");
+            assert!(
+                !json["message"].as_str().unwrap_or_default().is_empty(),
+                "{body}"
+            );
+            assert_eq!(
+                recorded_origin_head(&fixture.repo_path).as_deref(),
+                Some("refs/remotes/origin/main")
+            );
+        }
+    }
 }
 
 #[cfg(test)]
