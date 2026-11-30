@@ -5153,6 +5153,27 @@ pub fn remove_managed_worktree_forced(
         deleted_directory: present,
     })
 }
+/// Compensation for a save-only admission whose save failed before the
+/// replacement, after `ensure_default_worktree` created a managed default
+/// worktree: remove it again with plain `git worktree remove`, which keeps
+/// the local branch the add may have created, then require the path gone.
+/// Without this a retry finds the worktree registered on the default branch
+/// and classifies it `ExistingLinked`, saving it as not baude-managed.
+pub fn compensate_created_default_worktree(main_worktree: &Path, path: &Path) -> Result<()> {
+    remove_added_worktree(main_worktree, path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(anyhow!(
+            "compensated worktree path {} still exists",
+            path.display()
+        )),
+        Err(error) => Err(anyhow!(
+            "inspect compensated worktree path {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 /// Compensation-only removal for a worktree that the current uncommitted
 /// activation just added. Safe user-requested removal must instead consume a
 /// `VerifiedRemovalTarget` through `remove_verified_worktree`.

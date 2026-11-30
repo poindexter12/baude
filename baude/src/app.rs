@@ -78,9 +78,10 @@ fn local_admission_route(_route: LocalAdmissionRoute, remote_configured: bool) -
 }
 
 /// The message for an admission refused because no default branch resolves.
-/// Plan 23-06 changes only the suffix, which names the repair.
+/// The suffix names the repair path: `r` on the repository row asks the
+/// remote again and derives the default row once a default resolves (DEFR-04).
 fn default_unavailable_message(error: &git::DefaultBranchUnavailable) -> String {
-    format!("default checkout unavailable: {error}; repair local remote HEAD metadata and reopen")
+    format!("default checkout unavailable: {error}; fix it, then press r on the repository row")
 }
 
 /// A repository's name as rows and messages show it: its main worktree's
@@ -530,6 +531,20 @@ struct PendingDefaultResolution {
     rx: std::sync::mpsc::Receiver<
         std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
     >,
+}
+
+/// What `App::admit_with` does with the default row it admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrimaryOpen {
+    /// Reopen it through `ensure_primary`, starting its session: `n`, a
+    /// finished clone and launch-directory admission.
+    Reopen,
+    /// Save it with the checked convention and start nothing. A new row is
+    /// saved `Inactive`, so Enter is authorized to open it and a restart
+    /// does not launch it. The refresh's failed-add repair uses this while
+    /// it holds its one reservation, so no second reservation is requested
+    /// (review cycle 2 and 3, 23-06).
+    SaveOnly,
 }
 
 /// Which default branch `App::admit_with` derives the default row from.
@@ -2627,7 +2642,7 @@ impl App {
         // derivation, so naming a removed primary's own folder derives it
         // again here.
         self.lift_suppression(path);
-        self.admit_with(snapshot, DefaultChoice::Offline)
+        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen)
     }
 
     /// The repository row for `snapshot`'s common dir, pushed with health
@@ -2689,7 +2704,10 @@ impl App {
         &mut self,
         snapshot: git::RepositorySnapshot,
         default: DefaultChoice,
+        open: PrimaryOpen,
     ) -> Result<Option<u64>> {
+        // What a failed save-only save rolls back to.
+        let state_before = self.repository_state.clone();
         let common = PersistedPath::from_path(&snapshot.common_dir);
         let (repository_key, _) = self.ensure_repository_row(&snapshot)?;
         self.cache_repository_origin(repository_key, &snapshot);
@@ -2761,7 +2779,10 @@ impl App {
                 {
                     self.admit_existing_worktrees(repository_key, &snapshot)?;
                     self.repository_state.validate()?;
-                    return self.ensure_primary(existing_key);
+                    return match open {
+                        PrimaryOpen::Reopen => self.ensure_primary(existing_key),
+                        PrimaryOpen::SaveOnly => self.save_admission_only(state_before, None),
+                    };
                 }
             }
         }
@@ -2810,6 +2831,9 @@ impl App {
             | git::DefaultWorktreeOutcome::ExistingLinked(record) => (record, false),
             git::DefaultWorktreeOutcome::CreatedManaged(record) => (record, true),
         };
+        // Only a worktree this admission created is compensated.
+        let created =
+            managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
         let fresh = git::discover_repository(&record.path)?;
         if fresh.common_dir != snapshot.common_dir
             || fresh.selected_worktree.path != record.path
@@ -2846,7 +2870,12 @@ impl App {
                 PersistedPath::from_path(&record.path),
                 Some(default.local_ref.clone()),
                 first_seen_order,
-                CheckoutLifecycle::Active,
+                // Save-only rows are closed: only Inactive grants RetryReopen,
+                // which Enter needs, and restore launches Active rows.
+                match open {
+                    PrimaryOpen::Reopen => CheckoutLifecycle::Active,
+                    PrimaryOpen::SaveOnly => CheckoutLifecycle::Inactive,
+                },
                 RetainedSessionState {
                     name,
                     cwd: PersistedPath::from_path(&record.path),
@@ -2862,7 +2891,43 @@ impl App {
         }
         self.admit_existing_worktrees(repository_key, &fresh)?;
         self.repository_state.validate()?;
-        self.ensure_primary(checkout_key)
+        match open {
+            PrimaryOpen::Reopen => self.ensure_primary(checkout_key),
+            PrimaryOpen::SaveOnly => self.save_admission_only(state_before, created),
+        }
+    }
+
+    /// The save-only end of `admit_with`: save with the checked convention
+    /// and start nothing. On a save that failed before the replacement, a
+    /// default worktree this admission created (`created`: main worktree and
+    /// path) is removed again first, so a retry creates it anew and saves it
+    /// baude-managed; then memory rolls back to `before`. If that removal
+    /// fails, the derived row stays in memory so its ownership is not lost,
+    /// as activation does (review cycle 3, 23-06 MEDIUM).
+    fn save_admission_only(
+        &mut self,
+        before: RepositoryState,
+        created: Option<(PathBuf, PathBuf)>,
+    ) -> Result<Option<u64>> {
+        let Err(save) = self.save_durable_status() else {
+            self.persistence_dirty = false;
+            return Ok(None);
+        };
+        self.persistence_dirty = true;
+        if save.replacement_committed() {
+            anyhow::bail!("state not saved: {save}");
+        }
+        if let Some((main_worktree, path)) = created {
+            if let Err(compensation) =
+                git::compensate_created_default_worktree(&main_worktree, &path)
+            {
+                anyhow::bail!(
+                    "state not saved: {save}; worktree compensation failed: {compensation}"
+                );
+            }
+        }
+        self.repository_state = before;
+        anyhow::bail!("state not saved: {save}")
     }
 
     /// Admit every usable existing worktree from the discovered inventory as a
@@ -6981,7 +7046,7 @@ impl App {
                 };
                 self.lift_suppression(&path);
                 self.set_message(format!("{name}: {}", default.summary()));
-                self.admit_with(fresh, DefaultChoice::Resolved(default))
+                self.admit_with(fresh, DefaultChoice::Resolved(default), PrimaryOpen::Reopen)
             }
             Err(error) => {
                 self.refuse_add(&path, &fresh, &name, &error);
@@ -7210,7 +7275,46 @@ impl App {
                 };
                 let summary = format!("{name}: {}", default.summary());
                 let Some(existing) = primary else {
-                    self.set_message(summary);
+                    // No default row. A default checkout the user removed
+                    // stays removed: `r` refreshes metadata and is not an
+                    // admission of a path, so it lifts no suppression
+                    // (review 23-06 MEDIUM).
+                    if let Some(removed) =
+                        suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
+                    {
+                        self.set_message(if removed.is_dir() {
+                            format!(
+                                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
+                            )
+                        } else {
+                            format!(
+                                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
+                            )
+                        });
+                        return;
+                    }
+                    // The failed-add repair: derive the default row from the
+                    // applied default and the identity-checked snapshot
+                    // through the save-only admission, still under this one
+                    // reservation. It saves the row Inactive and starts no
+                    // session; Enter opens it.
+                    if let Err(error) = self.admit_with(
+                        fresh,
+                        DefaultChoice::Resolved(default),
+                        PrimaryOpen::SaveOnly,
+                    ) {
+                        self.set_message(format!("{summary}; {error}"));
+                        return;
+                    }
+                    let derived = self.repository_state.checkouts.iter().any(|checkout| {
+                        checkout.repository_key == repository
+                            && checkout.role == CheckoutRole::PrimaryDefault
+                    });
+                    if derived {
+                        self.set_message(format!(
+                            "{summary}; default checkout ready, press enter to open it"
+                        ));
+                    }
                     return;
                 };
                 // Health comes only from reconciling the default checkout,
@@ -7241,7 +7345,29 @@ impl App {
                     _ => self.set_message(summary),
                 }
             }
-            Err(error) => self.set_message(format!("{name}: {error}")),
+            Err(error) => {
+                if primary.is_some() {
+                    self.set_message(format!("{name}: {error}"));
+                    return;
+                }
+                // No default row: the refusal is the repository's state, as
+                // on add, saved with the checked convention.
+                let before = self.repository_state.clone();
+                if let Some(saved) = self
+                    .repository_state
+                    .repositories
+                    .iter_mut()
+                    .find(|saved| saved.key == repository)
+                {
+                    saved.health =
+                        RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+                }
+                if let Err(save) = self.save_refresh_change(before) {
+                    self.set_message(format!("{name}: {save}"));
+                    return;
+                }
+                self.set_message(default_unavailable_message(&error));
+            }
         }
     }
 
