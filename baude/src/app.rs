@@ -348,10 +348,14 @@ enum SidebarAction {
     /// on every local row kind (D-01, D-02).
     RemoveProject,
     /// `r` on a repository parent row, available or not: ask that
-    /// repository's remote for its default branch again, in the background.
+    /// repository's remote for its default branch again, in the background,
+    /// then check the default checkout again whatever the remote answered.
     /// CONTEXT "Settled after research": the refresh is `r` on a repository
-    /// parent row, no new key. The default child's retry stays on `r` on the
-    /// child row, and Enter on the parent still reopens.
+    /// parent row, no new key. Enter on an available parent opens the
+    /// default checkout. Enter on an unavailable one is refused, and this
+    /// re-check is its retry: repair the checkout, press `r`, then Enter
+    /// (review 23 WR-04). The default child's own retry stays on `r` on the
+    /// child row.
     RefreshDefault,
     Refuse(SidebarRefusal),
 }
@@ -1511,6 +1515,16 @@ impl App {
             .map(|saved| saved.observed_path.to_path_buf())
             .unwrap_or_default();
         let cause = Self::unavailable_cause_label(self.selected_unavailable_cause());
+        // A selected repository parent's own cause, when it is unavailable.
+        let parent_health = match self.selected_id {
+            Some(SelId::Repository(_)) => match self.selected_repository().map(|r| &r.health) {
+                Some(RepositoryHealth::Unavailable(cause)) => {
+                    Some(Self::unavailable_cause_text(cause))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let recovery = self.selected_recovery_kind();
         let message = match refusal {
             SidebarRefusal::RepositoryClose => format!(
@@ -1559,6 +1573,12 @@ impl App {
             ),
             SidebarRefusal::UnavailableReopen if recovery == Some(RecoveryKind::Removal) => format!(
                 "Cannot reopen “{target}”: protected removal recovery may represent already-committed Git topology. Open details with i; baude will not recreate or launch it."
+            ),
+            // A repository parent's retry is `r` on that row, which checks
+            // the default checkout again (review 23 WR-04).
+            SidebarRefusal::UnavailableReopen if parent_health.is_some() => format!(
+                "Cannot open “{repository}”: its default checkout is unavailable ({}). Repair it, then press r on this row to check it again; no runtime was started.",
+                parent_health.as_deref().unwrap_or_default()
             ),
             SidebarRefusal::UnavailableReopen => format!(
                 "Cannot reopen “{target}”: Git topology is unavailable ({cause}) and this state is not retryable from the TUI. Open details with i and repair the checkout; no runtime was started."
@@ -7449,37 +7469,19 @@ impl App {
                     }
                     return;
                 };
-                // Health comes only from reconciling the default checkout,
-                // never from the refresh (review 23-06 HIGH), and the row is
-                // never moved or rewritten here; moving it is Phase 24.
-                // Decided (review cycle 2, 23-06 MEDIUM): this is the
-                // reconciliation startup and reopen run, so a switch the user
-                // made in the primary checkout outside baude is recorded on
-                // the row as those paths record it, and the row keeps its
-                // path.
-                let before = self.repository_state.clone();
-                self.reconcile_primary(existing);
-                if let Err(save) = self.save_refresh_change(before) {
-                    self.set_message(format!("{summary}; {save}"));
-                    return;
-                }
-                let health = self
-                    .repository_state
-                    .repositories
-                    .iter()
-                    .find(|saved| saved.key == repository)
-                    .map(|saved| saved.health.clone());
-                match health {
-                    Some(RepositoryHealth::Unavailable(cause)) => self.set_message(format!(
-                        "{summary}; the default checkout is still unavailable: {}",
-                        Self::unavailable_cause_text(&cause)
-                    )),
-                    _ => self.set_message(summary),
-                }
+                self.recheck_refreshed_primary(repository, existing, summary);
             }
             Err(error) => {
-                if primary.is_some() {
-                    self.set_message(format!("{name}: {error}"));
+                if let Some(existing) = primary {
+                    // The refusal changes nothing in Git, but the default
+                    // checkout is checked again all the same, so `r` on an
+                    // unavailable parent is its retry whatever the remote
+                    // answers (review 23 WR-04).
+                    self.recheck_refreshed_primary(
+                        repository,
+                        existing,
+                        format!("{name}: {error}"),
+                    );
                     return;
                 }
                 // No default row is not always a failed add (review 23
@@ -7520,6 +7522,65 @@ impl App {
                 }
                 self.set_message(default_unavailable_message(&error));
             }
+        }
+    }
+
+    /// The default checkout's half of every refresh that has a default row:
+    /// reconcile that row and save, then report `summary` with the health
+    /// the reconciliation found. Health comes only from reconciling the
+    /// default checkout, never from the refresh (review 23-06 HIGH), and the
+    /// row is never moved or rewritten here; moving it is Phase 24. Decided
+    /// (review cycle 2, 23-06 MEDIUM): this is the reconciliation startup
+    /// and reopen run, so a switch the user made in the primary checkout
+    /// outside baude is recorded on the row as those paths record it, and
+    /// the row keeps its path. It is also the retry an unavailable
+    /// repository parent has: Enter there is refused, and `r` checks the
+    /// default checkout again (review 23 WR-04).
+    fn recheck_refreshed_primary(
+        &mut self,
+        repository: RepositoryKey,
+        existing: CheckoutKey,
+        summary: String,
+    ) {
+        let health_of = |app: &Self| {
+            app.repository_state
+                .repositories
+                .iter()
+                .find(|saved| saved.key == repository)
+                .map(|saved| saved.health.clone())
+        };
+        let health_before = health_of(self);
+        let before = self.repository_state.clone();
+        self.reconcile_primary(existing);
+        if let Err(save) = self.save_refresh_change(before) {
+            self.set_message(format!("{summary}; {save}"));
+            return;
+        }
+        match health_of(self) {
+            Some(RepositoryHealth::Unavailable(cause)) => self.set_message(format!(
+                "{summary}; the default checkout is still unavailable: {}",
+                Self::unavailable_cause_text(&cause)
+            )),
+            // Some protections outlive a clean reconcile and need the
+            // recovery shown in details, so Enter is named only when the
+            // row now allows it.
+            Some(RepositoryHealth::Available)
+                if matches!(health_before, Some(RepositoryHealth::Unavailable(_)))
+                    && self
+                        .repository_state
+                        .checkouts
+                        .iter()
+                        .find(|checkout| checkout.key == existing)
+                        .is_some_and(|checkout| {
+                            lifecycle::lifecycle_capability(checkout.lifecycle())
+                                == Some(lifecycle::LifecycleCapability::RetryReopen)
+                        }) =>
+            {
+                self.set_message(format!(
+                    "{summary}; the default checkout is available again, press enter to open it"
+                ))
+            }
+            _ => self.set_message(summary),
         }
     }
 
@@ -15252,6 +15313,88 @@ mod tests {
             !app.runtime_checkouts.contains_key(&primary),
             "the closed primary has no runtime; message: {:?}",
             last_message(app)
+        );
+    }
+
+    /// Review 23 WR-04: an unavailable repository parent keeps a working
+    /// retry. Here the parent was refused by an offline admission that
+    /// could not resolve a default, with its default checkout kept closed
+    /// and healthy, the state where `r` on the parent used to reopen. Enter
+    /// there is refused and names `r`, and `r` checks the default checkout
+    /// again even when the remote refuses too, so the parent is available
+    /// and Enter opens it.
+    #[test]
+    fn refresh_default_is_the_retry_for_an_unavailable_parent() {
+        let fixture = admission_repo_cloned("refresh-retry-parent");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        close_primary(&mut app, primary);
+        // Nothing offline names a default any more: no recorded HEAD and no
+        // origin/main. Admitting the folder again refuses the repository.
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let readmitted = app.admit_repository(&clone).map_err(|e| e.to_string());
+        let health_after_admission = repository_health(&app, key);
+        let capability = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .and_then(|checkout| baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()));
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let refusal = last_message(&app).map(str::to_owned);
+
+        // The remote names a default this clone has not fetched: online,
+        // the refresh is refused as well.
+        git(&origin, &["branch", "renamed", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let health_after_retry = repository_health(&app, key);
+        let saved_after_retry = saved_health_at(&state_root, key);
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let runtime_after_enter = app.runtime_checkouts.get(&primary).copied();
+        let enter_message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(readmitted, Ok(None)),
+            "the admission refused: {readmitted:?}"
+        );
+        assert!(
+            matches!(
+                health_after_admission,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(_)))
+            ),
+            "the parent is unavailable: {health_after_admission:?}"
+        );
+        assert_eq!(
+            capability,
+            Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
+            "the default checkout itself is closed and healthy"
+        );
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|m| m.contains("press r on this row") && !m.contains("not retryable")),
+            "Enter on the unavailable parent names its retry: {refusal:?}"
+        );
+        assert!(
+            retry_message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin") && m.contains("available again")),
+            "the remote refused, and the checkout was checked anyway: {retry_message:?}"
+        );
+        assert_eq!(health_after_retry, Some(RepositoryHealth::Available));
+        assert_eq!(saved_after_retry, Some(RepositoryHealth::Available));
+        assert!(
+            runtime_after_enter.is_some(),
+            "Enter opens the default checkout; message: {enter_message:?}"
         );
     }
 

@@ -435,6 +435,9 @@ What the result does:
 - A refresh does not move an existing default row. If you switched that
   checkout to another branch yourself, the refresh records the switch, as
   startup does.
+- A refresh checks the default checkout again whatever the remote answers, so
+  `r` is the retry for an unavailable repository row, where `enter` is
+  refused. Repair the checkout, press `r` on the repository row, then `enter`.
 - A remote default that is not fetched is refused with `git fetch <remote>`
   when nothing is recorded. When a HEAD is recorded, it is kept and the
   message warns that the remote moved, naming `git fetch <remote>`; fetch,
