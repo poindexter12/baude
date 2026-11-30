@@ -1353,7 +1353,9 @@ pub fn ssh_double(dir: &Path, behavior: SshBehavior) -> SshDouble {
             delay.as_secs_f64(),
             upload_pack(upload_pack_repo)
         ),
-        SshBehavior::FloodStderr => "exec yes baude-noise >&2\n".to_owned(),
+        // fd 3 keeps git's pipe from ssh open across the exec: redirecting
+        // stdout alone would close it, and git would see end of file at once.
+        SshBehavior::FloodStderr => "exec yes baude-noise 3>&1 >&2\n".to_owned(),
         SshBehavior::ExitLeavingStderrHolder => format!(
             "sleep 30 </dev/null >/dev/null &\necho $! > {}\nexit 0\n",
             shell_quote(&double.holder_pid_file)
