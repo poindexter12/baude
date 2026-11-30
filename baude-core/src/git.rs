@@ -123,10 +123,24 @@ fn scoped_git(repo: &Path) -> Command {
     command
 }
 
-/// RED shape: no transport deny yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// [`scoped_git`] for a local command: discovery, lookups and the remote HEAD
+/// write. It can never reach the network, so no local command can lazily
+/// fetch a promised object in a partial clone, online or offline. Only
+/// `git ls-remote` in [`query_remote_head`] keeps a transport.
 fn local_git(repo: &Path) -> Command {
-    scoped_git(repo)
+    let mut command = scoped_git(repo);
+    command
+        // The guarantee: a set GIT_ALLOW_PROTOCOL is the whole allow-list and
+        // Git never consults protocol.allow or protocol.<name>.allow
+        // (transport.c v2.39.5 ~946-1031); this replaces any inherited value.
+        .env("GIT_ALLOW_PROTOCOL", "")
+        // Names the intent and stops a promisor fetch on git 2.39.4 and later.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Documents the deny; not relied on, since protocol.<name>.allow and
+        // an inherited GIT_ALLOW_PROTOCOL both override it.
+        .arg("-c")
+        .arg("protocol.allow=never");
+    command
 }
 
 fn git_bytes(
@@ -134,7 +148,7 @@ fn git_bytes(
     args: &[&OsStr],
     operation: &'static str,
 ) -> std::result::Result<Output, RepositoryDiscoveryError> {
-    let output = scoped_git(repo)
+    let output = local_git(repo)
         .args(args)
         .output()
         .map_err(|source| RepositoryDiscoveryError::CommandStart { operation, source })?;
@@ -765,6 +779,14 @@ pub fn reconcile_checkout(
 /// The single deadline for one online resolve: every remote asked during one
 /// resolve shares it, so the whole lookup is bounded, not each query (CONTEXT
 /// "How is the time bound enforced?").
+///
+/// What is bounded: the network query is bounded by this one deadline per
+/// resolve and by cancellation. Local commands (discovery, ref lookups and
+/// the remote HEAD write) are not deadline-bounded, but they never touch the
+/// network: each runs with an empty `GIT_ALLOW_PROTOCOL` and no lazy fetch.
+/// A full resolution therefore costs at most this bound in network time plus
+/// local command time, and quit waits for each worker's current local command
+/// and one 20 ms poll, never for the network.
 pub const REMOTE_QUERY_BOUND: Duration = Duration::from_secs(8);
 
 /// Why a remote gave no usable answer for its default branch.
@@ -1051,7 +1073,7 @@ fn git_probe(
     args: &[&OsStr],
     operation: &'static str,
 ) -> std::result::Result<Output, DefaultBranchUnavailable> {
-    scoped_git(repo).args(args).output().map_err(|error| {
+    local_git(repo).args(args).output().map_err(|error| {
         DefaultBranchUnavailable::UnsupportedCommand {
             operation,
             detail: error.to_string(),
@@ -2122,12 +2144,24 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
     if query.expired() {
         return RemoteAnswer::Silent(RemoteSilence::TimedOut);
     }
+    // The user's ssh command, ssh options and credential helpers are left
+    // alone: their agent, keys, ProxyJump and keychain must keep working.
     let mut command = scoped_git(repo);
     command
+        // No GUI or terminal credential prompt from a helper (git 2.47 and
+        // later; older git ignores the unknown key).
+        .args(["-c", "credential.interactive=false"])
         .args(["ls-remote", "--symref", "--end-of-options"])
         .arg(remote)
         .arg("HEAD")
+        // Git never prompts on the terminal for a username or password.
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Set but empty, so git skips core.askPass and SSH_ASKPASS.
+        .env("GIT_ASKPASS", "")
+        // ssh never runs an askpass program for a passphrase or host key.
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        // Git Credential Manager never opens its interactive UI.
+        .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2410,7 +2444,7 @@ fn record_remote_head(
             operation: OPERATION,
             detail: error.to_string(),
         };
-        let mut child = scoped_git(&snapshot.main_worktree)
+        let mut child = local_git(&snapshot.main_worktree)
             .args(["update-ref", "--no-deref", "--stdin"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
