@@ -355,6 +355,111 @@ tail looks like `<host>/<owner>/<repo>` (e.g. a not-yet-cloned
 destination with the path you typed. No need to back out and re-enter via
 `c`.
 
+## Default branch
+
+Each repository has a default branch: the branch its default checkout is on,
+and the base `w` creates new branches from. baude takes it from the
+repository's remote. It never uses the branch a checkout or worktree happens
+to be on.
+
+### Where the answer comes from
+
+baude considers remotes one at a time, the main branch's upstream remote
+first, then `origin`, and the first remote with evidence decides. A remote's
+evidence is its own answer to `git ls-remote --symref <remote> HEAD` when baude
+asks it (see [Online](#online-asking-the-remote) below), and otherwise its
+recorded `refs/remotes/<remote>/HEAD`, used only when it points at a commit.
+When baude asks a remote and it stays silent, because it is unreachable, too
+slow, or gives no usable answer, a verified recorded HEAD is kept and is
+never replaced by a name guess.
+
+Only when no remote has evidence does baude try `<remote>/main`, then
+`<remote>/master`, again remote by remote. When none of those exists either,
+baude refuses the repository with a message naming
+`git remote set-head <remote> -a`, which asks the remote and records its
+answer.
+
+A main checkout that is detached, or on a branch with no commit yet, is
+refused in this version: check out a local branch, or make the first commit.
+
+### Offline: local evidence only
+
+At startup, when baude is launched inside a folder, when you reopen a
+repository baude already knows, and for branch activation with `w`, baude
+resolves the default from local evidence only: the recorded HEAD, then
+`<remote>/main`, then `<remote>/master`. That resolution asks no remote and
+writes nothing to Git. The operation around it still does what it always did:
+opening a repository can create the default worktree and save its rows, and
+branch activation creates its worktree.
+
+Branch activation also needs the local default branch. When only
+`refs/remotes/<remote>/<branch>` exists, `w` refuses and names
+`git branch --track <branch> refs/remotes/<remote>/<branch>`, which creates
+it, or the `--no-track` form when Git cannot set up tracking for that ref.
+When the local branch exists but does not point at a readable commit, it names
+`git branch -f --track <branch> refs/remotes/<remote>/<branch>` instead. Run
+the command, then press `w` again.
+
+A repository first opened through the daemon or the PWA belongs to neither
+mode. Daemon admission does not ask the remote and does not resolve or
+assign a default checkout in this version; it creates the session's row
+only. The daemon's refresh endpoint, below, records the remote's default in
+Git without creating rows.
+
+### Online: asking the remote
+
+baude asks the remote when you add a repository that is new to baude with `n`
+or `c`, when you press `r` on its repository row, and when a client calls the
+daemon's `POST /repositories/{key}/refresh-default`. It asks even when a HEAD
+is already recorded, so a stale one can be corrected.
+
+Every route gives up after about 8 s, never prompts on the terminal, and uses
+your own ssh setup. An SSH agent such as 1Password may still show an approval
+dialog; an unanswered one is treated as silence, so a verified recorded HEAD
+is kept, and otherwise `<remote>/main` or `<remote>/master` is used. The local
+Git lookups around the query are not timed, but they never touch the network,
+even in a partial clone or under a `protocol.<name>.allow` rule.
+
+The resolution's only Git write is `refs/remotes/<remote>/HEAD`, made after
+baude verifies that the branch exists locally and points at a commit. baude
+never fetches. A plain, non-symbolic `refs/remotes/<remote>/HEAD` is never
+replaced; the message names `git remote set-head <remote> <branch>` instead.
+A name fallback found online is recorded the same way, and a later refresh
+corrects it.
+
+What the result does:
+
+- A recorded HEAD the remote disagrees with is corrected, and the message
+  reports the correction, for example `origin/HEAD corrected from main to
+  release`.
+- A refresh does not move an existing default row. If you switched that
+  checkout to another branch yourself, the refresh records the switch, as
+  startup does.
+- A remote default that is not fetched is refused with `git fetch <remote>`
+  when nothing is recorded. When a HEAD is recorded, it is kept and the
+  message warns that the remote moved, naming `git fetch <remote>`; fetch,
+  then refresh.
+- A refused add stays as an unavailable repository row, and its message ends
+  `fix it, then press r on the repository row`. Fix the cause, then press `r`
+  on that row: the refresh creates and saves the default checkout without
+  starting a session. Press `enter` to open it.
+- A default checkout you removed with `D` stays removed after a refresh (see
+  [After removing the default checkout](#after-removing-the-default-checkout)).
+
+In the TUI, with `n`, `c` and `r`, the query runs in the background and the
+TUI keeps responding. The sidebar shows `resolving…`, on a temporary line for
+an add and on the repository row for a refresh. When the answer lands, an add
+creates the default checkout and saves its rows as before. Quitting cancels a
+query that is still running. Pressing `r` again while one is running says
+baude is still asking.
+
+Through the daemon endpoint, the HTTP request waits for the answer, at most
+about 8 s, and shows no resolving indicator. The daemon keeps serving other
+requests meanwhile. A refresh that has started finishes and records its answer
+even if the client disconnects, because its work runs to the end on a blocking
+thread. A second refresh of the same repository while one is running is
+refused with 409, and more than four refreshes at once with 503.
+
 ## Worktrees
 
 Each admitted repository remains visible as a parent even when none of its
