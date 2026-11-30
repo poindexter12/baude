@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -745,6 +746,45 @@ pub fn reconcile_checkout(
     Ok(snapshot)
 }
 
+/// The single deadline for one online resolve: every remote asked during one
+/// resolve shares it, so the whole lookup is bounded, not each query (CONTEXT
+/// "How is the time bound enforced?").
+pub const REMOTE_QUERY_BOUND: Duration = Duration::from_secs(8);
+
+/// Why a remote gave no usable answer for its default branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteSilence {
+    /// The name is not a configured remote, so it was never queried.
+    NotAsked,
+    /// The remote answered without one usable `ref: refs/heads/<branch>\tHEAD` line.
+    NoSymref,
+    /// The query failed to run or exited non-zero; `detail` is git's stderr and
+    /// is never shown to the user, because it can carry a credential-bearing URL.
+    Unreachable { detail: String },
+    /// The resolve's deadline passed before the remote answered.
+    TimedOut,
+}
+
+/// Where a resolved default branch came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultBranchSource {
+    /// A verified `refs/remotes/<remote>/HEAD`, read offline.
+    Recorded,
+    /// The remote's own answer, which the recorded HEAD now matches.
+    Remote,
+    /// The remote's answer replaced a recorded HEAD; `from` is the full old target.
+    Corrected { from: String },
+    /// The remote gave no answer, so the verified recorded HEAD was kept.
+    KeptRecorded { silence: RemoteSilence },
+    /// The remote names `branch`, which is not fetched; the recorded HEAD was kept.
+    RemoteMovedUnfetched { branch: String },
+    /// No remote evidence; a conventional name was used, and recorded when `recorded`.
+    NameFallback {
+        silence: RemoteSilence,
+        recorded: bool,
+    },
+}
+
 /// A locally verified remote default and its exact local/remote ref names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultBranch {
@@ -752,6 +792,91 @@ pub struct DefaultBranch {
     pub remote_ref: String,
     pub local_branch: String,
     pub local_ref: String,
+    pub source: DefaultBranchSource,
+}
+
+/// One online resolve's deadline, computed once at construction.
+// Plan 23-03 makes the online entry points `pub` once `query_remote_head`
+// enforces this deadline (review 23-01 suggestion).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemoteQuery {
+    deadline: Instant,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl RemoteQuery {
+    pub(crate) fn within(bound: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + bound,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+/// The immediate state of `refs/remotes/<remote>/HEAD`, never a followed chain:
+/// the baseline a write compares against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObservedHead {
+    Absent,
+    Direct { oid: String },
+    Symbolic { target: String },
+}
+
+/// A read-only answer to "what is this repository's default branch?", made by
+/// asking its remote. Nothing is written until [`apply_default_branch_proposal`].
+// Plan 23-03 makes this `pub` together with the deadline-enforcing query.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultBranchProposal {
+    default: DefaultBranch,
+    common_dir: PathBuf,
+    remote: String,
+    observed_head: ObservedHead,
+    relied_target: Option<String>,
+    record_target: Option<String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl DefaultBranchProposal {
+    pub(crate) fn default(&self) -> &DefaultBranch {
+        &self.default
+    }
+
+    pub(crate) fn writes(&self) -> bool {
+        self.record_target.is_some()
+    }
+}
+
+/// Ask the repository's remotes for its default branch, writing nothing.
+// Plan 23-03 makes this `pub` once the query enforces its deadline.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn propose_remote_default_branch(
+    _snapshot: &RepositorySnapshot,
+    _query: &RemoteQuery,
+) -> std::result::Result<DefaultBranchProposal, DefaultBranchUnavailable> {
+    Err(DefaultBranchUnavailable::NoCandidate {
+        remotes: Vec::new(),
+    })
+}
+
+/// Recheck a proposal against the repository and record it.
+// Plan 23-03 makes this `pub` once the query enforces its deadline.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_default_branch_proposal(
+    _snapshot: &RepositorySnapshot,
+    proposal: &DefaultBranchProposal,
+) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
+    Ok(proposal.default.clone())
+}
+
+/// The branch named by the exact `ref: refs/heads/<branch>\tHEAD` line.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_symref_head(_stdout: &str) -> Option<&str> {
+    None
 }
 
 /// Actionable reasons why local Git metadata cannot authorize a default checkout.
@@ -1060,6 +1185,7 @@ pub fn resolve_default_branch(
                 remote_ref: target,
                 local_branch: local_branch.clone(),
                 local_ref: format!("refs/heads/{local_branch}"),
+                source: DefaultBranchSource::Recorded,
             });
         }
         if verified.status.code() != Some(1) {
@@ -1234,6 +1360,10 @@ fn record_remote_head(
         remote_ref,
         local_ref: format!("refs/heads/{local_branch}"),
         local_branch,
+        source: DefaultBranchSource::NameFallback {
+            silence: RemoteSilence::NotAsked,
+            recorded: true,
+        },
     })
 }
 
@@ -3837,14 +3967,62 @@ mod tests {
         removal_status_arguments, remove_verified_worktree,
         remove_verified_worktree_with_post_remove_hook, resolve_default_branch,
         verified_remove_arguments, BranchActivation, BranchActivationError,
-        BranchActivationOutcome, DefaultBranchUnavailable, DefaultWorktreeOutcome,
+        BranchActivationOutcome, DefaultBranch, DefaultBranchUnavailable, DefaultWorktreeOutcome,
         EnsureDefaultWorktreeError, InspectionError, ManagedScope, ReconciliationUnavailable,
         RemovalBlocker, RemovalPostconditionFailure, RemovalSafety, RemoveVerifiedError,
-        RepositoryDiscoveryError,
+        RepositoryDiscoveryError, RepositorySnapshot,
+    };
+    use super::{
+        apply_default_branch_proposal, propose_remote_default_branch, DefaultBranchSource,
+        RemoteQuery, RemoteSilence,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
+
+    /// Propose a default from the remote and apply it on the same snapshot:
+    /// the whole online round trip later tests of this phase build on.
+    fn ask_and_apply(
+        snapshot: &RepositorySnapshot,
+        bound: Duration,
+    ) -> Result<DefaultBranch, DefaultBranchUnavailable> {
+        let proposal = propose_remote_default_branch(snapshot, &RemoteQuery::within(bound))?;
+        apply_default_branch_proposal(snapshot, &proposal)
+    }
+
+    /// Exit status and trimmed stdout of one read-only fixture Git command.
+    /// The repository overrides are removed, so it reads the repository it
+    /// names even when a test process inherits them.
+    fn git_read(cwd: &Path, args: &[&str]) -> (Option<i32>, String) {
+        let output = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("run fixture Git read");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )
+    }
+
+    /// `git symbolic-ref -q refs/remotes/<remote>/HEAD`: exit 1 when the
+    /// remote HEAD is absent or not symbolic, else its (followed) target.
+    fn recorded_remote_head(repo: &Path, remote: &str) -> (Option<i32>, String) {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        git_read(repo, &["symbolic-ref", "-q", &head])
+    }
+
+    /// [`git_ok`] for plain string arguments.
+    fn git_run(cwd: &Path, args: &[&str]) -> String {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        String::from_utf8_lossy(&git_ok(cwd, &args)).trim().to_owned()
+    }
 
     /// A scope no fixture path sits under, for tests about something else.
     fn unscoped() -> ManagedScope {
@@ -3877,6 +4055,27 @@ mod tests {
                 },
             );
             repo
+        }
+
+        /// The `git init` + `remote add origin` + `push -u origin <branch>` shape against a
+        /// real bare origin, so `git ls-remote` gets a real answer. Leaves no
+        /// `refs/remotes/origin/HEAD`. Returns `(repo, origin)`.
+        fn pushed(&self, name: &str, branch: &str) -> (PathBuf, PathBuf) {
+            let repo = self.root.join(name);
+            let origin = self.root.join(format!("{name}-origin.git"));
+            crate::testing::pushed_repo(
+                &origin,
+                &repo,
+                &crate::testing::CommittedRepo {
+                    branch: Some(branch),
+                    file: "tracked.txt",
+                    contents: b"fixture\n",
+                    name: "Baude Test",
+                    email: "baude@example.invalid",
+                    message: "fixture",
+                },
+            );
+            (repo, origin)
         }
 
         fn unborn_repo(&self, relative: impl AsRef<Path>) -> PathBuf {
@@ -4413,6 +4612,121 @@ mod tests {
                 resolve_default_branch(&discover_repository(&dangling).unwrap()),
                 Err(DefaultBranchUnavailable::DanglingTarget { .. })
             ));
+        }
+
+        /// The tracer for the whole phase: on the pushed shape the remote is asked
+        /// with a real `git ls-remote`, the proposal writes nothing, apply records
+        /// the answer, and the offline resolver then reads it back as recorded.
+        #[test]
+        fn online_resolve_records_the_remote_answer_on_the_pushed_shape() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("pushed", "main");
+            assert_eq!(
+                recorded_remote_head(&repo, "origin").0,
+                Some(1),
+                "the pushed shape starts without refs/remotes/origin/HEAD"
+            );
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal = propose_remote_default_branch(
+                &snapshot,
+                &RemoteQuery::within(Duration::from_secs(8)),
+            )
+            .unwrap();
+            let default = proposal.default().clone();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(default.remote_ref, "refs/remotes/origin/main");
+            assert_eq!(default.local_ref, "refs/heads/main");
+            assert_eq!(default.source, DefaultBranchSource::Remote);
+            assert!(proposal.writes());
+            assert_eq!(
+                recorded_remote_head(&repo, "origin").0,
+                Some(1),
+                "a proposal writes nothing"
+            );
+
+            let applied = apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(applied, default);
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.local_branch, "main");
+            assert_eq!(offline.source, DefaultBranchSource::Recorded);
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let second = propose_remote_default_branch(
+                &snapshot,
+                &RemoteQuery::within(Duration::from_secs(8)),
+            )
+            .unwrap();
+            assert_eq!(second.default().source, DefaultBranchSource::Remote);
+            assert!(!second.writes());
+            apply_default_branch_proposal(&snapshot, &second).unwrap();
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+    }
+
+    /// Pure parsing of `git ls-remote --symref <remote> HEAD` output, fed the
+    /// shapes probed on git 2.54.0 and 2.39.5 (RESEARCH Q1).
+    mod remote_head_parse {
+        use crate::git::parse_symref_head;
+
+        const OID: &str = "d8ea53b4748bb4568a5c31cd97a58a3137c1cbbf";
+
+        #[test]
+        fn parse_symref_head_reads_a_bare_answer() {
+            let stdout = format!("ref: refs/heads/main\tHEAD\n{OID}\tHEAD\n");
+            assert_eq!(parse_symref_head(&stdout), Some("main"));
+        }
+
+        #[test]
+        fn parse_symref_head_preserves_a_slash_branch() {
+            let stdout = format!("ref: refs/heads/team/default\tHEAD\n{OID}\tHEAD\n");
+            assert_eq!(parse_symref_head(&stdout), Some("team/default"));
+        }
+
+        #[test]
+        fn parse_symref_head_treats_empty_output_as_no_answer() {
+            assert_eq!(parse_symref_head(""), None);
+        }
+
+        #[test]
+        fn parse_symref_head_treats_a_detached_remote_as_no_answer() {
+            let stdout = format!("{OID}\tHEAD\n");
+            assert_eq!(parse_symref_head(&stdout), None);
+        }
+
+        #[test]
+        fn parse_symref_head_ignores_a_non_bare_remotes_tracking_head_line() {
+            let stdout = format!(
+                "ref: refs/heads/feat\tHEAD\n{OID}\tHEAD\n\
+                 ref: refs/remotes/origin/main\trefs/remotes/origin/HEAD\n\
+                 {OID}\trefs/remotes/origin/HEAD\n"
+            );
+            assert_eq!(parse_symref_head(&stdout), Some("feat"));
+        }
+
+        #[test]
+        fn parse_symref_head_treats_conflicting_head_lines_as_no_answer() {
+            let stdout = "ref: refs/heads/main\tHEAD\nref: refs/heads/other\tHEAD\n";
+            assert_eq!(parse_symref_head(stdout), None);
+        }
+
+        #[test]
+        fn parse_symref_head_rejects_a_target_outside_refs_heads() {
+            assert_eq!(parse_symref_head("ref: refs/tags/v1\tHEAD\n"), None);
+        }
+
+        #[test]
+        fn parse_symref_head_rejects_an_empty_branch() {
+            assert_eq!(parse_symref_head("ref: refs/heads/\tHEAD\n"), None);
         }
     }
 
