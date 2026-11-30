@@ -1271,7 +1271,9 @@ pub struct SshDouble {
     pub pid_file: PathBuf,
     /// Every argument git passed, one per line.
     pub args_file: PathBuf,
-    /// The double's environment, as `env` prints it.
+    /// The double's `GIT_*`, `SSH_ASKPASS*` and `GCM_*` variables, as `env`
+    /// prints them. Nothing else is recorded: the rest of a developer's
+    /// environment can hold credentials, and a failed assertion prints this.
     pub env_file: PathBuf,
     /// `tty` when the double could open `/dev/tty`, else `no-tty`.
     pub tty_file: PathBuf,
@@ -1321,15 +1323,18 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// Write an executable `/bin/sh` ssh double in `dir` that behaves as
+/// Write an executable `/bin/sh` ssh double, `dir/ssh`, that behaves as
 /// `behavior`. It accepts every appended argument. Given `-G` it exits 0, as
-/// git's OpenSSH variant probe expects. Otherwise it records its pid, its
-/// arguments, its environment and whether it can open `/dev/tty`, then acts.
+/// git's OpenSSH variant probe expects when a command's name is not `ssh`. Otherwise it records its pid, its
+/// arguments, the variables that steer prompting and whether it can open
+/// `/dev/tty`, then acts.
 pub fn ssh_double(dir: &Path, behavior: SshBehavior) -> SshDouble {
     std::fs::create_dir_all(dir)
         .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
     let double = SshDouble {
-        command: dir.join("ssh-double"),
+        // Named `ssh`, as a user's `core.sshCommand` usually is, so git
+        // treats it as OpenSSH without first running its `-G` variant probe.
+        command: dir.join("ssh"),
         pid_file: dir.join("ssh.pid"),
         args_file: dir.join("ssh.args"),
         env_file: dir.join("ssh.env"),
@@ -1378,7 +1383,7 @@ pub fn ssh_double(dir: &Path, behavior: SshBehavior) -> SshDouble {
          echo $$ > {pid}\n\
          : > {args}\n\
          for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> {args}; done\n\
-         env > {env}\n\
+         env | grep -E '^(GIT_|SSH_ASKPASS|GCM_)' > {env}\n\
          if ( : < /dev/tty ) 2>/dev/null; then echo tty > {tty}; else echo no-tty > {tty}; fi\n\
          {action}",
         pid = shell_quote(&double.pid_file),

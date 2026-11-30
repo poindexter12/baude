@@ -123,6 +123,12 @@ fn scoped_git(repo: &Path) -> Command {
     command
 }
 
+/// RED shape: no transport deny yet.
+#[cfg_attr(not(test), allow(dead_code))]
+fn local_git(repo: &Path) -> Command {
+    scoped_git(repo)
+}
+
 fn git_bytes(
     repo: &Path,
     args: &[&OsStr],
@@ -8025,6 +8031,494 @@ mod tests {
             }
             assert_eq!(last, ChunkRead::Closed);
             assert_eq!(buffer.len(), 16 * 1024);
+        }
+
+        /// Each line the ssh double recorded in `file`.
+        fn recorded_lines(file: &Path) -> Vec<String> {
+            std::fs::read_to_string(file)
+                .unwrap_or_else(|error| panic!("read {}: {error}", file.display()))
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The query can neither prompt nor reach a terminal: ssh sees every
+        /// documented non-interactive switch and cannot open `/dev/tty`.
+        #[test]
+        fn remote_query_runs_without_a_terminal_or_prompts() {
+            until_ssh_ran(|| {
+                let fixture = GitFixture::new();
+                let (repo, _origin) = fixture.pushed("no-prompt", "main");
+                let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+                use_ssh_double(&repo, "origin", &double);
+
+                // The bound is not what this test is about: it only has to
+                // let the double reach its records under a loaded suite.
+                let snapshot = discover_repository(&repo).unwrap();
+                propose_remote_default_branch(
+                    &snapshot,
+                    &RemoteQuery::within(Duration::from_millis(2000)),
+                )
+                .unwrap();
+                // The tty file is the double's last record before it hangs.
+                if !double.tty_file.exists() {
+                    return false;
+                }
+                let env = recorded_lines(&double.env_file);
+                for line in [
+                    "GIT_TERMINAL_PROMPT=0",
+                    "GIT_ASKPASS=",
+                    "SSH_ASKPASS_REQUIRE=never",
+                    "GCM_INTERACTIVE=never",
+                ] {
+                    assert!(
+                        env.iter().any(|recorded| recorded == line),
+                        "ssh did not see {line}: {env:?}"
+                    );
+                }
+                assert_eq!(recorded_lines(&double.tty_file), ["no-tty"]);
+                true
+            });
+        }
+
+        /// Marks the re-executed child of the PTY test: names its repository.
+        const PTY_QUERY_CHILD: &str = "BAUDE_PTY_QUERY_CHILD";
+        /// Where the PTY child writes what it saw.
+        const PTY_QUERY_OUT: &str = "BAUDE_PTY_QUERY_OUT";
+
+        /// The query is started from a process whose controlling terminal is
+        /// a real PTY, and ssh still cannot reach it. Proving the child had a
+        /// terminal first keeps this from passing merely because the test
+        /// runner has none (review 23-03 MEDIUM).
+        #[test]
+        fn remote_query_launched_from_a_controlling_pty_never_reaches_it() {
+            if let Some(repo) = std::env::var_os(PTY_QUERY_CHILD) {
+                let out = PathBuf::from(std::env::var_os(PTY_QUERY_OUT).expect("PTY out dir"));
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .expect("the PTY child must have a controlling terminal");
+                std::fs::write(out.join("child.tty"), "tty").unwrap();
+                let snapshot = discover_repository(Path::new(&repo)).unwrap();
+                let default = ask_and_apply(&snapshot, Duration::from_secs(5)).unwrap();
+                std::fs::write(out.join("child.result"), format!("{:?}", default.source)).unwrap();
+                return;
+            }
+            use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+            use std::io::Read;
+
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("pty", "main");
+            let double = ssh_double(
+                &fixture.root.join("ssh"),
+                SshBehavior::Answer {
+                    upload_pack_repo: origin,
+                },
+            );
+            use_ssh_double(&repo, "origin", &double);
+            let out = fixture.root.join("pty-out");
+            std::fs::create_dir_all(&out).unwrap();
+
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "git::tests::remote_query::remote_query_launched_from_a_controlling_pty_never_reaches_it",
+                "--nocapture",
+                "--test-threads=1",
+            ]);
+            command.cwd(std::env::current_dir().unwrap());
+            command.env(PTY_QUERY_CHILD, &repo);
+            command.env(PTY_QUERY_OUT, &out);
+            let mut child = pair.slave.spawn_command(command).unwrap();
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (sender, transcript) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = reader.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    all.extend_from_slice(&chunk[..read]);
+                }
+                let _ = sender.send(all);
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!("the PTY child did not finish within 20 s");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            drop(pair.master);
+            let transcript = transcript
+                .recv_timeout(Duration::from_secs(5))
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            assert!(status.success(), "the PTY child failed:\n{transcript}");
+            assert!(
+                transcript.contains("1 passed"),
+                "the PTY child must have RUN the case:\n{transcript}"
+            );
+
+            assert_eq!(
+                std::fs::read_to_string(out.join("child.tty")).unwrap(),
+                "tty",
+                "the query's parent had a controlling terminal"
+            );
+            assert_eq!(recorded_lines(&double.tty_file), ["no-tty"]);
+            assert_eq!(
+                std::fs::read_to_string(out.join("child.result")).unwrap(),
+                "Remote"
+            );
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        /// git runs the repository's own `core.sshCommand`, and a remote
+        /// reached through it answers normally; baude adds no ssh of its own.
+        #[test]
+        fn remote_query_answers_through_the_users_ssh_command() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("users-ssh", "main");
+            let double = ssh_double(
+                &fixture.root.join("ssh"),
+                SshBehavior::Answer {
+                    upload_pack_repo: origin,
+                },
+            );
+            use_ssh_double(&repo, "origin", &double);
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal = propose_remote_default_branch(
+                &snapshot,
+                &RemoteQuery::within(Duration::from_secs(10)),
+            )
+            .unwrap();
+            assert_eq!(proposal.default().local_branch, "main");
+            assert_eq!(proposal.default().source, DefaultBranchSource::Remote);
+
+            let args = recorded_lines(&double.args_file);
+            assert!(
+                args.iter().any(|arg| arg == "example.invalid"),
+                "ssh was not given the remote's host: {args:?}"
+            );
+            assert!(
+                args.iter().any(|arg| arg.starts_with("git-upload-pack")),
+                "ssh was not asked to run git-upload-pack: {args:?}"
+            );
+            let env = recorded_lines(&double.env_file);
+            assert!(
+                !env.iter().any(|line| line.starts_with("GIT_SSH_COMMAND=")),
+                "baude must not override the ssh command: {env:?}"
+            );
+        }
+
+        /// Two silent remotes share one deadline: the second is not given a
+        /// bound of its own.
+        #[test]
+        fn remote_query_uses_one_deadline_across_remotes() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("one-deadline", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            git_run(
+                &repo,
+                &[
+                    "remote",
+                    "add",
+                    "upstream",
+                    "ssh://example.invalid/team/repo.git",
+                ],
+            );
+            use_ssh_double(&repo, "origin", &double);
+            use_ssh_double(&repo, "upstream", &double);
+            git_run(&repo, &["config", "branch.main.remote", "upstream"]);
+            git_run(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let started = Instant::now();
+            let proposal = propose_remote_default_branch(
+                &snapshot,
+                &RemoteQuery::within(Duration::from_millis(1500)),
+            )
+            .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(2600),
+                "two silent remotes must share one 1500 ms bound, took {elapsed:?}"
+            );
+            let default = proposal.default();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::TimedOut,
+                    recorded: true,
+                }
+            );
+        }
+    }
+
+    /// Local resolver commands never reach the network: no transport, no lazy
+    /// fetch, whatever the user or a parent process allows.
+    mod local_transport {
+        use super::*;
+        use crate::git::{local_git, scoped_git};
+
+        /// Whether `oid` is in `repo`'s object store, asked so that the
+        /// question itself can never fetch on any git version: its own empty
+        /// allow-list, no lazy fetch and `protocol.allow=never`, never through
+        /// `local_git`, so a regression there cannot also blind this check.
+        fn object_present_without_transport(repo: &Path, oid: &str) -> bool {
+            Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "protocol.allow=never", "cat-file", "-e", oid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run git cat-file")
+                .success()
+        }
+
+        /// A blobless partial clone whose recorded `origin/HEAD` names commit
+        /// X, which the clone never fetched but its promisor origin holds: a
+        /// loose `refs/remotes/origin/extra` stands in for a promised commit a
+        /// fetch never brought in, the only way to get the shape without a
+        /// network fetch. Returns `(clone, X)`.
+        fn partial_clone_with_unfetched_head(
+            fixture: &GitFixture,
+            name: &str,
+        ) -> (PathBuf, String) {
+            let (work, origin) = fixture.pushed(name, "main");
+            git_run(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            git_run(
+                &origin,
+                &["config", "uploadpack.allowAnySHA1InWant", "true"],
+            );
+            let url = format!("file://{}", origin.display());
+            let clone = fixture.root.join(format!("{name}-clone"));
+            git_run(
+                &fixture.root,
+                &[
+                    "clone",
+                    "-q",
+                    "--filter=blob:none",
+                    &url,
+                    clone.to_str().unwrap(),
+                ],
+            );
+            git_run(&work, &["switch", "-q", "-c", "extra"]);
+            std::fs::write(work.join("extra.txt"), "extra\n").unwrap();
+            git_run(&work, &["add", "extra.txt"]);
+            git_run(&work, &["commit", "-q", "-m", "extra"]);
+            git_run(&work, &["push", "-q", "origin", "extra"]);
+            let oid = git_run(&work, &["rev-parse", "HEAD"]);
+
+            let loose = clone.join(".git/refs/remotes/origin/extra");
+            std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+            std::fs::write(&loose, format!("{oid}\n")).unwrap();
+            git_run(
+                &clone,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/extra",
+                ],
+            );
+            assert!(
+                !object_present_without_transport(&clone, &oid),
+                "the fixture clone must not hold X yet"
+            );
+            (clone, oid)
+        }
+
+        /// The offline resolve on `clone`: its result, and whether X is now present.
+        fn offline_resolve_fetched(clone: &Path, oid: &str) -> (bool, bool) {
+            let snapshot = discover_repository(clone).unwrap();
+            let dangling = matches!(
+                resolve_default_branch(&snapshot),
+                Err(DefaultBranchUnavailable::DanglingTarget { .. })
+            );
+            (dangling, object_present_without_transport(clone, oid))
+        }
+
+        /// The plain-git control: the promisor would have served X.
+        fn plain_git_fetches(clone: &Path, oid: &str) {
+            let (status, _) = git_read(
+                clone,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/remotes/origin/extra^{commit}",
+                ],
+            );
+            assert_eq!(status, Some(0), "plain git must lazily fetch X");
+            assert!(
+                object_present_without_transport(clone, oid),
+                "the control must have brought X in"
+            );
+        }
+
+        /// Re-execute this test binary for `test` with `GIT_ALLOW_PROTOCOL=file`
+        /// inherited plus `markers`; the child writes its result to `out`.
+        fn run_child_with_inherited_allow(
+            test: &str,
+            markers: &[(&str, &OsStr)],
+            out: &Path,
+        ) -> String {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .envs(markers.iter().copied())
+                .env(CHILD_OUT, out)
+                .output()
+                .expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have RUN the case:\n{stdout}"
+            );
+            std::fs::read_to_string(out).expect("the child wrote its result")
+        }
+
+        /// Where a re-executed child writes its result.
+        const CHILD_OUT: &str = "BAUDE_ALLOW_PROTOCOL_OUT";
+
+        /// On a blobless partial clone whose recorded HEAD names a promised
+        /// commit that was never fetched, the offline resolve reads it as
+        /// dangling and fetches nothing.
+        #[test]
+        fn local_resolve_never_lazy_fetches_from_a_promisor() {
+            let fixture = GitFixture::new();
+            let (clone, oid) = partial_clone_with_unfetched_head(&fixture, "promisor");
+
+            let (dangling, present) = offline_resolve_fetched(&clone, &oid);
+            assert!(dangling, "the offline resolve must read X as dangling");
+            assert!(!present, "the offline resolve fetched X from the promisor");
+
+            plain_git_fetches(&clone, &oid);
+        }
+
+        /// `ls-remote` through each builder, from `repo`: the exit codes of
+        /// `local_git` and `scoped_git`, and whether the second printed HEAD.
+        fn ls_remote_pair(repo: &Path) -> String {
+            let local = local_git(repo)
+                .args(["ls-remote", "origin", "HEAD"])
+                .output()
+                .unwrap();
+            let scoped = scoped_git(repo)
+                .args(["ls-remote", "origin", "HEAD"])
+                .output()
+                .unwrap();
+            let head = String::from_utf8_lossy(&scoped.stdout)
+                .lines()
+                .any(|line| line.ends_with("\tHEAD"));
+            format!(
+                "local={} scoped={} head={head}",
+                local.status.success(),
+                scoped.status.success()
+            )
+        }
+
+        /// Marks the child of the transport test: names its repository.
+        const ALLOW_PROTOCOL_CHILD: &str = "BAUDE_ALLOW_PROTOCOL_CHILD";
+
+        /// The transport deny holds against a repository `protocol.file.allow`
+        /// rule and an inherited `GIT_ALLOW_PROTOCOL` (review cycle 3, 23-03
+        /// HIGH). ls-remote reads no objects, so only the deny can fail it.
+        #[test]
+        fn local_git_denies_transport_despite_allow_overrides() {
+            if let Some(repo) = std::env::var_os(ALLOW_PROTOCOL_CHILD) {
+                let out = std::env::var_os(CHILD_OUT).expect("child out file");
+                std::fs::write(out, ls_remote_pair(Path::new(&repo))).unwrap();
+                return;
+            }
+            let fixture = GitFixture::new();
+            let expected = "local=false scoped=true head=true";
+
+            let (rule, _) = fixture.pushed("allow-rule", "main");
+            git_run(&rule, &["config", "protocol.file.allow", "always"]);
+            assert_eq!(ls_remote_pair(&rule), expected, "repository allow rule");
+
+            let (inherited, _) = fixture.pushed("allow-env", "main");
+            let result = run_child_with_inherited_allow(
+                "git::tests::local_transport::local_git_denies_transport_despite_allow_overrides",
+                &[(ALLOW_PROTOCOL_CHILD, inherited.as_os_str())],
+                &fixture.root.join("allow-env.result"),
+            );
+            assert_eq!(result, expected, "inherited GIT_ALLOW_PROTOCOL=file");
+        }
+
+        /// Marks the child of the lazy-fetch override test: names its clone.
+        const LAZY_FETCH_CHILD: &str = "BAUDE_LAZY_FETCH_CHILD";
+        /// The clone's missing commit, for the child.
+        const LAZY_FETCH_OID: &str = "BAUDE_LAZY_FETCH_OID";
+
+        /// The partial-clone resolve still fetches nothing under a repository
+        /// allow rule or an inherited allow-list.
+        #[test]
+        fn local_resolve_never_lazy_fetches_despite_allow_overrides() {
+            if let Some(clone) = std::env::var_os(LAZY_FETCH_CHILD) {
+                let oid = std::env::var(LAZY_FETCH_OID).expect("child oid");
+                let out = std::env::var_os(CHILD_OUT).expect("child out file");
+                let (dangling, present) = offline_resolve_fetched(Path::new(&clone), &oid);
+                std::fs::write(out, format!("dangling={dangling} present={present}")).unwrap();
+                return;
+            }
+            let fixture = GitFixture::new();
+
+            let (rule, oid) = partial_clone_with_unfetched_head(&fixture, "lazy-rule");
+            git_run(&rule, &["config", "protocol.file.allow", "always"]);
+            assert_eq!(
+                offline_resolve_fetched(&rule, &oid),
+                (true, false),
+                "repository allow rule: dangling, and X still missing"
+            );
+            plain_git_fetches(&rule, &oid);
+
+            let (inherited, oid) = partial_clone_with_unfetched_head(&fixture, "lazy-env");
+            let result = run_child_with_inherited_allow(
+                "git::tests::local_transport::local_resolve_never_lazy_fetches_despite_allow_overrides",
+                &[
+                    (LAZY_FETCH_CHILD, inherited.as_os_str()),
+                    (LAZY_FETCH_OID, OsStr::new(&oid)),
+                ],
+                &fixture.root.join("lazy-env.result"),
+            );
+            assert_eq!(
+                result, "dangling=true present=false",
+                "inherited GIT_ALLOW_PROTOCOL=file"
+            );
+            plain_git_fetches(&inherited, &oid);
         }
     }
 
