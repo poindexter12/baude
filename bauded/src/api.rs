@@ -10067,6 +10067,264 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert!(body.contains("nothing was recorded"), "{body}");
         }
+
+        // ---- concurrency: a silent remote holds no lock and no reservation ----
+
+        type RequestTask =
+            tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>;
+
+        /// Start `request` as its own task and return its handle.
+        ///
+        /// The spawned future is a plain `oneshot` holding no redirect guard,
+        /// so it is `Send`. Redirects still reach the handler: on a
+        /// current-thread runtime every task is polled on the test thread,
+        /// where the test body's one fixture scope is installed, and the
+        /// handler's own `capture()` carries it into `spawn_blocking`. On a
+        /// multi-thread runtime a worker thread would poll the request with no
+        /// redirect at all, so that flavor is refused here, loudly.
+        fn spawn_request(app: &Router, request: Request<Body>) -> RequestTask {
+            assert_eq!(
+                tokio::runtime::Handle::current().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread,
+                "spawned requests see the test thread's redirects only on a current-thread runtime"
+            );
+            tokio::spawn(app.clone().oneshot(request))
+        }
+
+        /// The status and raw body of a spawned request.
+        async fn finished(task: RequestTask) -> (StatusCode, String) {
+            let response = task.await.unwrap().unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        /// Wait, yielding to the runtime, until the ssh double has started: its
+        /// pid file exists. Bounded at five seconds.
+        async fn double_started(double: &baude_core::testing::SshDouble) -> i32 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(pid) = baude_core::testing::SshDouble::recorded_pid(&double.pid_file) {
+                    return pid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the ssh double never started within 5 s"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// Point `repo`'s origin at a fresh ssh double under `dir`.
+        fn wire_double(
+            repo: &Path,
+            dir: &Path,
+            behavior: baude_core::testing::SshBehavior,
+        ) -> baude_core::testing::SshDouble {
+            let double = baude_core::testing::ssh_double(dir, behavior);
+            baude_core::testing::use_ssh_double(repo, "origin", &double);
+            double
+        }
+
+        fn scheduled(shared: &Shared) -> usize {
+            crate::manager::lock(shared)
+                .default_refreshes()
+                .scheduled_for_test()
+        }
+
+        /// Remove the whole repository through `POST /removals/preview` and
+        /// `POST /removals`, returning the removal's status and body.
+        async fn remove_repository(app: &Router, key: u64) -> (StatusCode, String) {
+            let report = preview_target(app, &serde_json::json!({ "repository": key })).await;
+            removal_call(app, "/removals", &report).await
+        }
+
+        #[tokio::test]
+        async fn refresh_default_serves_other_requests_while_the_remote_is_silent() {
+            let fixture = refresh_fixture("refresh-silent").await;
+            let double = wire_double(
+                &fixture.repo_path,
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            crate::manager::lock(&fixture.shared)
+                .set_remote_query_bound_for_test(Duration::from_millis(3000));
+
+            let refresh_task = spawn_request(&fixture.app, refresh_request(fixture.key));
+            let pid = double_started(&double).await;
+            let asked = Instant::now();
+            let rows = fixture.app.clone().oneshot(get("/rows")).await.unwrap();
+            let rows_took = asked.elapsed();
+            let still_pending = !refresh_task.is_finished();
+
+            assert_eq!(rows.status(), StatusCode::OK);
+            assert!(
+                rows_took < Duration::from_secs(1),
+                "GET /rows took {rows_took:?} while the remote was silent"
+            );
+            assert!(still_pending, "the refresh was still waiting on the remote");
+            let (status, body) = finished(refresh_task).await;
+            let json = ok_json(status, &body);
+            assert_eq!(json["outcome"], "fallback", "{body}");
+            assert_eq!(json["branch"], "main", "{body}");
+            assert!(
+                baude_core::testing::process_is_gone(pid, Duration::from_secs(5)),
+                "the silent ssh double {pid} is gone after the bound"
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_refuses_a_second_refresh_of_the_same_repository() {
+            let fixture = refresh_fixture("refresh-duplicate").await;
+            let double = wire_double(
+                &fixture.repo_path,
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            crate::manager::lock(&fixture.shared)
+                .set_remote_query_bound_for_test(Duration::from_millis(3000));
+
+            let first = spawn_request(&fixture.app, refresh_request(fixture.key));
+            double_started(&double).await;
+            let scheduled_before = scheduled(&fixture.shared);
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+            let scheduled_after = scheduled(&fixture.shared);
+
+            assert_eq!(scheduled_before, 1);
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains("already running"), "{body}");
+            assert_eq!(
+                scheduled_after, scheduled_before,
+                "the refused refresh scheduled no blocking work"
+            );
+            let (status, body) = finished(first).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        #[tokio::test]
+        async fn refresh_default_refuses_refreshes_beyond_capacity() {
+            let fixture = refresh_fixture("refresh-capacity").await;
+            // A second pushed repository under the same root and the same
+            // redirect scope: no second fixture owner.
+            let second = fixture.root.join("second");
+            baude_core::testing::pushed_repo(
+                &fixture.root.join("second.git"),
+                &second,
+                &FIXTURE_REPO,
+            );
+            let second = second.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &second, None).await;
+            let rows = rows_body(&fixture.app).await;
+            let second_key = rows["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"].as_str() == second.to_str())
+                .and_then(|row| row["repository_key"].as_u64())
+                .unwrap_or_else(|| panic!("the second repository has a row: {rows}"));
+            let first_double = wire_double(
+                &fixture.repo_path,
+                &fixture.root.join("ssh-first"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            let second_double = wire_double(
+                &second,
+                &fixture.root.join("ssh-second"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            {
+                let mut manager = crate::manager::lock(&fixture.shared);
+                manager.set_remote_query_bound_for_test(Duration::from_millis(3000));
+                manager.set_default_refresh_capacity_for_test(1);
+            }
+
+            let first = spawn_request(&fixture.app, refresh_request(fixture.key));
+            double_started(&first_double).await;
+            let scheduled_before = scheduled(&fixture.shared);
+            let (status, body) = refresh(&fixture.app, second_key).await;
+            let scheduled_after = scheduled(&fixture.shared);
+
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(
+                scheduled_after, scheduled_before,
+                "the refused refresh scheduled no blocking work"
+            );
+            let (status, body) = finished(first).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                baude_core::testing::SshDouble::recorded_pid(&second_double.pid_file).is_none(),
+                "the refused refresh never ran its remote query"
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_discards_its_answer_after_the_repository_is_removed() {
+            let fixture = refresh_fixture("refresh-removed").await;
+            let double = wire_double(
+                &fixture.repo_path,
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            // Long enough that the removal ends before the query does, even on
+            // a loaded host; the ordering is asserted below, not assumed.
+            crate::manager::lock(&fixture.shared)
+                .set_remote_query_bound_for_test(Duration::from_millis(6000));
+
+            let refresh_task = spawn_request(&fixture.app, refresh_request(fixture.key));
+            double_started(&double).await;
+            let (status, body) = remove_repository(&fixture.app, fixture.key).await;
+            let removal_finished_first = !refresh_task.is_finished();
+
+            assert_eq!(status, StatusCode::OK, "removal: {body}");
+            assert!(
+                removal_finished_first,
+                "the removal did not wait for the refresh"
+            );
+            let (status, body) = finished(refresh_task).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body.contains("was removed"), "{body}");
+            assert_eq!(
+                recorded_origin_head(&fixture.repo_path),
+                None,
+                "the fallback the refresh proposed was never applied"
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_reports_removal_over_an_unfetched_answer() {
+            let fixture = refresh_fixture("refresh-removed-unfetched").await;
+            move_origin_default_unfetched(&fixture.origin);
+            let double = wire_double(
+                &fixture.repo_path,
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::AnswerAfter {
+                    delay: Duration::from_secs(2),
+                    upload_pack_repo: fixture.origin.clone(),
+                },
+            );
+            crate::manager::lock(&fixture.shared)
+                .set_remote_query_bound_for_test(Duration::from_secs(8));
+
+            let refresh_task = spawn_request(&fixture.app, refresh_request(fixture.key));
+            double_started(&double).await;
+            let (status, body) = remove_repository(&fixture.app, fixture.key).await;
+            let removal_finished_first = !refresh_task.is_finished();
+
+            assert_eq!(status, StatusCode::OK, "removal: {body}");
+            assert!(
+                removal_finished_first,
+                "the removal did not wait for the refresh"
+            );
+            let (status, body) = finished(refresh_task).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "removal outranks the unfetched answer: {body}"
+            );
+            assert!(body.contains("was removed"), "{body}");
+            assert!(!body.contains("git fetch"), "{body}");
+            assert_eq!(recorded_origin_head(&fixture.repo_path), None);
+        }
     }
 }
 
