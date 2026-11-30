@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -851,33 +851,6 @@ impl DefaultBranchProposal {
     }
 }
 
-/// Ask the repository's remotes for its default branch, writing nothing.
-// Plan 23-03 makes this `pub` once the query enforces its deadline.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn propose_remote_default_branch(
-    _snapshot: &RepositorySnapshot,
-    _query: &RemoteQuery,
-) -> std::result::Result<DefaultBranchProposal, DefaultBranchUnavailable> {
-    Err(DefaultBranchUnavailable::NoCandidate {
-        remotes: Vec::new(),
-    })
-}
-
-/// Recheck a proposal against the repository and record it.
-// Plan 23-03 makes this `pub` once the query enforces its deadline.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn apply_default_branch_proposal(
-    _snapshot: &RepositorySnapshot,
-    proposal: &DefaultBranchProposal,
-) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
-    Ok(proposal.default.clone())
-}
-
-/// The branch named by the exact `ref: refs/heads/<branch>\tHEAD` line.
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_symref_head(_stdout: &str) -> Option<&str> {
-    None
-}
 
 /// Actionable reasons why local Git metadata cannot authorize a default checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -910,6 +883,11 @@ pub enum DefaultBranchUnavailable {
     UnsupportedCommand {
         operation: &'static str,
         detail: String,
+    },
+    /// The repository or its recorded remote HEAD changed between a proposal
+    /// and its apply, so the proposal no longer describes it.
+    ProposalStale {
+        reason: &'static str,
     },
 }
 
@@ -949,6 +927,10 @@ impl fmt::Display for DefaultBranchUnavailable {
             Self::UnsupportedCommand { operation, detail } => write!(
                 f,
                 "installed Git cannot perform {operation}: {detail}"
+            ),
+            Self::ProposalStale { reason } => write!(
+                f,
+                "repository metadata changed while the remote was being asked: {reason}; nothing was recorded"
             ),
         }
     }
@@ -1062,10 +1044,106 @@ fn verify_commit(
     )
 }
 
+/// Whether a resolve may ask the remote.
+#[derive(Clone, Copy)]
+enum Contact<'a> {
+    Offline,
+    Online(&'a RemoteQuery),
+}
+
+/// One resolve's outcome plus what an online proposal needs to recheck it.
+/// Offline leaves every field but `default` empty.
+struct Resolution {
+    default: DefaultBranch,
+    remote_observed_head: Option<ObservedHead>,
+    relied_target: Option<String>,
+    record_target: Option<String>,
+}
+
+fn default_branch(
+    remote: &str,
+    remote_ref: String,
+    local_branch: String,
+    source: DefaultBranchSource,
+) -> DefaultBranch {
+    DefaultBranch {
+        remote: remote.to_owned(),
+        remote_ref,
+        local_ref: format!("refs/heads/{local_branch}"),
+        local_branch,
+        source,
+    }
+}
+
 /// Resolve the default branch solely from verified local refs in the main worktree.
 pub fn resolve_default_branch(
     snapshot: &RepositorySnapshot,
 ) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
+    resolve_with(snapshot, Contact::Offline).map(|resolution| resolution.default)
+}
+
+/// Ask the repository's remotes for its default branch, writing nothing.
+///
+/// Runs the same resolve as [`resolve_default_branch`], but each remote is also
+/// asked with `git ls-remote --symref <remote> HEAD`. The answer is checked
+/// against the local tracking refs and returned as a proposal; only
+/// [`apply_default_branch_proposal`] writes, after rechecking the repository.
+// Plan 23-03 makes this `pub` once `query_remote_head` enforces the deadline
+// (review 23-01 suggestion).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn propose_remote_default_branch(
+    snapshot: &RepositorySnapshot,
+    query: &RemoteQuery,
+) -> std::result::Result<DefaultBranchProposal, DefaultBranchUnavailable> {
+    let resolution = resolve_with(snapshot, Contact::Online(query))?;
+    let Some(observed_head) = resolution.remote_observed_head else {
+        return Err(DefaultBranchUnavailable::UnsupportedCommand {
+            operation: "propose default branch",
+            detail: "the deciding remote's HEAD was not observed".into(),
+        });
+    };
+    Ok(DefaultBranchProposal {
+        remote: resolution.default.remote.clone(),
+        default: resolution.default,
+        common_dir: snapshot.common_dir.clone(),
+        observed_head,
+        relied_target: resolution.relied_target,
+        record_target: resolution.record_target,
+    })
+}
+
+/// Recheck a proposal against the repository and, when it writes, record
+/// `refs/remotes/<remote>/HEAD`. The only online write path.
+// Plan 23-03 makes this `pub` once `query_remote_head` enforces the deadline.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_default_branch_proposal(
+    snapshot: &RepositorySnapshot,
+    proposal: &DefaultBranchProposal,
+) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
+    if snapshot.common_dir != proposal.common_dir {
+        return Err(DefaultBranchUnavailable::ProposalStale {
+            reason: "repository identity changed",
+        });
+    }
+    if proposal.record_target.is_some() {
+        record_remote_head(
+            snapshot,
+            &proposal.remote,
+            &proposal.default.local_branch,
+            &proposal.observed_head,
+        )?;
+    }
+    Ok(proposal.default.clone())
+}
+
+/// The shared resolve. The preamble refuses a detached or unborn main checkout
+/// before any remote is read or asked; remotes are then consulted one at a
+/// time, the main branch's upstream remote before origin, and the first remote
+/// that decides ends the loop (the precedence contract in plan 23-01).
+fn resolve_with(
+    snapshot: &RepositorySnapshot,
+    contact: Contact<'_>,
+) -> std::result::Result<Resolution, DefaultBranchUnavailable> {
     let main_record =
         snapshot
             .worktrees
@@ -1145,65 +1223,383 @@ pub fn resolve_default_branch(
 
     let mut dangling = None;
     for remote in &remotes {
-        let remote_head = format!("refs/remotes/{remote}/HEAD");
-        let symbolic = git_probe(
-            &snapshot.main_worktree,
-            &[
-                OsStr::new("symbolic-ref"),
-                OsStr::new("-q"),
-                OsStr::new(&remote_head),
-            ],
-            "remote HEAD symbolic-ref",
-        )?;
-        if !symbolic.status.success() {
-            if symbolic.status.code() == Some(1) {
-                continue;
+        let recorded = recorded_head(snapshot, remote)?;
+        let decided = match contact {
+            Contact::Offline => {
+                decide_recorded(remote, recorded, DefaultBranchSource::Recorded, &mut dangling)?
+                    .map(|default| Resolution {
+                        default,
+                        remote_observed_head: None,
+                        relied_target: None,
+                        record_target: None,
+                    })
             }
-            return Err(unsupported_from_output(
-                "remote HEAD symbolic-ref",
-                &symbolic,
-            ));
-        }
-        let target = utf8_line(&symbolic.stdout, "remote HEAD symbolic-ref")?;
-        let prefix = format!("refs/remotes/{remote}/");
-        let Some(local_branch) = target.strip_prefix(&prefix).filter(|name| !name.is_empty())
-        else {
-            return Err(DefaultBranchUnavailable::MalformedTarget {
-                remote: remote.clone(),
-                target,
-            });
+            Contact::Online(query) => {
+                decide_online(snapshot, remote, recorded, query, &mut dangling)?
+            }
         };
-        let local_branch = local_branch.to_owned();
-        let verified = verify_commit(
-            &snapshot.main_worktree,
-            &target,
-            "verify remote HEAD target",
-        )?;
-        if verified.status.success() {
-            return Ok(DefaultBranch {
-                remote: remote.clone(),
-                remote_ref: target,
-                local_branch: local_branch.clone(),
-                local_ref: format!("refs/heads/{local_branch}"),
-                source: DefaultBranchSource::Recorded,
-            });
+        if let Some(resolution) = decided {
+            return Ok(resolution);
         }
-        if verified.status.code() != Some(1) {
-            return Err(unsupported_from_output(
-                "verify remote HEAD target",
-                &verified,
-            ));
-        }
-        dangling = Some((remote.clone(), target));
     }
 
     if let Some((remote, target)) = dangling {
         return Err(DefaultBranchUnavailable::DanglingTarget { remote, target });
     }
-    if let Some(adopted) = adopt_tracked_remote_head(snapshot, &main_head, &remotes)? {
-        return Ok(adopted);
+    if matches!(contact, Contact::Offline) {
+        if let Some(adopted) = adopt_tracked_remote_head(snapshot, &main_head, &remotes)? {
+            return Ok(Resolution {
+                default: adopted,
+                remote_observed_head: None,
+                relied_target: None,
+                record_target: None,
+            });
+        }
     }
     Err(DefaultBranchUnavailable::NoCandidate { remotes })
+}
+
+/// Step 2 of the precedence contract: decide on a remote's recorded HEAD alone.
+/// Verified decides, malformed fails closed, the first dangling one is
+/// remembered and the loop continues, and a missing one continues.
+fn decide_recorded(
+    remote: &str,
+    recorded: RecordedHead,
+    source: DefaultBranchSource,
+    dangling: &mut Option<(String, String)>,
+) -> std::result::Result<Option<DefaultBranch>, DefaultBranchUnavailable> {
+    match recorded {
+        RecordedHead::Verified {
+            target,
+            local_branch,
+        } => Ok(Some(default_branch(remote, target, local_branch, source))),
+        RecordedHead::Malformed { target } => Err(DefaultBranchUnavailable::MalformedTarget {
+            remote: remote.to_owned(),
+            target,
+        }),
+        RecordedHead::Dangling { target } => {
+            dangling.get_or_insert_with(|| (remote.to_owned(), target));
+            Ok(None)
+        }
+        RecordedHead::Missing => Ok(None),
+    }
+}
+
+/// Steps 1 and 2 of the precedence contract for one remote, online: the
+/// remote's own answer first, then its recorded HEAD when it gave none.
+fn decide_online(
+    snapshot: &RepositorySnapshot,
+    remote: &str,
+    recorded: RecordedHead,
+    query: &RemoteQuery,
+    dangling: &mut Option<(String, String)>,
+) -> std::result::Result<Option<Resolution>, DefaultBranchUnavailable> {
+    let repo = &snapshot.main_worktree;
+    let observed = observe_head(repo, remote)?;
+    let relied_target = recorded.target().map(str::to_owned);
+    let silence = match query_remote_head(repo, remote, query) {
+        RemoteAnswer::Branch(branch) => {
+            let remote_ref = format!("refs/remotes/{remote}/{branch}");
+            if !tracking_commit(repo, &remote_ref)? {
+                return Ok(None);
+            }
+            let (source, record_target) = match &recorded {
+                RecordedHead::Verified { target, .. } if *target == remote_ref => {
+                    (DefaultBranchSource::Remote, None)
+                }
+                RecordedHead::Missing => (DefaultBranchSource::Remote, Some(remote_ref.clone())),
+                other => (
+                    DefaultBranchSource::Corrected {
+                        from: other.target().unwrap_or_default().to_owned(),
+                    },
+                    Some(remote_ref.clone()),
+                ),
+            };
+            return Ok(Some(Resolution {
+                default: default_branch(remote, remote_ref, branch, source),
+                remote_observed_head: Some(observed),
+                relied_target,
+                record_target,
+            }));
+        }
+        RemoteAnswer::Silent(silence) => silence,
+    };
+    let source = DefaultBranchSource::KeptRecorded { silence };
+    Ok(
+        decide_recorded(remote, recorded, source, dangling)?.map(|default| Resolution {
+            default,
+            remote_observed_head: Some(observed),
+            relied_target,
+            record_target: None,
+        }),
+    )
+}
+
+/// What `refs/remotes/<remote>/HEAD` resolves to, read the way decisions have
+/// always read it: `symbolic-ref -q`, which follows a chain to its end.
+enum RecordedHead {
+    /// Absent, or a direct (non-symbolic) ref.
+    Missing,
+    Verified {
+        target: String,
+        local_branch: String,
+    },
+    Dangling {
+        target: String,
+    },
+    Malformed {
+        target: String,
+    },
+}
+
+impl RecordedHead {
+    /// The resolved symref target the decision used, when there is one.
+    fn target(&self) -> Option<&str> {
+        match self {
+            Self::Missing => None,
+            Self::Verified { target, .. } | Self::Dangling { target } | Self::Malformed { target } => {
+                Some(target)
+            }
+        }
+    }
+}
+
+fn recorded_head(
+    snapshot: &RepositorySnapshot,
+    remote: &str,
+) -> std::result::Result<RecordedHead, DefaultBranchUnavailable> {
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
+    let symbolic = git_probe(
+        &snapshot.main_worktree,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new(&remote_head),
+        ],
+        "remote HEAD symbolic-ref",
+    )?;
+    if !symbolic.status.success() {
+        if symbolic.status.code() == Some(1) {
+            return Ok(RecordedHead::Missing);
+        }
+        return Err(unsupported_from_output(
+            "remote HEAD symbolic-ref",
+            &symbolic,
+        ));
+    }
+    let target = utf8_line(&symbolic.stdout, "remote HEAD symbolic-ref")?;
+    let prefix = format!("refs/remotes/{remote}/");
+    let Some(local_branch) = target
+        .strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(RecordedHead::Malformed { target });
+    };
+    let verified = verify_commit(
+        &snapshot.main_worktree,
+        &target,
+        "verify remote HEAD target",
+    )?;
+    if verified.status.success() {
+        return Ok(RecordedHead::Verified {
+            target,
+            local_branch,
+        });
+    }
+    if verified.status.code() != Some(1) {
+        return Err(unsupported_from_output(
+            "verify remote HEAD target",
+            &verified,
+        ));
+    }
+    Ok(RecordedHead::Dangling { target })
+}
+
+/// The immediate state of `refs/remotes/<remote>/HEAD`, used only as the
+/// staleness baseline a write compares against. `symbolic-ref --no-recurse`
+/// prints the first link even when it dangles; when the ref is not symbolic,
+/// an exact `for-each-ref` line tells a direct ref from an absent one.
+fn observe_head(
+    repo: &Path,
+    remote: &str,
+) -> std::result::Result<ObservedHead, DefaultBranchUnavailable> {
+    const OPERATION: &str = "observe remote HEAD";
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
+    let symbolic = git_probe(
+        repo,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new("--no-recurse"),
+            OsStr::new("--"),
+            OsStr::new(&remote_head),
+        ],
+        OPERATION,
+    )?;
+    if symbolic.status.success() {
+        return Ok(ObservedHead::Symbolic {
+            target: utf8_line(&symbolic.stdout, OPERATION)?,
+        });
+    }
+    if symbolic.status.code() != Some(1) {
+        return Err(unsupported_from_output(OPERATION, &symbolic));
+    }
+    let listed = git_probe(
+        repo,
+        &[
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)%00%(objectname)"),
+            OsStr::new("--"),
+            OsStr::new(&remote_head),
+        ],
+        OPERATION,
+    )?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    match exact_ref_field(&listed.stdout, &remote_head) {
+        Some(oid) => Ok(ObservedHead::Direct {
+            oid: String::from_utf8_lossy(oid).into_owned(),
+        }),
+        None => Ok(ObservedHead::Absent),
+    }
+}
+
+/// The second field of the `for-each-ref` line whose refname is exactly
+/// `full_ref`; refs beneath that name are ignored.
+fn exact_ref_field<'a>(stdout: &'a [u8], full_ref: &str) -> Option<&'a [u8]> {
+    stdout.split(|byte| *byte == b'\n').find_map(|line| {
+        let split = line.iter().position(|byte| *byte == 0)?;
+        (&line[..split] == full_ref.as_bytes()).then(|| &line[split + 1..])
+    })
+}
+
+/// How an exact remote-tracking ref name exists locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackingRef {
+    Missing,
+    Symbolic,
+    Present,
+}
+
+/// Whether `full_ref` exists as exactly that ref, and whether it is symbolic.
+/// A valid ref name is not necessarily a valid write target (review 23-01).
+fn exact_tracking_ref(
+    repo: &Path,
+    full_ref: &str,
+) -> std::result::Result<TrackingRef, DefaultBranchUnavailable> {
+    const OPERATION: &str = "read remote tracking ref";
+    let listed = git_probe(
+        repo,
+        &[
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)%00%(symref)"),
+            OsStr::new("--"),
+            OsStr::new(full_ref),
+        ],
+        OPERATION,
+    )?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    Ok(match exact_ref_field(&listed.stdout, full_ref) {
+        None => TrackingRef::Missing,
+        Some([]) => TrackingRef::Present,
+        Some(_) => TrackingRef::Symbolic,
+    })
+}
+
+/// Whether `remote_ref` is an exact, non-symbolic ref that peels to a commit.
+fn tracking_commit(
+    repo: &Path,
+    remote_ref: &str,
+) -> std::result::Result<bool, DefaultBranchUnavailable> {
+    if exact_tracking_ref(repo, remote_ref)? != TrackingRef::Present {
+        return Ok(false);
+    }
+    let verified = verify_commit(repo, remote_ref, "verify remote default commit")?;
+    if verified.status.success() {
+        return Ok(true);
+    }
+    if verified.status.code() == Some(1) {
+        return Ok(false);
+    }
+    Err(unsupported_from_output(
+        "verify remote default commit",
+        &verified,
+    ))
+}
+
+/// A remote's answer to "what is your HEAD?".
+enum RemoteAnswer {
+    Branch(String),
+    Silent(RemoteSilence),
+}
+
+/// Ask `remote` for its HEAD with `git ls-remote --symref`. Never prompts:
+/// stdin is closed and `GIT_TERMINAL_PROMPT=0`. Plan 23-03 replaces the wait
+/// with the deadline-enforcing poll; the signature does not change.
+fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAnswer {
+    if query.expired() {
+        return RemoteAnswer::Silent(RemoteSilence::TimedOut);
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-remote", "--symref", "--end-of-options"])
+        .arg(remote)
+        .arg("HEAD")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            return RemoteAnswer::Silent(RemoteSilence::Unreachable {
+                detail: error.to_string(),
+            })
+        }
+    };
+    if !output.status.success() {
+        return RemoteAnswer::Silent(RemoteSilence::Unreachable {
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return RemoteAnswer::Silent(RemoteSilence::NoSymref);
+    };
+    match parse_symref_head(stdout) {
+        Some(branch) => RemoteAnswer::Branch(branch.to_owned()),
+        None => RemoteAnswer::Silent(RemoteSilence::NoSymref),
+    }
+}
+
+/// The branch named by the exact `ref: refs/heads/<branch>\tHEAD` line of
+/// `git ls-remote --symref` output. Every other `ref:` line (a non-bare
+/// remote's own `refs/remotes/*/HEAD`) is ignored; a HEAD line outside
+/// `refs/heads/`, an empty branch, or two HEAD lines that disagree mean no answer.
+fn parse_symref_head(stdout: &str) -> Option<&str> {
+    let mut found: Option<&str> = None;
+    for line in stdout.lines() {
+        let Some((target, name)) = line
+            .strip_prefix("ref: ")
+            .and_then(|rest| rest.split_once('\t'))
+        else {
+            continue;
+        };
+        if name != "HEAD" {
+            continue;
+        }
+        let branch = target
+            .strip_prefix("refs/heads/")
+            .filter(|branch| !branch.is_empty() && !branch.contains(char::is_control))?;
+        match found {
+            Some(previous) if previous != branch => return None,
+            _ => found = Some(branch),
+        }
+    }
+    found
 }
 
 /// Adopt a remote branch this repository already tracks as that remote's HEAD.
@@ -1226,7 +1622,7 @@ fn adopt_tracked_remote_head(
     remotes: &[String],
 ) -> std::result::Result<Option<DefaultBranch>, DefaultBranchUnavailable> {
     if let Some(tracked) = tracked_upstream(snapshot, main_head, remotes)? {
-        return record_remote_head(snapshot, tracked).map(Some);
+        return adopt(snapshot, tracked).map(Some);
     }
 
     let mut candidates: Vec<TrackedUpstream> = Vec::new();
@@ -1264,7 +1660,7 @@ fn adopt_tracked_remote_head(
         });
     }
     match candidates.pop() {
-        Some(tracked) => record_remote_head(snapshot, tracked).map(Some),
+        Some(tracked) => adopt(snapshot, tracked).map(Some),
         None => Ok(None),
     }
 }
@@ -1327,8 +1723,9 @@ fn tracked_upstream(
 }
 
 /// Record the adopted upstream as `refs/remotes/<remote>/HEAD` so later resolves
-/// take the ordinary verified path instead of adopting again.
-fn record_remote_head(
+/// take the ordinary verified path instead of adopting again. Plan 23-02
+/// deletes this path.
+fn adopt(
     snapshot: &RepositorySnapshot,
     tracked: TrackedUpstream,
 ) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
@@ -1337,34 +1734,47 @@ fn record_remote_head(
         remote_ref,
         local_branch,
     } = tracked;
+    let observed = observe_head(&snapshot.main_worktree, &remote)?;
+    record_remote_head(snapshot, &remote, &local_branch, &observed)?;
+    Ok(default_branch(
+        &remote,
+        remote_ref,
+        local_branch,
+        DefaultBranchSource::NameFallback {
+            silence: RemoteSilence::NotAsked,
+            recorded: true,
+        },
+    ))
+}
+
+/// Write `refs/remotes/<remote>/HEAD` -> `refs/remotes/<remote>/<local_branch>`.
+///
+/// Called only by [`apply_default_branch_proposal`] and the adoption path, both
+/// after the target has been verified. `expected` is the immediate HEAD state
+/// the caller observed.
+fn record_remote_head(
+    snapshot: &RepositorySnapshot,
+    remote: &str,
+    local_branch: &str,
+    _expected: &ObservedHead,
+) -> std::result::Result<(), DefaultBranchUnavailable> {
+    const OPERATION: &str = "record remote HEAD";
     let remote_head = format!("refs/remotes/{remote}/HEAD");
+    let target = format!("refs/remotes/{remote}/{local_branch}");
     let written = git_probe(
         &snapshot.main_worktree,
         &[
             OsStr::new("symbolic-ref"),
             OsStr::new("--"),
             OsStr::new(&remote_head),
-            OsStr::new(&remote_ref),
+            OsStr::new(&target),
         ],
-        "adopt tracked remote HEAD",
+        OPERATION,
     )?;
     if !written.status.success() {
-        return Err(unsupported_from_output(
-            "adopt tracked remote HEAD",
-            &written,
-        ));
+        return Err(unsupported_from_output(OPERATION, &written));
     }
-
-    Ok(DefaultBranch {
-        remote,
-        remote_ref,
-        local_ref: format!("refs/heads/{local_branch}"),
-        local_branch,
-        source: DefaultBranchSource::NameFallback {
-            silence: RemoteSilence::NotAsked,
-            recorded: true,
-        },
-    })
+    Ok(())
 }
 
 /// Where an ensured default checkout came from.
