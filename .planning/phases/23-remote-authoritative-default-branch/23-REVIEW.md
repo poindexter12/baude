@@ -1,6 +1,6 @@
 ---
 phase: 23-remote-authoritative-default-branch
-reviewed: 2026-11-30T22:26:17Z
+reviewed: 2026-11-30T23:33:23Z
 depth: standard
 files_reviewed: 8
 files_reviewed_list:
@@ -13,158 +13,132 @@ files_reviewed_list:
   - bauded/src/manager.rs
   - README.md
 findings:
-  critical: 1
-  warning: 6
-  info: 4
+  critical: 0
+  warning: 2
+  info: 9
   total: 11
   necessity: 2
 status: issues_found
 ---
 
-# Phase 23: Code Review Report
+# Phase 23: Code Review Report (re-review after fix iteration 2)
 
-**Reviewed:** 2026-11-30T22:26:17Z
+**Reviewed:** 2026-11-30T23:33:23Z
 **Depth:** standard
 **Files Reviewed:** 8
 **Status:** issues_found
 
 ## Summary
 
-The review covered the diff from `3a673c1` to HEAD across the listed files: the bounded `ls-remote --symref` query and its process-group handling, the propose/apply split and its stale rechecks, `record_remote_head`, the TUI add/refresh worker and its UI-thread completion, the daemon `refresh-default` endpoint and its slot/reservation handling, and the README.
+This re-review covered the two iteration-2 fix commits, `1a66a76` (WR-01) and `7933860` (WR-02), against the prior review (`23-REVIEW.iter3.md`) and the fix report (`23-REVIEW-FIX.md`). It also rechecked the carried Info and necessity findings against the code at `7933860`. The working tree has no source changes past that commit. The 13 `removed_primary` TUI tests, the two new WR-02 regression tests among them, pass locally (`cargo test -p baude --bin baude removed_primary`, exit 0).
 
-The core git layer holds up. The group kill only fires while the leader is unreaped (`waitid WNOWAIT`), so `-pgid` cannot reach a reused group. Nothing else in the workspace calls `waitpid(-1)`; `pty.rs` reaps only its own pid. Remote-supplied branch names pass `check-ref-format` before they reach the `update-ref --stdin` line. Apply rechecks identity, the immediate HEAD, the relied target and the tracking commit. No path formats ls-remote stderr (`RemoteSilence::Unreachable.detail`) for the user.
+Status of the prior findings:
 
-The defects are in the TUI refresh completion and the edges around it:
+- **WR-01: resolved.** `record_remote_head` now returns `RecordFailed` through `record_failed` (`baude-core/src/git.rs:2666-2688`) on both write paths. These are the symref transaction (`2640`) and the older-git `symbolic-ref` (`2657`). Before it does, the transaction path rechecks the HEAD to rule out a race. `public_message()` (`1141-1143`, `1161-1171`) gives fixed text with no stderr, and it no longer says "cannot perform". It names the lock when `<common_dir>/refs/remotes/<remote>/HEAD.lock` exists. The daemon's `public_refresh_refusal` handles the variant and returns 409 (`bauded/src/api.rs:387`). The `public_message` match still lists every variant. No TUI site matches on the variant, so none needed a change. Spawn and stdin I/O failures still return `UnsupportedCommand`, which is accurate there. Two narrow gaps remain in the new text (IN-07, IN-08).
+- **WR-02: resolved for the paths it named.** `clear_removed_primary_health` (`baude/src/app.rs:7588-7611`) resets any `Unavailable` cause and saves through `save_refresh_change`, which rolls back when the save fails. It runs from the Ok arm's removed-primary branch (`7416`) and from the Err arm when no default row exists (`7479-7486`). The Err arm checks for a default row (`7458`) before it checks the removed-primary branch, so a repository that still has a default row is never cleared blindly. One sub-path of the Ok arm, a proposal whose local apply fails, still skips both the clear and the default-checkout recheck (WR-01 below). The helper's doc comment states an invariant the code does not hold (IN-09).
 
-- A failed refresh writes durable `Unavailable` health onto a healthy repository whose default checkout was removed with `D`, and a later successful refresh never clears it (CR-01).
-- The save-only repair path leaves in-memory state half-mutated when it fails, and the next unrelated save persists it.
-- The `setsid` query outlives the TUI on SIGHUP, SIGTERM or a panic.
-- `record_remote_head` reports every `update-ref` failure as "metadata changed".
-- `r` on an unavailable parent no longer offers the reopen retry it used to.
+One new Warning comes from the gap between the two fixes and the documented refresh contract. The necessity Warning carries over unchanged.
 
-Necessity was assessed with `necessity-review.md` (read successfully).
+Necessity was assessed with `necessity-review.md`, carried forward from the prior pass. No new necessity findings came up.
 
 ## Narrative Findings (AI reviewer)
 
-## Critical Issues
-
-### CR-01: Failed refresh persists `Unavailable` on a healthy repository whose default checkout was removed, and a successful refresh never clears it
-
-**File:** `baude/src/app.rs:7348-7371` (Err arm), `baude/src/app.rs:7277-7294` (Ok arm)
-**Issue:** The Err arm of `complete_refresh` treats "no `PrimaryDefault` row" as "this is a failed add". It writes `RepositoryHealth::Unavailable(Other(error))` and saves. But a repository whose default checkout the user removed with `D` also has no primary row. The README section "After removing the default checkout" describes that state: the repository stays `Available` with its other rows. The Ok arm checks `suppression::removed_primary` for this case. The Err arm skips that check.
-
-Several errors are online-only, so the offline path never hits them:
-- `UnfetchedRemoteDefault`: the remote renamed its default, nothing is recorded, and offline would fall back to `origin/main`.
-- `DirectRemoteHead`.
-- A transient `UnsupportedCommand`.
-
-One `r` press that hits any of these flips the repository to `Unavailable` on disk. While it is unavailable, `w` on the parent is refused (`ActionKind::Unavailable`, then `Refuse(UnavailableBranch)`) and so is Enter.
-
-The repair does not work either. After `git fetch`, the next `r` succeeds and reaches the Ok arm's `removed_primary` branch, which returns without touching health. Health is only ever reset by `admit_with` (line 2722) or `reconcile_primary` (line 3533), and a repository with no primary reaches neither. The repository stays unavailable until the user reopens the removed folder or, if the folder was deleted, removes the whole repository row with `D`.
-
-This contradicts the stated invariant in the same function ("Health comes only from reconciling the default checkout, never from the refresh").
-**Fix:** Gate the Err arm on the same suppression check, and never downgrade a repository that is currently `Available`:
-```rust
-Err(error) => {
-    if primary.is_some()
-        || suppression::removed_primary(&persist::config_dir(), &fresh.common_dir).is_some()
-        || matches!(
-            self.repository_state.repositories.iter().find(|s| s.key == repository).map(|s| &s.health),
-            Some(RepositoryHealth::Available)
-        )
-    {
-        self.set_message(format!("{name}: {error}"));
-        return;
-    }
-    // failed-add repair state only from here
-    ...
-}
-```
-Add a regression test: remove the default checkout with `D`, make the remote name an unfetched branch, press `r`, and assert the persisted health is still `Available`.
-
 ## Warnings
 
-### WR-01: Save-only repair leaves in-memory state half-mutated on any `?` failure, and the next save persists it
+### WR-01: When the local apply of a refresh proposal fails, `r` skips the default-checkout recheck and the removed-primary clear, so it is not the retry Enter and the README promise
 
-**File:** `baude/src/app.rs:2703-2722`, `baude/src/app.rs:2814-2842` (called from `complete_refresh`, `baude/src/app.rs:7300-7309`)
-**Issue:** `admit_with` first sets `repository.health = RepositoryHealth::Available` (line 2722) and may allocate checkout keys. Only after that does it reach several `?` exits:
-- `git::ensure_default_worktree(...)?`, which can fail with `PathCollision`, `HeldByOtherWorkspace` or `GitCommand`.
-- `git::discover_repository(&record.path)?`.
-- The `bail!("fresh Git topology did not verify ...")`.
-- `require_same_checkout_path(...)?` and `validate()?`.
+**File:** `baude/src/app.rs:7394-7404` (early return), compared with `7455` and `7463` (`recheck_refreshed_primary`) and `7416` (`clear_removed_primary_health`). The contract is stated at `app.rs:353-361`, `app.rs:1581-1584` and `README.md:438-440`.
+**Issue:** In `complete_refresh`, a remote answer that resolves takes the Ok arm, and `git::apply_default_branch_proposal` runs first. If the apply fails, the arm sets `"{name}: {refusal}; press r to ask again"` and returns at once. It never reaches `recheck_refreshed_primary` (when a default row exists) or `clear_removed_primary_health` (when it was removed). The `RefreshDefault` doc says `r` "check[s] the default checkout again whatever the remote answered". The README says "A refresh checks the default checkout again whatever the remote answers, so `r` is the retry for an unavailable repository row". The fix report says the removed-primary clear runs from "both arms". This sub-path breaks all three claims.
 
-`state_before` is restored only inside `save_admission_only`, so none of these exits roll back. On the refresh repair path the repository is durably `Unavailable` but becomes `Available` in memory, with no default row and `persistence_dirty` still false. The next unrelated save (closing a session, for example) writes `Available` to disk.
+Since `1a66a76` this failure can persist. `apply_default_branch_proposal` calls `record_remote_head` whenever `record_target` is `Some`, that is, whenever the remote names a default other than the recorded one or nothing is recorded yet. A stale `refs/remotes/<remote>/HEAD.lock` then fails every such apply with `RecordFailed { lock_held: true }`. A concrete sequence:
 
-There is a second problem when `ensure_default_worktree` returned `CreatedManaged` and the later `discover_repository`/topology check fails. The managed worktree is then left registered and uncompensated, which is the exact `ExistingLinked` misclassification `compensate_created_default_worktree` exists to prevent.
-**Fix:** In the `SaveOnly` mode, wrap the derivation in a closure and on any `Err` restore `self.repository_state = state_before` (compensating `created` when set) before propagating. Alternatively, move the `health = Available` write so it happens only after derivation succeeds.
+1. The default checkout goes `Missing`, and the repository is saved `Unavailable(Missing)`.
+2. The user restores the folder. Enter on the parent is refused: "Repair it, then press r on this row to check it again".
+3. The remote's default has moved, so the proposal carries a `record_target`. A stale `HEAD.lock` from a crashed git makes the apply fail.
+4. `r` shows the lock text and returns. The repaired checkout is never reconciled, the repository stays `Unavailable(Missing)`, and Enter stays refused. The same holds for a removed-primary repository: the saved cause survives, which is the WR-02 symptom on a path the WR-02 fix did not cover.
 
-### WR-02: The `setsid`-detached remote query outlives the TUI and daemon on any exit except a clean quit
+The message does name the lock, so the user can get out. But the documented retry does not do what the refusal says it does, and nothing in the message says the checkout was not rechecked. The same skip applies to the transient apply-time refusals, `ProposalStale` and `UnsupportedCommand` on spawn failure.
+**Fix:** Fold the apply into the result before branching, so an apply refusal takes exactly the Err arm's path. That arm rechecks when a default row exists and clears a removed-primary repository:
+```rust
+let result = result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
+match result {
+    Ok(default) => { /* existing Ok arm, minus the apply */ }
+    Err(error) => { /* existing Err arm, unchanged */ }
+}
+```
+Check that the Err arm's last branch should also save an apply refusal onto a failed-add repository. It already does that for a resolve refusal, so the two would match. Add a regression test with a real fixture. Make the default checkout `Missing` so `r` reconciles it, restore it, plant `refs/remotes/origin/HEAD.lock`, and have the origin's HEAD name a different branch. Then press `r` and assert the repository is `Available` again, in memory and on disk. Add the same test for a removed-primary repository.
 
-**File:** `baude-core/src/git.rs:2219-2229` (setsid), `baude/src/app.rs:7404-7415` (`cancel_default_resolutions`, reached only from `kill_all`), `baude/src/main.rs:621-622`
-**Issue:** `setsid` deliberately gives `git ls-remote` and its `ssh` their own session with no controlling terminal, so they never receive the terminal's SIGHUP. The deadline is enforced only by the worker's poll loop, and the cancel runs only from `kill_all` on a normal `run()` return. The TUI installs no SIGHUP/SIGTERM handler; `main.rs` only sets a panic hook. If the terminal window closes, the process is sent SIGTERM, or the TUI panics, the worker thread dies but the git/ssh group keeps running with no bound. The README calls out one case: an ssh waiting on an unapproved 1Password sign request "never answers". The same applies to `bauded` on SIGTERM, which has no cancel handle at all (`RemoteQuery::within(target.bound)` in `run_refresh_default`). This undoes the "bounded" guarantee the phase advertises exactly in the abnormal-exit cases.
-**Fix:** Track live query pgids in a process-wide registry and kill them from the panic hook and from a SIGHUP/SIGTERM handler. Alternatively, have the child arm a watchdog: run git under a tiny wrapper that `alarm(bound)`s, or `prctl(PR_SET_PDEATHSIG)` on Linux, combined with a kqueue `NOTE_EXIT` watcher on macOS. At minimum, document that an abnormal exit can orphan the query.
+### WR-02: Impossible-state guard: redundant `HEAD` comparison in `valid_remote_branch` (carried forward, prior WR-03)
 
-### WR-03: `record_remote_head` maps every `update-ref` failure to `ProposalStale`, and leaks the child on a stdin write error
-
-**File:** `baude-core/src/git.rs:2502-2519`
-**Issue:**
-1. Any non-zero exit of `git update-ref --no-deref --stdin` is reported as `ProposalStale { "recorded remote HEAD changed while recording" }`. A stale `refs/remotes/origin/HEAD.lock` left by a crashed git, a permission error or a full disk all produce the same message ("repository metadata changed while the remote was being asked ... nothing was recorded"). The user is pointed at a race that never happened. The lock-file case is persistent, so every refresh fails with the misleading text forever.
-2. If `stdin.write_all` fails (EPIPE when git exits early), the `?` returns without waiting on `child`, leaving a zombie. In the long-lived `bauded` these accumulate.
-**Fix:** Distinguish a CAS failure from other failures. Parse stderr for git's "expected symref"/"is at ... but expected" text, or recheck `observe_head` after the failure and return `ProposalStale` only if the observed state differs from `expected`. Otherwise return `unsupported_from_output(OPERATION, &output)`. On a write error, call `let _ = child.kill(); let _ = child.wait();` before returning.
-
-### WR-04: `r` on an unavailable repository parent silently lost its reopen retry; the doc comment claims Enter still reopens, but Enter is refused
-
-**File:** `baude/src/app.rs:350-355`, `baude/src/app.rs:431-438`
-**Issue:** Before this phase, `r` on a repository parent used the parent's `default_capability`. For `RetryReopen` that dispatched `SidebarAction::RetryReopen`, then `open_local_target`, which reopens the default checkout. The new `_ if view.repository_parent => SidebarAction::RefreshDefault` arm comes before the capability match, so that retry is no longer reachable from the parent. The doc comment says "Enter on the parent still reopens". For an unavailable parent, though, Enter maps to `Refuse(SidebarRefusal::UnavailableReopen)` (line 400-405), whose text says the state "is not retryable from the TUI". That message is now wrong whenever the default child has `RetryReopen`. A refresh does not substitute: when the remote errors and a primary exists, `complete_refresh` returns before `reconcile_primary` (line 7348-7351), so nothing is retried.
-**Fix:** Either keep the retry on the parent with `RetryReopen` (refresh first, then fall through to `open_local_target` on success), or update the `UnavailableReopen` refusal text for repository parents to send the user to the default child row's `r`. Then correct the doc comment.
-
-### WR-05: Impossible-state guard: redundant `HEAD` comparison in `valid_remote_branch`
-
-**File:** `baude-core/src/git.rs:2323-2326`
+**File:** `baude-core/src/git.rs:2431-2432`
 **Category:** necessity
-**Issue:** `full_ref` is built as `format!("refs/remotes/{remote}/{branch}")` on line 2323, so `full_ref == format!("refs/remotes/{remote}/HEAD")` is true exactly when `branch == "HEAD"`. The preceding disjunct already checks that. The third clause guards nothing and allocates a second string on every call.
-**Fix:** Drop the third disjunct:
+**Issue:** This has not changed. It was left out of the iteration-2 fix scope on purpose (`fix_scope: critical_warning`). `full_ref` is `format!("refs/remotes/{remote}/{branch}")` (line 2431), so `full_ref == format!("refs/remotes/{remote}/HEAD")` holds exactly when `branch == "HEAD"`. The second condition on line 2432 already tests that, so the third can never change the result. The `format!` on line 2431 is what makes it impossible.
+**Fix:**
 ```rust
 if branch.is_empty() || branch == "HEAD" {
     return Ok(false);
 }
 ```
 
-### WR-06: Daemon and TUI disagree on whether `UnsupportedCommand.detail` (Git stderr) may reach the user; the TUI persists it to state
-
-**File:** `baude/src/app.rs:7118`, `baude/src/app.rs:7363`, `baude/src/app.rs:81-83` vs `bauded/src/api.rs` (`public_refresh_refusal`)
-**Issue:** The daemon deliberately never formats `UnsupportedCommand.detail`, on the grounds that Git stderr "can carry a credential-bearing URL". The TUI's `refuse_add` and `complete_refresh` take the opposite line. They store `error.to_string()` in `UnavailableCause::Other`, which is written to the state file, and show it through `default_unavailable_message`. For `UnsupportedCommand` that Display string includes the full local-git stderr. ls-remote stderr itself never reaches this path; only local probes do. Even so, the two front-ends now apply opposite sensitivity rules to the same value, and the TUI writes it to disk.
-**Fix:** Add a `DefaultBranchUnavailable::public_message()` (or equivalent) in baude-core that omits `detail`, and use it in both the TUI and the daemon. Keep `detail` only for debug logging.
-
 ## Info
 
-### IN-01: Impossible-state guard: `remote_observed_head` is always `Some` on the online path
+### IN-01: A query started before SIGHUP or SIGTERM is still unbounded (carried forward)
 
-**File:** `baude-core/src/git.rs:1265-1271`
+**File:** `baude/src/app.rs:542-550` (documented on `QueryWorker`), `README.md:457-460`
+**Issue:** This has not changed. The TUI installs no SIGHUP/SIGTERM handler, so a signal that ends the process runs no destructor. Because of `setsid`, the query's `git` and `ssh` do not get the terminal's SIGHUP, so they run until they exit on their own. The README and the doc comment state the gap plainly.
+**Fix:** Follow-up: route SIGHUP/SIGTERM through a flag the run loop checks, and leave through the normal cancel-and-join path. Alternatively, keep a process-wide registry of live query pgids that a signal handler can `kill(-pgid, SIGKILL)`.
+
+### IN-02: Impossible-state guard: `remote_observed_head` is always `Some` on the online path (carried forward)
+
+**File:** `baude-core/src/git.rs:1331-1336`
 **Category:** necessity
-**Issue:** Every `Resolution` produced under `Contact::Online` sets `remote_observed_head: Some(observed)`: every return in `decide_online` (lines 1567-1660) and the online arm of `name_fallback` (line 1546). The `let Some(observed_head) = ... else { UnsupportedCommand }` in `propose_remote_default_branch` cannot fire. The invariant is a judgment about future edits, so this is Info.
-**Fix:** Encode it in the type, for example separate `OfflineResolution`/`OnlineResolution` structs, or keep the guard as a `debug_assert!` plus `expect`.
+**Issue:** Every online `Resolution` sets `remote_observed_head: Some(observed)` (`1619`, `1678`, `1700`, `1714`). Only the offline paths set `None` (`1500`, `1597`). So the `else { UnsupportedCommand }` in `propose_remote_default_branch` cannot fire today. This is Info because whether the invariant survives future edits is a judgment call.
+**Fix:** Encode the invariant in the type, with separate online and offline resolution structs. Or replace the branch with `expect` behind a `debug_assert!`.
 
-### IN-02: `pinned_in_context` is never pruned
+### IN-03: `pinned_in_context` is never pruned (carried forward)
 
-**File:** `baude/src/app.rs:877`, `baude/src/app.rs:2020-2022`, inserts at `7064`, `7129`, `7188`
-**Issue:** Keys stay pinned after their repository is removed. `next_repository_key` is monotonic, but a failed save restores `repository_state = before`, which also rewinds that counter. A key pinned in `complete_add` after a rolled-back admission could therefore be reallocated and pin an unrelated repository into the folder context.
-**Fix:** Remove the key from `pinned_in_context` when a repository row is removed, and pin only after a successful save.
+**File:** `baude/src/app.rs:920`, read at `2079`, inserts at `7190`, `7255`, `7314`
+**Issue:** No code ever removes a key. A repository removed with `D` stays pinned, and the folder context keeps a key that no longer names a row. The refresh pin at `7314` is inserted at dispatch, before any completion has validated anything.
+**Fix:** Remove the key in `confirm_remove_project` when its repository row is removed, and when a refresh completes with "the repository was removed".
 
-### IN-03: The daemon refresh has no cancellation, so shutdown waits on it
+### IN-04: The daemon refresh cannot be cancelled, so shutdown waits for it (carried forward)
 
-**File:** `bauded/src/api.rs` (`run_refresh_default`, `git::RemoteQuery::within(target.bound)`)
-**Issue:** The daemon never takes a `cancel_handle()`. A Tokio runtime shutdown blocks on in-flight `spawn_blocking` refreshes for up to the bound plus the local git time. This is bounded, but it is unlike the TUI, which cancels on quit.
-**Fix:** Keep the `RemoteQueryCancel` handles in `DefaultRefreshSlots` and cancel them on shutdown.
+**File:** `bauded/src/api.rs:469`
+**Issue:** `git::RemoteQuery::within(target.bound)` is built inline, and nothing keeps its `cancel_handle()`. After SIGTERM, the runtime drop waits for each in-flight `spawn_blocking` refresh to reach its own deadline. The wait is bounded, but the TUI cancels its queries on quit and the daemon does not.
+**Fix:** Store each refresh's `RemoteQueryCancel` next to its slot in `DefaultRefreshSlots`, and cancel them all on shutdown.
 
-### IN-04: `compensate_created_default_worktree` runs unscoped git
+### IN-05: Default-worktree creation and compensation run unscoped git (carried forward)
 
-**File:** `baude-core/src/git.rs:5162-5195`
-**Issue:** The new compensation goes through the existing `remove_added_worktree`, which uses a bare `Command::new("git")`. It does not use `scoped_git`, so an inherited `GIT_DIR`/`GIT_WORK_TREE` (for example, baude launched from a git hook) still redirects it. This phase introduced `scoped_git` precisely to close that hole for the default-branch path.
-**Fix:** Build the command with `local_git(main_worktree)`.
+**File:** `baude-core/src/git.rs:5332-5338` (`remove_added_worktree`, reached from `compensate_created_default_worktree` at `5314` and from `abandon_save_only_derivation`), `baude-core/src/git.rs:2798-2810` (`ensure_default_worktree`)
+**Issue:** Both build a bare `Command::new("git")`, not `local_git` or `scoped_git`. An inherited `GIT_DIR` or `GIT_WORK_TREE` can redirect them, for example when baude is launched from a git hook.
+**Fix:** Build these commands with `local_git(main_worktree)`.
+
+### IN-06: `ensure_default_worktree` leaves a worktree it created behind when its own post-add verification fails (carried forward)
+
+**File:** `baude-core/src/git.rs:2847-2869`
+**Issue:** Sometimes `git worktree add` succeeds but the checks after it fail: `discover_repository`, `canonicalize`, or one of the three `Verification` comparisons. In that case the function returns `Err` with the worktree still registered. `derive_primary_row` never sees `CreatedManaged`, so `abandon_save_only_derivation` does not compensate. A later `r` then finds the worktree as `ExistingLinked` and saves it as not managed by baude. This predates the phase and needs a rare failure right after a successful add.
+**Fix:** Call `compensate_created_default_worktree(&snapshot.main_worktree, managed_path)` before returning any error that follows a successful add. Or return the created path inside the error.
+
+### IN-07: The new `RecordFailed` text says "then refresh" where the action is `n`, and the README does not mention the case
+
+**File:** `baude-core/src/git.rs:1161-1171`, appended to at `baude/src/app.rs:7166-7168` (add) and `7398-7400` (refresh). Also `README.md:1095` and `README.md:422-428`.
+**Issue:** `record_failed_message` ends both texts with "then refresh". The add path appends "; press n to add it again". On a failed add, the apply failed before any row was saved, so there is nothing to refresh, and the message gives two different next steps. The refresh path appends "; press r to ask again" to "then refresh", which says the same thing twice. The README's daemon table lists the 409 cases without the failed HEAD write, and the "Online: asking the remote" section never mentions a held `HEAD.lock`.
+**Fix:** Leave the trailing action out of `record_failed_message` and let each front end add its own ("press n to add it again", "press r to ask again", or "then retry the refresh" for the daemon). Add "Git could not write the remote HEAD, for example over a stale `HEAD.lock`" to the README's 409 list and the online section.
+
+### IN-08: `lock_held` checks only the files-backend lock path, so a reftable repository gets the permissions text for a stale lock
+
+**File:** `baude-core/src/git.rs:2671-2676`
+**Issue:** `record_failed` probes `<common_dir>/refs/remotes/<remote>/HEAD.lock`. A repository with the reftable ref backend (`git init --ref-format=reftable`, Git 2.45 and later) locks `reftable/tables.list.lock` instead. A stale lock there fails every write the same way, but `lock_held` reads `false`, so the user is sent to "check the repository's permissions and free disk space". That is the persistent misdirection WR-01 fixed for the files backend. Reftable is opt-in and still rare, so this is Info.
+**Fix:** Also check `common_dir.join("reftable/tables.list.lock")`, or read `extensions.refStorage` and probe the matching path. The public text can then name whichever lock exists.
+
+### IN-09: `clear_removed_primary_health`'s doc comment states an invariant the code does not hold
+
+**File:** `baude/src/app.rs:7579-7587` and `7414-7415`
+**Issue:** The comments say "With no default row there is no checkout to be unavailable". They also say the saved cause is either an old refusal or the removed checkout's reconcile cause. But `lifecycle::plan_reopen` writes the repository's health from any checkout it reopens, siblings included (`baude-core/src/lifecycle.rs:1256-1259`, `1286`, `1331`). So a protected sibling can also leave the repository `Unavailable`. Clearing it is still consistent with admission (`app.rs:2781`) and with a successful reopen (`lifecycle.rs:1370-1371`), which both set `Available` whatever the prior cause. The behavior is fine. The comment repeats the kind of false claim the prior WR-02 corrected.
+**Fix:** Reword the comment: repository health is the last observation written by admission, reopen or refresh, and with no default row a refresh resets it to `Available`, as admission does. A sibling's own protection stays on its row.
 
 ---
 
-_Reviewed: 2026-11-30T22:26:17Z_
+_Reviewed: 2026-11-30T23:33:23Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
