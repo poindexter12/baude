@@ -2435,7 +2435,16 @@ pub enum BranchActivationError {
         refs: Vec<String>,
     },
     DefaultUnavailable(DefaultBranchUnavailable),
-    DefaultLocalRefMissing(String),
+    DefaultLocalRefMissing {
+        local_ref: String,
+        remote_ref: String,
+        local_branch: String,
+    },
+    DefaultLocalRefUnverifiable {
+        local_ref: String,
+        remote_ref: String,
+        local_branch: String,
+    },
     PathCollision(PathBuf),
     /// The branch is checked out in a worktree another workspace manages. See
     /// [`ManagedScope`].
@@ -2482,9 +2491,10 @@ impl fmt::Display for BranchActivationError {
             ),
             Self::DefaultUnavailable(error) => write!(f, "resolve repository default: {error}"),
             Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
-            Self::DefaultLocalRefMissing(reference) => write!(
+            Self::DefaultLocalRefMissing { local_ref, .. }
+            | Self::DefaultLocalRefUnverifiable { local_ref, .. } => write!(
                 f,
-                "verified default local ref {reference} is missing; reopen the repository primary first"
+                "verified default local ref {local_ref} is missing; reopen the repository primary first"
             ),
             Self::PathCollision(path) => {
                 write!(f, "managed branch path collision at {}", path.display())
@@ -2849,7 +2859,11 @@ fn activate_branch_with_post_add_hook(
             .map_err(|error| match error {
                 BranchActivationError::GitCommand {
                     status: Some(1), ..
-                } => BranchActivationError::DefaultLocalRefMissing(default.local_ref.clone()),
+                } => BranchActivationError::DefaultLocalRefMissing {
+                    local_ref: default.local_ref.clone(),
+                    remote_ref: default.remote_ref.clone(),
+                    local_branch: default.local_branch.clone(),
+                },
                 other => other,
             })?;
             // Use the already captured commit, not the mutable default ref, so
@@ -5234,102 +5248,102 @@ mod tests {
             );
         }
 
-        /// The `gh repo create` shape: a remote and a tracking ref pushed with `-u`, but no
-        /// `refs/remotes/origin/HEAD`. Before adoption existed this was unrepresentable in
-        /// the fixture API, and every fixture hand-wrote the missing ref as setup.
+        /// `refs/remotes/<remote>/HEAD` does not exist at all: not as a
+        /// symref, not as a direct ref.
+        fn assert_no_remote_head(repo: &Path, remote: &str) {
+            let head = format!("refs/remotes/{remote}/HEAD");
+            assert_eq!(
+                git_read(repo, &["for-each-ref", "--format=%(refname)", &head]),
+                (Some(0), String::new()),
+                "{head} must not be written"
+            );
+        }
+
+        /// Offline and online (the fixture's remote URL does not exist) resolves
+        /// of the same repository, each from a fresh snapshot.
+        fn both_contacts(repo: &Path) -> [Result<DefaultBranch, DefaultBranchUnavailable>; 2] {
+            [
+                resolve_default_branch(&discover_repository(repo).unwrap()),
+                propose_remote_default_branch(
+                    &discover_repository(repo).unwrap(),
+                    &RemoteQuery::within(BOUND),
+                )
+                .map(|proposal| proposal.default().clone()),
+            ]
+        }
+
+        /// The `gh repo create` shape with the main checkout on a feature branch
+        /// that tracks `origin/trunk`: no remote HEAD and no `origin/main` or
+        /// `origin/master`. The checkout's branch is never the default (#73 is
+        /// removed), so both contacts refuse and nothing is written.
         #[test]
-        fn pushed_repo_without_remote_head_adopts_tracked_upstream() {
+        fn pushed_repo_tracking_a_feature_branch_is_never_adopted() {
             let fixture = GitFixture::new();
             let repo = fixture.repo("pushed no head");
             fixture.remote_tracking(&repo, "origin", "trunk");
             fixture.set_main_upstream(&repo, "origin", "trunk");
 
-            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
-            assert_eq!(default.remote, "origin");
-            assert_eq!(default.local_branch, "trunk");
-            assert_eq!(default.remote_ref, "refs/remotes/origin/trunk");
-            assert_eq!(default.local_ref, "refs/heads/trunk");
+            for result in both_contacts(&repo) {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, DefaultBranchUnavailable::NoCandidate { .. }),
+                    "{error:?}"
+                );
+                assert!(
+                    error.to_string().contains("git remote set-head origin -a"),
+                    "{error}"
+                );
+            }
+            assert_no_remote_head(&repo, "origin");
         }
 
-        /// Adoption records the ref, so a second resolve takes the ordinary verified path.
+        /// What replaced adoption's write: an online answer from a real bare
+        /// remote is recorded, and a later offline resolve reads it back.
         #[test]
-        fn adoption_records_remote_head_for_later_resolves() {
+        fn online_answer_is_recorded_for_later_offline_resolves() {
             let fixture = GitFixture::new();
-            let repo = fixture.repo("adoption persists");
-            fixture.remote_tracking(&repo, "origin", "trunk");
-            fixture.set_main_upstream(&repo, "origin", "trunk");
+            let (repo, _origin) = fixture.pushed("answer persists", "trunk");
+            assert_no_remote_head(&repo, "origin");
 
-            resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
-
-            let recorded = git_ok(
-                &repo,
-                &[
-                    OsStr::new("symbolic-ref"),
-                    OsStr::new("refs/remotes/origin/HEAD"),
-                ],
-            );
+            let online = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(online.local_branch, "trunk");
+            assert_eq!(online.source, DefaultBranchSource::Remote);
             assert_eq!(
-                String::from_utf8(recorded).unwrap().trim(),
-                "refs/remotes/origin/trunk"
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/trunk".to_owned())
             );
 
-            let again = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
-            assert_eq!(again.local_branch, "trunk");
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.remote, "origin");
+            assert_eq!(offline.local_branch, "trunk");
+            assert_eq!(offline.source, DefaultBranchSource::Recorded);
         }
 
-        /// The shape #73 named: pushed repo, main worktree parked on a branch that tracks
-        /// nothing, and the default branch living in a linked worktree. There is no
-        /// `refs/remotes/origin/HEAD` and no main-worktree upstream, so the linked
-        /// worktree is the only local evidence of the default — and it is enough.
+        /// The shape #73 named: the main checkout on a branch that tracks
+        /// nothing, and `trunk` living in a linked worktree tracking
+        /// `origin/trunk`. A linked worktree's branch is not evidence of the
+        /// default, so it is never adopted.
         #[test]
-        fn default_branch_in_a_linked_worktree_is_adopted() {
+        fn default_branch_in_a_linked_worktree_is_not_adopted() {
             let fixture = GitFixture::new();
             let repo = fixture.repo("linked default");
             fixture.remote_tracking(&repo, "origin", "trunk");
             fixture.linked_worktree(&repo, "wt-trunk", "trunk");
             fixture.set_branch_upstream(&repo, "trunk", "origin", "trunk");
 
-            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
-            assert_eq!(default.remote, "origin");
-            assert_eq!(default.local_branch, "trunk");
-            assert_eq!(default.remote_ref, "refs/remotes/origin/trunk");
-            assert_eq!(default.local_ref, "refs/heads/trunk");
-
-            // Adoption is recorded, so the next resolve takes the verified path.
-            let recorded = git_ok(
-                &repo,
-                &[
-                    OsStr::new("symbolic-ref"),
-                    OsStr::new("refs/remotes/origin/HEAD"),
-                ],
-            );
-            assert_eq!(
-                String::from_utf8(recorded).unwrap().trim(),
-                "refs/remotes/origin/trunk"
-            );
+            for result in both_contacts(&repo) {
+                assert!(
+                    matches!(result, Err(DefaultBranchUnavailable::NoCandidate { .. })),
+                    "{result:?}"
+                );
+            }
+            assert_no_remote_head(&repo, "origin");
         }
 
-        /// The main worktree outranks the linked ones: when both track something, the
-        /// branch the user checked out in the repository root is the default.
+        /// Two linked worktrees tracking different remote branches: still a
+        /// refusal naming the command that settles it, and nothing is written.
         #[test]
-        fn main_worktree_upstream_outranks_a_linked_worktree() {
-            let fixture = GitFixture::new();
-            let repo = fixture.repo("main wins");
-            fixture.remote_tracking(&repo, "origin", "trunk");
-            fixture.remote_tracking_branch(&repo, "origin", "side");
-            fixture.set_main_upstream(&repo, "origin", "trunk");
-            fixture.linked_worktree(&repo, "wt-side", "side");
-            fixture.set_branch_upstream(&repo, "side", "origin", "side");
-
-            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
-            assert_eq!(default.remote_ref, "refs/remotes/origin/trunk");
-        }
-
-        /// Two linked worktrees tracking different remote branches are a genuine
-        /// coin flip. Adoption writes the user's Git metadata, so it fails closed
-        /// and names the command that settles it rather than guessing.
-        #[test]
-        fn disagreeing_linked_worktrees_fail_closed() {
+        fn linked_worktrees_tracking_branches_still_fail_closed() {
             let fixture = GitFixture::new();
             let repo = fixture.repo("ambiguous linked");
             fixture.remote_tracking(&repo, "origin", "trunk");
@@ -5339,32 +5353,18 @@ mod tests {
             fixture.linked_worktree(&repo, "wt-side", "side");
             fixture.set_branch_upstream(&repo, "side", "origin", "side");
 
-            let error = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap_err();
-            assert!(
-                matches!(
-                    &error,
-                    DefaultBranchUnavailable::AmbiguousTrackedDefault { targets, .. }
-                        if targets.len() == 2
-                ),
-                "{error:?}"
-            );
-            assert!(
-                error.to_string().contains("git remote set-head origin -a"),
-                "{error}"
-            );
-
-            // Nothing was written: the repository is left exactly as it was found.
-            let probe = crate::git::git_probe(
-                &repo,
-                &[
-                    OsStr::new("symbolic-ref"),
-                    OsStr::new("-q"),
-                    OsStr::new("refs/remotes/origin/HEAD"),
-                ],
-                "ambiguity leaves no remote HEAD",
-            )
-            .unwrap();
-            assert!(!probe.status.success());
+            for result in both_contacts(&repo) {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, DefaultBranchUnavailable::NoCandidate { .. }),
+                    "{error:?}"
+                );
+                assert!(
+                    error.to_string().contains("git remote set-head origin -a"),
+                    "{error}"
+                );
+            }
+            assert_no_remote_head(&repo, "origin");
         }
 
         /// A remote with no tracked upstream is genuinely ambiguous, so it still fails closed.
@@ -5380,27 +5380,500 @@ mod tests {
             ));
         }
 
-        /// Adoption is narrow by design: it fills a *missing* remote HEAD only. A dangling one
-        /// means stale metadata worth surfacing, so it is never silently rewritten even when a
-        /// verified upstream is available to rewrite it with.
+        /// A dangling recorded HEAD is stale metadata worth surfacing. With the
+        /// remote silent, the name fallback never rewrites it, even though
+        /// `origin/main` exists to rewrite it with.
         #[test]
-        fn adoption_never_rewrites_a_dangling_remote_head() {
+        fn silent_remote_never_rewrites_a_dangling_remote_head() {
             let fixture = GitFixture::new();
-            let repo = fixture.repo("dangling with upstream");
-            fixture.remote_tracking(&repo, "origin", "trunk");
-            fixture.set_main_upstream(&repo, "origin", "trunk");
-            git_ok(
+            let repo = fixture.repo("dangling with main");
+            fixture.remote_tracking(&repo, "origin", "main");
+            git_run(
                 &repo,
                 &[
-                    OsStr::new("symbolic-ref"),
-                    OsStr::new("refs/remotes/origin/HEAD"),
-                    OsStr::new("refs/remotes/origin/gone"),
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/gone",
                 ],
             );
 
+            for result in both_contacts(&repo) {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(DefaultBranchUnavailable::DanglingTarget { remote, target })
+                            if remote == "origin" && target == "refs/remotes/origin/gone"
+                    ),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/gone".to_owned())
+            );
+        }
+
+        #[test]
+        fn fallback_prefers_main_over_master() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("main and master");
+            fixture.remote_tracking(&repo, "origin", "main");
+            fixture.remote_tracking_branch(&repo, "origin", "master");
+
+            for result in both_contacts(&repo) {
+                let default = result.unwrap();
+                assert_eq!(default.remote_ref, "refs/remotes/origin/main");
+                assert_eq!(default.local_branch, "main");
+            }
+            assert_no_remote_head(&repo, "origin");
+        }
+
+        #[test]
+        fn fallback_uses_master_when_main_is_absent() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("master only");
+            fixture.remote_tracking(&repo, "origin", "master");
+
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.local_branch, "master");
+            assert_no_remote_head(&repo, "origin");
+
+            let online = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(online.local_branch, "master");
+            assert_eq!(online.remote_ref, "refs/remotes/origin/master");
+            assert!(
+                matches!(
+                    online.source,
+                    DefaultBranchSource::NameFallback {
+                        silence: RemoteSilence::Unreachable { .. },
+                        recorded: true,
+                    }
+                ),
+                "{:?}",
+                online.source
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/master".to_owned())
+            );
+        }
+
+        /// A reachable remote whose bare HEAD is detached answers without a
+        /// `ref:` line. That is no answer, so the name fallback decides.
+        #[test]
+        fn reachable_remote_without_a_head_symref_falls_back_by_name() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("detached remote", "main");
+            let oid = git_run(&origin, &["rev-parse", "main"]);
+            git_run(&origin, &["update-ref", "--no-deref", "HEAD", &oid]);
+            let (_, answer) = git_read(&repo, &["ls-remote", "--symref", "origin", "HEAD"]);
+            assert!(
+                !answer.contains("ref:"),
+                "the remote must answer without a symref: {answer}"
+            );
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert_eq!(proposal.default().local_branch, "main");
+            assert_eq!(
+                proposal.default().source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::NoSymref,
+                    recorded: true,
+                }
+            );
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        /// DEFR-01: a verified recorded HEAD is never downgraded to a name
+        /// guess when the remote is silent, even with `origin/main` present.
+        #[test]
+        fn unreachable_remote_keeps_a_verified_recorded_head() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("keep release");
+            fixture.remote_head(&repo, "origin", "release");
+            fixture.remote_tracking_branch(&repo, "origin", "main");
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert_eq!(proposal.default().local_branch, "release");
+            assert!(
+                matches!(
+                    &proposal.default().source,
+                    DefaultBranchSource::KeptRecorded {
+                        silence: RemoteSilence::Unreachable { .. }
+                    }
+                ),
+                "{:?}",
+                proposal.default().source
+            );
+            assert!(!proposal.writes());
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/release".to_owned())
+            );
+        }
+
+        #[test]
+        fn malformed_recorded_head_fails_closed_when_the_remote_is_silent() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("malformed silent");
+            fixture.remote_tracking(&repo, "origin", "main");
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/heads/topic",
+                ],
+            );
+
+            for result in both_contacts(&repo) {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(DefaultBranchUnavailable::MalformedTarget { target, .. })
+                            if target == "refs/heads/topic"
+                    ),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/heads/topic".to_owned())
+            );
+        }
+
+        /// Empty edge: no remote at all. `origin` is still the one candidate
+        /// name, and the refusal names the command for it.
+        #[test]
+        fn no_configured_remote_is_refused_naming_set_head_origin() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("bare");
+            assert_eq!(git_read(&repo, &["remote"]), (Some(0), String::new()));
+
+            for result in both_contacts(&repo) {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error,
+                    DefaultBranchUnavailable::NoCandidate {
+                        remotes: vec!["origin".to_owned()],
+                    }
+                );
+                assert!(
+                    error.to_string().contains("git remote set-head origin -a"),
+                    "{error}"
+                );
+            }
+        }
+
+        /// Adjacency edge: the main branch's upstream remote is origin, so the
+        /// two candidate entries merge and origin is listed and asked once.
+        #[test]
+        fn origin_is_asked_once_when_it_is_also_the_upstream() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("origin upstream");
+            fixture.remote_tracking(&repo, "origin", "trunk");
+            fixture.set_main_upstream_remote(&repo, "origin");
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &[
+                        "for-each-ref",
+                        "--format=%(upstream:remotename)",
+                        "refs/heads/topic"
+                    ]
+                ),
+                (Some(0), "origin".to_owned())
+            );
+
+            for result in both_contacts(&repo) {
+                assert_eq!(
+                    result.unwrap_err(),
+                    DefaultBranchUnavailable::NoCandidate {
+                        remotes: vec!["origin".to_owned()],
+                    }
+                );
+            }
+            assert_no_remote_head(&repo, "origin");
+        }
+
+        /// 23-01 Round 3 guard on the fallback's write: a direct
+        /// `refs/remotes/origin/HEAD` is never written over online, while the
+        /// offline resolve still answers by name and writes nothing.
+        #[test]
+        fn online_fallback_refuses_to_replace_a_direct_remote_head() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("direct");
+            fixture.remote_tracking(&repo, "origin", "main");
+            let oid = git_run(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+            let direct = || {
+                assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+                assert_eq!(
+                    git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                    (Some(0), oid.clone())
+                );
+            };
+
+            let error = propose_remote_default_branch(
+                &discover_repository(&repo).unwrap(),
+                &RemoteQuery::within(BOUND),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                DefaultBranchUnavailable::DirectRemoteHead {
+                    remote: "origin".into(),
+                    branch: "main".into(),
+                }
+            );
+            direct();
+
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.local_branch, "main");
+            assert_eq!(
+                offline.source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::NotAsked,
+                    recorded: false,
+                }
+            );
+            direct();
+        }
+
+        /// The pushed shape after `git switch -c feature` and `git branch -D
+        /// main`: only `refs/remotes/origin/main` names the default.
+        fn tracking_ref_only(fixture: &GitFixture, name: &str) -> PathBuf {
+            let (repo, _origin) = fixture.pushed(name, "main");
+            git_run(&repo, &["switch", "-q", "-c", "feature"]);
+            git_run(&repo, &["branch", "-q", "-D", "main"]);
+            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::NotAsked,
+                    recorded: false,
+                }
+            );
+            assert_no_remote_head(&repo, "origin");
+            repo
+        }
+
+        /// Exit status and stderr of one fixture Git command run for its effect.
+        fn git_attempt(repo: &Path, args: &[&str]) -> (Option<i32>, String) {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("run fixture Git command");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        }
+
+        /// The activation refusal names the Git command that creates the
+        /// missing local default branch, and that exact command repairs it,
+        /// whether or not a retained primary sits on another branch.
+        #[test]
+        fn activation_on_a_tracking_ref_only_shape_names_the_local_branch_repair() {
+            let fixture = GitFixture::new();
+            let repo = tracking_ref_only(&fixture, "tracking only");
+            let managed = fixture.root.join("managed/topic");
+
+            let error = activate_branch(&repo, "topic", &managed, &unscoped()).unwrap_err();
+            let BranchActivationError::DefaultLocalRefMissing {
+                local_ref,
+                remote_ref,
+                local_branch,
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(local_ref, "refs/heads/main");
+            assert_eq!(remote_ref, "refs/remotes/origin/main");
+            assert_eq!(local_branch, "main");
+            let message = error.to_string();
+            assert!(
+                message.contains("git branch --track main refs/remotes/origin/main"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("reopen the repository primary"),
+                "{message}"
+            );
+            assert!(!managed.exists());
+
+            git_run(
+                &repo,
+                &["branch", "--track", "main", "refs/remotes/origin/main"],
+            );
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "--verify", "refs/heads/main"]).0,
+                Some(0)
+            );
             assert!(matches!(
-                resolve_default_branch(&discover_repository(&repo).unwrap()),
-                Err(DefaultBranchUnavailable::DanglingTarget { .. })
+                activate_branch(&repo, "topic", &managed, &unscoped()).unwrap(),
+                BranchActivationOutcome::CreatedManaged(_)
+            ));
+        }
+
+        /// No fetch refspec maps `refs/remotes/origin/main`, so `--track`
+        /// cannot set up tracking. The hint also names the `--no-track` form,
+        /// which does repair it.
+        #[test]
+        fn activation_with_an_unmapped_default_tracking_ref_names_the_no_track_command() {
+            let fixture = GitFixture::new();
+            let repo = tracking_ref_only(&fixture, "unmapped");
+            git_run(
+                &repo,
+                &[
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "+refs/heads/release:refs/remotes/origin/release",
+                ],
+            );
+            assert_eq!(
+                resolve_default_branch(&discover_repository(&repo).unwrap())
+                    .unwrap()
+                    .local_branch,
+                "main"
+            );
+            let managed = fixture.root.join("managed/unmapped");
+
+            let error = activate_branch(&repo, "topic", &managed, &unscoped()).unwrap_err();
+            assert!(
+                matches!(error, BranchActivationError::DefaultLocalRefMissing { .. }),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("git branch --track main refs/remotes/origin/main"),
+                "{message}"
+            );
+            assert!(
+                message.contains("git branch --no-track main refs/remotes/origin/main"),
+                "{message}"
+            );
+
+            // The control: `--track` really cannot repair this shape.
+            let (status, stderr) = git_attempt(
+                &repo,
+                &["branch", "--track", "main", "refs/remotes/origin/main"],
+            );
+            assert_eq!(status, Some(128), "{stderr}");
+            assert!(
+                stderr.contains("cannot set up tracking information"),
+                "{stderr}"
+            );
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "--verify", "-q", "refs/heads/main"]).0,
+                Some(1)
+            );
+
+            git_run(
+                &repo,
+                &["branch", "--no-track", "main", "refs/remotes/origin/main"],
+            );
+            assert!(matches!(
+                activate_branch(&repo, "topic", &managed, &unscoped()).unwrap(),
+                BranchActivationOutcome::CreatedManaged(_)
+            ));
+        }
+
+        /// `refs/heads/main` exists but names a tree, so the commit check fails
+        /// while the ref is still listed. Creating it is refused by Git; the
+        /// hint names the reset that does repair it.
+        #[test]
+        fn activation_with_an_unreadable_local_default_branch_names_the_reset_command() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("unreadable", "main");
+            git_run(&repo, &["switch", "-q", "-c", "feature"]);
+            let tree = git_run(&repo, &["rev-parse", "main^{tree}"]);
+            let git_dir = PathBuf::from(git_run(&repo, &["rev-parse", "--absolute-git-dir"]));
+            std::fs::write(git_dir.join("refs/heads/main"), format!("{tree}\n")).unwrap();
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &["for-each-ref", "--format=%(refname)", "refs/heads/main"]
+                ),
+                (Some(0), "refs/heads/main".to_owned())
+            );
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "refs/heads/main^{commit}"
+                    ]
+                )
+                .0,
+                Some(1)
+            );
+            let managed = fixture.root.join("managed/unreadable");
+
+            let error = activate_branch(&repo, "topic", &managed, &unscoped()).unwrap_err();
+            let BranchActivationError::DefaultLocalRefUnverifiable {
+                local_ref,
+                remote_ref,
+                local_branch,
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(local_ref, "refs/heads/main");
+            assert_eq!(remote_ref, "refs/remotes/origin/main");
+            assert_eq!(local_branch, "main");
+            let message = error.to_string();
+            assert!(
+                message.contains("git branch -f --track main refs/remotes/origin/main"),
+                "{message}"
+            );
+            assert!(!message.contains("git branch --track main"), "{message}");
+            assert!(!managed.exists());
+
+            // The control: the create command cannot repair this shape.
+            let (status, stderr) = git_attempt(
+                &repo,
+                &["branch", "--track", "main", "refs/remotes/origin/main"],
+            );
+            assert_eq!(status, Some(128), "{stderr}");
+            assert!(stderr.contains("already exists"), "{stderr}");
+
+            git_run(
+                &repo,
+                &[
+                    "branch",
+                    "-f",
+                    "--track",
+                    "main",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &["rev-parse", "--verify", "refs/heads/main^{commit}"]
+                )
+                .0,
+                Some(0)
+            );
+            assert!(matches!(
+                activate_branch(&repo, "topic", &managed, &unscoped()).unwrap(),
+                BranchActivationOutcome::CreatedManaged(_)
             ));
         }
 
