@@ -854,18 +854,16 @@ fn silence_phrase(remote: &str, silence: &RemoteSilence) -> String {
     }
 }
 
-/// One online resolve's deadline, computed once at construction.
-// Plan 23-03 makes the online entry points `pub` once `query_remote_head`
-// enforces this deadline (review 23-01 suggestion).
-#[cfg_attr(not(test), allow(dead_code))]
+/// One online resolve's deadline, computed once at construction. Every
+/// remote asked during the resolve shares it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RemoteQuery {
+pub struct RemoteQuery {
     deadline: Instant,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl RemoteQuery {
-    pub(crate) fn within(bound: Duration) -> Self {
+    /// A query whose deadline is `bound` from now.
+    pub fn within(bound: Duration) -> Self {
         Self {
             deadline: Instant::now() + bound,
         }
@@ -873,6 +871,11 @@ impl RemoteQuery {
 
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    /// Time left before the deadline, zero once it has passed.
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -909,10 +912,8 @@ enum ObservedHead {
 
 /// A read-only answer to "what is this repository's default branch?", made by
 /// asking its remote. Nothing is written until [`apply_default_branch_proposal`].
-// Plan 23-03 makes this `pub` together with the deadline-enforcing query.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DefaultBranchProposal {
+pub struct DefaultBranchProposal {
     default: DefaultBranch,
     identity: RepositoryIdentity,
     remote: String,
@@ -921,18 +922,19 @@ pub(crate) struct DefaultBranchProposal {
     record_target: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl DefaultBranchProposal {
-    pub(crate) fn default(&self) -> &DefaultBranch {
+    /// The default branch this proposal names.
+    pub fn default(&self) -> &DefaultBranch {
         &self.default
     }
 
-    pub(crate) fn writes(&self) -> bool {
+    /// Whether applying this proposal records `refs/remotes/<remote>/HEAD`.
+    pub fn writes(&self) -> bool {
         self.record_target.is_some()
     }
 
     /// The repository this proposal was made for.
-    pub(crate) fn identity(&self) -> &RepositoryIdentity {
+    pub fn identity(&self) -> &RepositoryIdentity {
         &self.identity
     }
 }
@@ -1185,10 +1187,8 @@ pub fn resolve_default_branch(
 /// asked with `git ls-remote --symref <remote> HEAD`. The answer is checked
 /// against the local tracking refs and returned as a proposal; only
 /// [`apply_default_branch_proposal`] writes, after rechecking the repository.
-// Plan 23-03 makes this `pub` once `query_remote_head` enforces the deadline
-// (review 23-01 suggestion).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn propose_remote_default_branch(
+/// The remote query is bounded by `query`'s one deadline for the whole resolve.
+pub fn propose_remote_default_branch(
     snapshot: &RepositorySnapshot,
     query: &RemoteQuery,
 ) -> std::result::Result<DefaultBranchProposal, DefaultBranchUnavailable> {
@@ -1229,9 +1229,7 @@ pub(crate) fn propose_remote_default_branch(
 /// Linux gate) it is a plain `git symbolic-ref` right after them: best-effort,
 /// with a window of milliseconds. A no-write proposal is still a read; the
 /// window between the rechecks and the return writes nothing.
-// Plan 23-03 makes this `pub` once `query_remote_head` enforces the deadline.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn apply_default_branch_proposal(
+pub fn apply_default_branch_proposal(
     snapshot: &RepositorySnapshot,
     proposal: &DefaultBranchProposal,
 ) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
@@ -1785,59 +1783,250 @@ fn tracking_commit(
     ))
 }
 
-/// The most one pipe read takes per loop iteration.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The most of git's stdout one query keeps. More than this is no answer: a
+/// `ls-remote --symref <remote> HEAD` reply is two short lines.
+const STDOUT_CAP: usize = 64 * 1024;
+/// The most of git's stderr one query keeps; the rest is read and discarded.
+const STDERR_CAP: usize = 8 * 1024;
+/// The longest one loop iteration waits on the pipes before it checks
+/// cancellation, the deadline and the leader again.
+const QUERY_POLL: Duration = Duration::from_millis(20);
+/// The most one pipe read takes per loop iteration, so a pipe that never
+/// stops being readable cannot hold off the deadline or a cancel.
 const READ_CHUNK: usize = 4 * 1024;
+/// The most the drain after the leader's exit reads in total, so a
+/// descendant that keeps a pipe readable cannot stretch it.
+const FINAL_DRAIN_BUDGET: usize = STDOUT_CAP + STDERR_CAP + 2 * READ_CHUNK;
+
+/// Append `chunk` to `buffer`, keeping at most `cap` bytes in it. Returns
+/// true when any of `chunk` was dropped.
+fn bounded_append(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let kept = cap.saturating_sub(buffer.len()).min(chunk.len());
+    buffer.extend_from_slice(&chunk[..kept]);
+    kept < chunk.len()
+}
 
 /// What one pipe read found.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChunkRead {
+    /// This many bytes were read; [`bounded_append`] decided how many were kept.
     Data(usize),
+    /// Nothing to read now.
     WouldBlock,
+    /// End of file: every writer has closed the pipe.
     Closed,
 }
 
-/// RED shape: drains the pipe until it would block.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Exactly one `read` of at most [`READ_CHUNK`] bytes from a non-blocking
+/// pipe into `buffer`, capped at `cap`. It never loops until the pipe is
+/// empty: draining until empty would let a pipe that is always readable hold
+/// off every other check of the loop (review cycle 2, 23-03 HIGH).
 fn read_chunk(
     pipe: &mut impl std::io::Read,
     buffer: &mut Vec<u8>,
-    _cap: usize,
+    cap: usize,
 ) -> std::io::Result<ChunkRead> {
-    let mut total = 0;
     let mut chunk = [0u8; READ_CHUNK];
+    let mut interrupted = false;
     loop {
         match pipe.read(&mut chunk) {
-            Ok(0) if total == 0 => return Ok(ChunkRead::Closed),
-            Ok(0) => return Ok(ChunkRead::Data(total)),
+            Ok(0) => return Ok(ChunkRead::Closed),
             Ok(read) => {
-                buffer.extend_from_slice(&chunk[..read]);
-                total += read;
+                bounded_append(buffer, &chunk[..read], cap);
+                return Ok(ChunkRead::Data(read));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Ok(if total == 0 {
-                    ChunkRead::WouldBlock
-                } else {
-                    ChunkRead::Data(total)
-                })
+                return Ok(ChunkRead::WouldBlock)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                if interrupted {
+                    return Ok(ChunkRead::WouldBlock);
+                }
+                interrupted = true;
             }
             Err(error) => return Err(error),
         }
     }
 }
 
+/// One of git's output pipes, read non-blocking into a capped buffer.
+struct QueryPipe<R> {
+    pipe: Option<R>,
+    buffer: Vec<u8>,
+    cap: usize,
+    overflowed: bool,
+}
+
+impl<R: std::io::Read + std::os::unix::io::AsRawFd> QueryPipe<R> {
+    fn new(pipe: Option<R>, cap: usize) -> Self {
+        Self {
+            pipe,
+            buffer: Vec::new(),
+            cap,
+            overflowed: false,
+        }
+    }
+
+    fn fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.pipe.as_ref().map(|pipe| pipe.as_raw_fd())
+    }
+
+    /// One [`read_chunk`]. Closes the pipe at end of file or on an error.
+    /// Returns the bytes read, 0 when there was nothing or the pipe closed.
+    fn read_once(&mut self) -> usize {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return 0;
+        };
+        let before = self.buffer.len();
+        match read_chunk(pipe, &mut self.buffer, self.cap) {
+            Ok(ChunkRead::Data(read)) => {
+                if self.buffer.len() - before < read {
+                    self.overflowed = true;
+                }
+                read
+            }
+            Ok(ChunkRead::WouldBlock) => 0,
+            Ok(ChunkRead::Closed) | Err(_) => {
+                self.pipe = None;
+                0
+            }
+        }
+    }
+
+    /// The drain after the leader's exit: read until the pipe would block or
+    /// closes, or until `budget` is spent. Never waits for end of file.
+    fn drain(&mut self, budget: &mut usize) {
+        while *budget > 0 {
+            let read = self.read_once();
+            if read == 0 {
+                return;
+            }
+            *budget = budget.saturating_sub(read);
+        }
+    }
+}
+
+/// Set `O_NONBLOCK` on a pipe end this query owns.
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: fd is an open pipe end owned by this query; F_GETFL only reads
+    // its status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above; F_SETFL only changes the status flags of this fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Which of the two pipes are readable within `wait`. Sleeps when both are
+/// closed, so the loop still paces itself.
+fn poll_pipes(
+    stdout: Option<std::os::unix::io::RawFd>,
+    stderr: Option<std::os::unix::io::RawFd>,
+    wait: Duration,
+) -> (bool, bool) {
+    let mut fds: Vec<libc::pollfd> = [stdout, stderr]
+        .into_iter()
+        .flatten()
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    if fds.is_empty() {
+        std::thread::sleep(wait);
+        return (false, false);
+    }
+    let timeout = wait
+        .as_micros()
+        .div_ceil(1000)
+        .min(libc::c_int::MAX as u128) as libc::c_int;
+    // SAFETY: fds is a live array of fds.len() pollfd values owned here, and
+    // every fd in it is an open pipe end this query owns.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+    if ready <= 0 {
+        return (false, false);
+    }
+    let readable = |fd: Option<std::os::unix::io::RawFd>| {
+        fd.is_some_and(|fd| {
+            fds.iter().any(|polled| {
+                polled.fd == fd
+                    && polled.revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+            })
+        })
+    };
+    (readable(stdout), readable(stderr))
+}
+
 /// The git leader's state, observed without reaping it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaderState {
+    /// Still running.
     Running,
+    /// Exited and still unreaped, so its pid and group id stay pinned.
     Exited,
+    /// Its state could not be read, so its group id cannot be trusted.
     Unobservable,
 }
 
+/// Observe the leader with `waitid(WEXITED | WNOHANG | WNOWAIT)`, which reports
+/// an exit without reaping it: the zombie keeps its pid, and with it the
+/// process group id setsid gave it, from being reused, so the group sweep that
+/// follows can only ever reach this query's group.
+fn observe_leader(pid: libc::pid_t) -> LeaderState {
+    loop {
+        // SAFETY: siginfo_t is plain data, for which all-zero is a valid value.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: info is a valid, writable siginfo_t, and WNOWAIT leaves the
+        // child unreaped whatever waitid reports.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == -1 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return LeaderState::Unobservable;
+        }
+        // SAFETY: waitid succeeded, so info is still zeroed (no exit to
+        // report) or describes this child's exit.
+        let observed = unsafe { info.si_pid() };
+        return if observed == pid {
+            LeaderState::Exited
+        } else if observed == 0 {
+            LeaderState::Running
+        } else {
+            LeaderState::Unobservable
+        };
+    }
+}
+
+/// End a query: the group is signalled while its leader is still unreaped,
+/// and the leader is reaped last. When the leader's state could not be
+/// observed its group id cannot be trusted, so no group signal is sent at all
+/// (review 23-03 HIGH: never signal a group after reaping its leader).
+fn cleanup_query_group(leader: LeaderState, signal_group: impl FnOnce(), reap: impl FnOnce()) {
+    match leader {
+        LeaderState::Running | LeaderState::Exited => {
+            signal_group();
+            reap();
+        }
+        LeaderState::Unobservable => reap(),
+    }
+}
+
 /// What one loop iteration does next.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryStep {
     Accept,
@@ -1847,14 +2036,36 @@ enum QueryStep {
     Wait,
 }
 
-/// RED shape: accepts any observed exit before the deadline is checked.
-#[cfg_attr(not(test), allow(dead_code))]
-fn settle_query(leader: &LeaderState, _cancelled: bool, expired: bool) -> QueryStep {
+/// Cancellation first, then the deadline, then the leader's state: an exit is
+/// accepted only while the query is neither cancelled nor expired, so an
+/// answer first seen after the deadline never wins (review cycle 2, 23-03 HIGH).
+fn settle_query(leader: &LeaderState, cancelled: bool, expired: bool) -> QueryStep {
+    if cancelled {
+        return QueryStep::Cancel;
+    }
+    if expired {
+        return QueryStep::Expire;
+    }
     match leader {
         LeaderState::Exited => QueryStep::Accept,
-        _ if expired => QueryStep::Expire,
         LeaderState::Unobservable => QueryStep::Abandon,
         LeaderState::Running => QueryStep::Wait,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: slept once after spawn, before the loop first observes the
+    /// leader, so a test can make an exit first observable after the deadline.
+    static QUERY_FIRST_OBSERVE_DELAY: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A no-op outside tests; under test, sleeps the installed [`QUERY_FIRST_OBSERVE_DELAY`] once.
+fn first_observe_delay() {
+    #[cfg(test)]
+    if let Some(delay) = QUERY_FIRST_OBSERVE_DELAY.with(std::cell::Cell::take) {
+        std::thread::sleep(delay);
     }
 }
 
@@ -1864,37 +2075,142 @@ enum RemoteAnswer {
     Silent(RemoteSilence),
 }
 
-/// Ask `remote` for its HEAD with `git ls-remote --symref`. Never prompts:
-/// stdin is closed and `GIT_TERMINAL_PROMPT=0`. Plan 23-03 replaces the wait
-/// with the deadline-enforcing poll; the signature does not change.
+/// Ask `remote` for its HEAD with `git ls-remote --symref`, bounded by the
+/// resolve's deadline. Git runs in its own session, so it has no controlling
+/// terminal and leads its own process group; stdin is null and
+/// `GIT_TERMINAL_PROMPT=0`. Its pipes are read here, non-blocking, one chunk
+/// per pipe per iteration, in the same loop that observes the leader: no
+/// reader thread exists and nothing waits for end of file. Every path after
+/// spawn, an accepted exit, the deadline or an unobservable leader, ends
+/// through [`cleanup_query_group`].
 fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAnswer {
+    use std::os::unix::process::CommandExt;
+
+    /// [`cleanup_query_group`] for a spawned query: SIGKILL to the whole group,
+    /// then the leader's exit status.
+    fn end_query(
+        child: &mut std::process::Child,
+        pgid: libc::pid_t,
+        leader: LeaderState,
+    ) -> Option<std::process::ExitStatus> {
+        let mut status = None;
+        cleanup_query_group(
+            leader,
+            || {
+                // SAFETY: the leader is unreaped, so -pgid can only name the group
+                // setsid created for this query. ESRCH, an empty group, is ignored.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            },
+            || {
+                status = match leader {
+                    LeaderState::Unobservable => child.try_wait().ok().flatten(),
+                    LeaderState::Running | LeaderState::Exited => child.wait().ok(),
+                };
+            },
+        );
+        status
+    }
+
     if query.expired() {
         return RemoteAnswer::Silent(RemoteSilence::TimedOut);
     }
-    let output = scoped_git(repo)
+    let mut command = scoped_git(repo);
+    command
         .args(["ls-remote", "--symref", "--end-of-options"])
         .arg(remote)
         .arg("HEAD")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .output();
-    let output = match output {
-        Ok(output) => output,
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe, and it is the only call made
+    // between fork and exec. It drops the controlling terminal and makes git
+    // lead its own process group, so ssh can never prompt on baude's terminal
+    // and one kill of the group reaches every descendant that stayed in it.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(error) => {
             return RemoteAnswer::Silent(RemoteSilence::Unreachable {
                 detail: error.to_string(),
             })
         }
     };
-    if !output.status.success() {
+    let pgid = child.id() as libc::pid_t;
+    let mut stdout = QueryPipe::new(child.stdout.take(), STDOUT_CAP);
+    let mut stderr = QueryPipe::new(child.stderr.take(), STDERR_CAP);
+    for fd in [stdout.fd(), stderr.fd()].into_iter().flatten() {
+        if let Err(error) = set_nonblocking(fd) {
+            end_query(&mut child, pgid, observe_leader(pgid));
+            return RemoteAnswer::Silent(RemoteSilence::Unreachable {
+                detail: format!("could not read git ls-remote: {error}"),
+            });
+        }
+    }
+    first_observe_delay();
+
+    let status = loop {
+        let leader = observe_leader(pgid);
+        match settle_query(&leader, false, query.expired()) {
+            QueryStep::Cancel | QueryStep::Expire => {
+                end_query(&mut child, pgid, leader);
+                return RemoteAnswer::Silent(RemoteSilence::TimedOut);
+            }
+            QueryStep::Abandon => {
+                end_query(&mut child, pgid, LeaderState::Unobservable);
+                return RemoteAnswer::Silent(RemoteSilence::Unreachable {
+                    detail: "could not observe git ls-remote".into(),
+                });
+            }
+            QueryStep::Accept => {
+                let mut budget = FINAL_DRAIN_BUDGET;
+                stdout.drain(&mut budget);
+                stderr.drain(&mut budget);
+                break end_query(&mut child, pgid, leader);
+            }
+            QueryStep::Wait => {
+                let (stdout_ready, stderr_ready) =
+                    poll_pipes(stdout.fd(), stderr.fd(), QUERY_POLL.min(query.remaining()));
+                if stdout_ready {
+                    stdout.read_once();
+                }
+                if stderr_ready {
+                    stderr.read_once();
+                }
+                if stdout.overflowed {
+                    end_query(&mut child, pgid, leader);
+                    return RemoteAnswer::Silent(RemoteSilence::NoSymref);
+                }
+            }
+        }
+    };
+
+    let Some(status) = status else {
         return RemoteAnswer::Silent(RemoteSilence::Unreachable {
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            detail: "could not observe git ls-remote".into(),
+        });
+    };
+    if !status.success() {
+        return RemoteAnswer::Silent(RemoteSilence::Unreachable {
+            detail: String::from_utf8_lossy(&stderr.buffer).trim().to_owned(),
         });
     }
-    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+    if stdout.overflowed {
+        return RemoteAnswer::Silent(RemoteSilence::NoSymref);
+    }
+    let Ok(text) = std::str::from_utf8(&stdout.buffer) else {
         return RemoteAnswer::Silent(RemoteSilence::NoSymref);
     };
-    match parse_symref_head(stdout) {
+    match parse_symref_head(text) {
         Some(branch) => RemoteAnswer::Branch(branch.to_owned()),
         None => RemoteAnswer::Silent(RemoteSilence::NoSymref),
     }
@@ -7564,47 +7880,67 @@ mod tests {
         use crate::testing::{process_is_gone, ssh_double, use_ssh_double, SshBehavior, SshDouble};
         use std::time::Instant;
 
+        /// Run `attempt` until the ssh double it wires actually started, at
+        /// most three times. Under heavy parallel load a short bound can pass
+        /// before git has even started ssh: such a run still asserts the bound
+        /// and the fallback, but cannot show the group kill reaching ssh, so it
+        /// is repeated in a fresh fixture. `attempt` returns whether ssh ran,
+        /// and makes its process assertions before its double is dropped.
+        fn until_ssh_ran(mut attempt: impl FnMut() -> bool) {
+            for _ in 0..3 {
+                if attempt() {
+                    return;
+                }
+            }
+            panic!("git never started the ssh double within the bound in three attempts");
+        }
+
         /// An SSH remote that connects and never answers, the unapproved
         /// 1Password sign request, costs one bound: the query gives up, its
         /// ssh is gone, and the proposal falls back to origin/main by name.
         #[test]
         fn remote_query_times_out_and_falls_back_within_the_bound() {
-            let fixture = GitFixture::new();
-            let (repo, _origin) = fixture.pushed("silent", "main");
-            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
-            use_ssh_double(&repo, "origin", &double);
+            until_ssh_ran(|| {
+                let fixture = GitFixture::new();
+                let (repo, _origin) = fixture.pushed("silent", "main");
+                let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+                use_ssh_double(&repo, "origin", &double);
 
-            let snapshot = discover_repository(&repo).unwrap();
-            let started = Instant::now();
-            let proposal = propose_remote_default_branch(
-                &snapshot,
-                &RemoteQuery::within(Duration::from_millis(500)),
-            )
-            .unwrap();
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed < Duration::from_secs(3),
-                "a silent remote must cost one 500 ms bound, took {elapsed:?}"
-            );
-            assert_eq!(proposal.default().local_branch, "main");
-            assert_eq!(
-                proposal.default().source,
-                DefaultBranchSource::NameFallback {
-                    silence: RemoteSilence::TimedOut,
-                    recorded: true,
-                }
-            );
+                let snapshot = discover_repository(&repo).unwrap();
+                let started = Instant::now();
+                let proposal = propose_remote_default_branch(
+                    &snapshot,
+                    &RemoteQuery::within(Duration::from_millis(500)),
+                )
+                .unwrap();
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(3),
+                    "a silent remote must cost one 500 ms bound, took {elapsed:?}"
+                );
+                assert_eq!(proposal.default().local_branch, "main");
+                assert_eq!(
+                    proposal.default().source,
+                    DefaultBranchSource::NameFallback {
+                        silence: RemoteSilence::TimedOut,
+                        recorded: true,
+                    }
+                );
 
-            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
-            assert_eq!(
-                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
-                (Some(0), "refs/remotes/origin/main".to_owned())
-            );
-            let pid = SshDouble::recorded_pid(&double.pid_file).expect("git ran the ssh double");
-            assert!(
-                process_is_gone(pid, Duration::from_secs(5)),
-                "the ssh double {pid} outlived the timed-out query"
-            );
+                apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+                assert_eq!(
+                    git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                    (Some(0), "refs/remotes/origin/main".to_owned())
+                );
+                let Some(pid) = SshDouble::recorded_pid(&double.pid_file) else {
+                    return false;
+                };
+                assert!(
+                    process_is_gone(pid, Duration::from_secs(5)),
+                    "the ssh double {pid} outlived the timed-out query"
+                );
+                true
+            });
         }
 
         /// Cancellation, then the deadline, are decided before an exit is
