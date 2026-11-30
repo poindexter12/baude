@@ -890,7 +890,10 @@ pub struct RemoteQuery {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// RED shape: a cancel handle nothing reads yet.
+/// Cancels one [`RemoteQuery`] from another thread, quit for example. The
+/// running query sees it within one poll interval and ends through the same
+/// cleanup as its deadline; the resolve returns
+/// [`DefaultBranchUnavailable::QueryCancelled`] and records nothing.
 #[derive(Clone, Debug)]
 pub struct RemoteQueryCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -917,6 +920,10 @@ impl RemoteQuery {
 
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Time left before the deadline, zero once it has passed.
@@ -1402,6 +1409,11 @@ fn resolve_with(
     let mut dangling = None;
     let mut unanswered = Vec::with_capacity(remotes.len());
     for remote in &remotes {
+        if let Contact::Online(query) = contact {
+            if query.cancelled() {
+                return Err(DefaultBranchUnavailable::QueryCancelled);
+            }
+        }
         let recorded = recorded_head(snapshot, remote)?;
         let outcome = match contact {
             Contact::Offline => match decide_recorded(
@@ -1618,6 +1630,7 @@ fn decide_online(
             }));
         }
         RemoteAnswer::Silent(silence) => silence,
+        RemoteAnswer::Cancelled => return Err(DefaultBranchUnavailable::QueryCancelled),
     };
     let source = DefaultBranchSource::KeptRecorded {
         silence: silence.clone(),
@@ -2121,9 +2134,12 @@ fn first_observe_delay() {
 }
 
 /// A remote's answer to "what is your HEAD?".
+#[derive(Debug, PartialEq, Eq)]
 enum RemoteAnswer {
     Branch(String),
     Silent(RemoteSilence),
+    /// The query was cancelled before it decided.
+    Cancelled,
 }
 
 /// Ask `remote` for its HEAD with `git ls-remote --symref`, bounded by the
@@ -2132,8 +2148,8 @@ enum RemoteAnswer {
 /// `GIT_TERMINAL_PROMPT=0`. Its pipes are read here, non-blocking, one chunk
 /// per pipe per iteration, in the same loop that observes the leader: no
 /// reader thread exists and nothing waits for end of file. Every path after
-/// spawn, an accepted exit, the deadline or an unobservable leader, ends
-/// through [`cleanup_query_group`].
+/// spawn, an accepted exit, cancellation, the deadline, an overflow or an
+/// unobservable leader, ends through [`cleanup_query_group`].
 fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAnswer {
     use std::os::unix::process::CommandExt;
 
@@ -2164,6 +2180,9 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
         status
     }
 
+    if query.cancelled() {
+        return RemoteAnswer::Cancelled;
+    }
     if query.expired() {
         return RemoteAnswer::Silent(RemoteSilence::TimedOut);
     }
@@ -2223,8 +2242,12 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
 
     let status = loop {
         let leader = observe_leader(pgid);
-        match settle_query(&leader, false, query.expired()) {
-            QueryStep::Cancel | QueryStep::Expire => {
+        match settle_query(&leader, query.cancelled(), query.expired()) {
+            QueryStep::Cancel => {
+                end_query(&mut child, pgid, leader);
+                return RemoteAnswer::Cancelled;
+            }
+            QueryStep::Expire => {
                 end_query(&mut child, pgid, leader);
                 return RemoteAnswer::Silent(RemoteSilence::TimedOut);
             }
@@ -7939,71 +7962,70 @@ mod tests {
     /// command double that models a real SSH remote (`baude_core::testing`).
     mod remote_query {
         use super::*;
-        use crate::git::{read_chunk, settle_query, ChunkRead, LeaderState, QueryStep, READ_CHUNK};
+        use crate::git::{
+            query_remote_head, read_chunk, settle_query, ChunkRead, LeaderState, QueryStep,
+            RemoteAnswer, READ_CHUNK,
+        };
         use crate::testing::{process_is_gone, ssh_double, use_ssh_double, SshBehavior, SshDouble};
         use std::time::Instant;
 
-        /// Run `attempt` until the ssh double it wires actually started, at
-        /// most five times. Under heavy parallel load a short bound can pass
-        /// before git has even started ssh: such a run still asserts the bound
-        /// and the fallback, but cannot show the group kill reaching ssh, so it
-        /// is repeated in a fresh fixture. `attempt` returns whether ssh ran,
-        /// and makes its process assertions before its double is dropped.
-        fn until_ssh_ran(mut attempt: impl FnMut() -> bool) {
-            for _ in 0..5 {
-                if attempt() {
-                    return;
-                }
-            }
-            panic!("git never started the ssh double within the bound in five attempts");
+        /// The ssh double's pid. A run whose bound passed before git started
+        /// ssh cannot show anything reaching ssh, so that is a precondition
+        /// of the test: it fails loudly instead of being retried, the suite's
+        /// rule for timing (ci.yml: a flake never hides behind a retry).
+        fn started_ssh(double: &SshDouble) -> i32 {
+            SshDouble::recorded_pid(&double.pid_file).expect(
+                "git never started the ssh double before the bound passed: \
+                 the resolve's local commands took the whole bound on this host",
+            )
         }
+
+        /// A bound for a test that goes through the whole resolve and needs
+        /// git to reach ssh first: the deadline also covers the resolve's
+        /// local commands, about seven git starts, which take most of 500 ms
+        /// on a loaded macOS host.
+        const END_TO_END_BOUND: Duration = Duration::from_millis(1500);
 
         /// An SSH remote that connects and never answers, the unapproved
         /// 1Password sign request, costs one bound: the query gives up, its
         /// ssh is gone, and the proposal falls back to origin/main by name.
         #[test]
         fn remote_query_times_out_and_falls_back_within_the_bound() {
-            until_ssh_ran(|| {
-                let fixture = GitFixture::new();
-                let (repo, _origin) = fixture.pushed("silent", "main");
-                let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
-                use_ssh_double(&repo, "origin", &double);
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("silent", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            use_ssh_double(&repo, "origin", &double);
 
-                let snapshot = discover_repository(&repo).unwrap();
-                let started = Instant::now();
-                let proposal = propose_remote_default_branch(
-                    &snapshot,
-                    &RemoteQuery::within(Duration::from_millis(500)),
-                )
-                .unwrap();
-                let elapsed = started.elapsed();
-                assert!(
-                    elapsed < Duration::from_secs(3),
-                    "a silent remote must cost one 500 ms bound, took {elapsed:?}"
-                );
-                assert_eq!(proposal.default().local_branch, "main");
-                assert_eq!(
-                    proposal.default().source,
-                    DefaultBranchSource::NameFallback {
-                        silence: RemoteSilence::TimedOut,
-                        recorded: true,
-                    }
-                );
+            let snapshot = discover_repository(&repo).unwrap();
+            let started = Instant::now();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(END_TO_END_BOUND))
+                    .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "a silent remote must cost one {END_TO_END_BOUND:?} bound, not its 30 s hang: \
+                 took {elapsed:?}"
+            );
+            assert_eq!(proposal.default().local_branch, "main");
+            assert_eq!(
+                proposal.default().source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::TimedOut,
+                    recorded: true,
+                }
+            );
 
-                apply_default_branch_proposal(&snapshot, &proposal).unwrap();
-                assert_eq!(
-                    git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
-                    (Some(0), "refs/remotes/origin/main".to_owned())
-                );
-                let Some(pid) = SshDouble::recorded_pid(&double.pid_file) else {
-                    return false;
-                };
-                assert!(
-                    process_is_gone(pid, Duration::from_secs(5)),
-                    "the ssh double {pid} outlived the timed-out query"
-                );
-                true
-            });
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+            let pid = started_ssh(&double);
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the ssh double {pid} outlived the timed-out query"
+            );
         }
 
         /// Cancellation, then the deadline, are decided before an exit is
@@ -8103,39 +8125,33 @@ mod tests {
         /// documented non-interactive switch and cannot open `/dev/tty`.
         #[test]
         fn remote_query_runs_without_a_terminal_or_prompts() {
-            until_ssh_ran(|| {
-                let fixture = GitFixture::new();
-                let (repo, _origin) = fixture.pushed("no-prompt", "main");
-                let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
-                use_ssh_double(&repo, "origin", &double);
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("no-prompt", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            use_ssh_double(&repo, "origin", &double);
 
-                // The bound is not what this test is about: it only has to
-                // let the double reach its records under a loaded suite.
-                let snapshot = discover_repository(&repo).unwrap();
-                propose_remote_default_branch(
-                    &snapshot,
-                    &RemoteQuery::within(Duration::from_millis(2000)),
-                )
+            let snapshot = discover_repository(&repo).unwrap();
+            propose_remote_default_branch(&snapshot, &RemoteQuery::within(END_TO_END_BOUND))
                 .unwrap();
-                // The tty file is the double's last record before it hangs.
-                if !double.tty_file.exists() {
-                    return false;
-                }
-                let env = recorded_lines(&double.env_file);
-                for line in [
-                    "GIT_TERMINAL_PROMPT=0",
-                    "GIT_ASKPASS=",
-                    "SSH_ASKPASS_REQUIRE=never",
-                    "GCM_INTERACTIVE=never",
-                ] {
-                    assert!(
-                        env.iter().any(|recorded| recorded == line),
-                        "ssh did not see {line}: {env:?}"
-                    );
-                }
-                assert_eq!(recorded_lines(&double.tty_file), ["no-tty"]);
-                true
-            });
+            started_ssh(&double);
+            assert!(
+                double.tty_file.exists(),
+                "the bound passed before the ssh double wrote its last record, the tty file: \
+                 the resolve's local commands took the whole bound on this host"
+            );
+            let env = recorded_lines(&double.env_file);
+            for line in [
+                "GIT_TERMINAL_PROMPT=0",
+                "GIT_ASKPASS=",
+                "SSH_ASKPASS_REQUIRE=never",
+                "GCM_INTERACTIVE=never",
+            ] {
+                assert!(
+                    env.iter().any(|recorded| recorded == line),
+                    "ssh did not see {line}: {env:?}"
+                );
+            }
+            assert_eq!(recorded_lines(&double.tty_file), ["no-tty"]);
         }
 
         /// Marks the re-executed child of the PTY test: names its repository.
@@ -8404,13 +8420,14 @@ mod tests {
             );
             use_ssh_double(&repo, "origin", &double);
 
-            let snapshot = discover_repository(&repo).unwrap();
+            // Timed at the query, the unit the bound covers: the resolve's
+            // local commands are not deadline-bounded (REMOTE_QUERY_BOUND).
             let started = Instant::now();
-            let proposal = propose_remote_default_branch(
-                &snapshot,
+            let answer = query_remote_head(
+                &repo,
+                "origin",
                 &RemoteQuery::within(Duration::from_millis(3000)),
-            )
-            .unwrap();
+            );
             let elapsed = started.elapsed();
             assert!(
                 elapsed < Duration::from_millis(1500),
@@ -8418,14 +8435,10 @@ mod tests {
             );
             assert!(
                 matches!(
-                    proposal.default().source,
-                    DefaultBranchSource::NameFallback {
-                        silence: RemoteSilence::Unreachable { .. },
-                        ..
-                    }
+                    answer,
+                    RemoteAnswer::Silent(RemoteSilence::Unreachable { .. })
                 ),
-                "{:?}",
-                proposal.default().source
+                "ssh exited without speaking the protocol: {answer:?}"
             );
             let holder = SshDouble::recorded_pid(&double.holder_pid_file).expect("holder pid");
             assert!(
@@ -8448,24 +8461,22 @@ mod tests {
             );
             use_ssh_double(&repo, "origin", &double);
 
-            let snapshot = discover_repository(&repo).unwrap();
+            // Timed at the query, the unit the bound covers. The window still
+            // includes the fixture's own perl start-up, which the double waits
+            // for before it answers; the answer below already proves the
+            // query neither waited for the 30 s holder nor reached the bound.
             let started = Instant::now();
-            let proposal = propose_remote_default_branch(
-                &snapshot,
+            let answer = query_remote_head(
+                &repo,
+                "origin",
                 &RemoteQuery::within(Duration::from_millis(3000)),
-            )
-            .unwrap();
+            );
             let elapsed = started.elapsed();
-            // The window includes the fixture's own perl start-up, which the
-            // double waits for before it answers; the Remote source below
-            // already proves the query neither waited for the 30 s holder nor
-            // reached the 3 s bound.
             assert!(
                 elapsed < Duration::from_millis(2500),
                 "an escaped stderr holder held the query for {elapsed:?}"
             );
-            assert_eq!(proposal.default().local_branch, "main");
-            assert_eq!(proposal.default().source, DefaultBranchSource::Remote);
+            assert_eq!(answer, RemoteAnswer::Branch("main".into()));
 
             let holder = SshDouble::recorded_pid(&double.holder_pid_file).expect("holder pid");
             assert!(
@@ -8483,51 +8494,47 @@ mod tests {
         /// written later: the default stays on origin/main.
         #[test]
         fn remote_query_never_uses_a_late_answer() {
-            until_ssh_ran(|| {
-                let fixture = GitFixture::new();
-                let (repo, origin) = fixture.pushed("late", "main");
-                git_run(&repo, &["switch", "-q", "-c", "release"]);
-                git_run(&repo, &["push", "-q", "-u", "origin", "release"]);
-                git_run(&repo, &["switch", "-q", "main"]);
-                git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
-                let double = ssh_double(
-                    &fixture.root.join("ssh"),
-                    SshBehavior::AnswerAfter {
-                        delay: Duration::from_secs(2),
-                        upload_pack_repo: origin,
-                    },
-                );
-                use_ssh_double(&repo, "origin", &double);
+            const DELAY: Duration = Duration::from_secs(3);
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("late", "main");
+            git_run(&repo, &["switch", "-q", "-c", "release"]);
+            git_run(&repo, &["push", "-q", "-u", "origin", "release"]);
+            git_run(&repo, &["switch", "-q", "main"]);
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+            let double = ssh_double(
+                &fixture.root.join("ssh"),
+                SshBehavior::AnswerAfter {
+                    delay: DELAY,
+                    upload_pack_repo: origin,
+                },
+            );
+            use_ssh_double(&repo, "origin", &double);
 
-                let snapshot = discover_repository(&repo).unwrap();
-                let default = ask_and_apply(&snapshot, Duration::from_millis(500)).unwrap();
-                assert_eq!(default.local_branch, "main");
-                assert!(
-                    matches!(
-                        default.source,
-                        DefaultBranchSource::NameFallback {
-                            silence: RemoteSilence::TimedOut,
-                            ..
-                        }
-                    ),
-                    "{:?}",
-                    default.source
-                );
-                let Some(pid) = SshDouble::recorded_pid(&double.pid_file) else {
-                    return false;
-                };
-                std::thread::sleep(Duration::from_millis(2500));
-                assert_eq!(
-                    git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
-                    (Some(0), "refs/remotes/origin/main".to_owned()),
-                    "the late answer, release, must never be recorded"
-                );
-                assert!(
-                    process_is_gone(pid, Duration::from_secs(5)),
-                    "the late ssh double {pid} outlived the query"
-                );
-                true
-            });
+            let snapshot = discover_repository(&repo).unwrap();
+            let default = ask_and_apply(&snapshot, END_TO_END_BOUND).unwrap();
+            assert_eq!(default.local_branch, "main");
+            assert!(
+                matches!(
+                    default.source,
+                    DefaultBranchSource::NameFallback {
+                        silence: RemoteSilence::TimedOut,
+                        ..
+                    }
+                ),
+                "{:?}",
+                default.source
+            );
+            let pid = started_ssh(&double);
+            std::thread::sleep(DELAY + Duration::from_millis(500));
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned()),
+                "the late answer, release, must never be recorded"
+            );
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the late ssh double {pid} outlived the query"
+            );
         }
 
         /// The group is signalled while the leader is unreaped, then the
@@ -8565,44 +8572,30 @@ mod tests {
         /// A pipe that never stops being readable cannot hold off the deadline.
         #[test]
         fn remote_query_deadline_holds_under_a_stderr_flood() {
-            until_ssh_ran(|| {
-                let fixture = GitFixture::new();
-                let (repo, _origin) = fixture.pushed("flood", "main");
-                let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::FloodStderr);
-                use_ssh_double(&repo, "origin", &double);
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("flood", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::FloodStderr);
+            use_ssh_double(&repo, "origin", &double);
 
-                let snapshot = discover_repository(&repo).unwrap();
-                let started = Instant::now();
-                let proposal = propose_remote_default_branch(
-                    &snapshot,
-                    &RemoteQuery::within(Duration::from_millis(500)),
-                )
-                .unwrap();
-                let elapsed = started.elapsed();
-                assert!(
-                    elapsed < Duration::from_millis(1500),
-                    "a stderr flood held off the 500 ms deadline for {elapsed:?}"
-                );
-                assert!(
-                    matches!(
-                        proposal.default().source,
-                        DefaultBranchSource::NameFallback {
-                            silence: RemoteSilence::TimedOut,
-                            ..
-                        }
-                    ),
-                    "{:?}",
-                    proposal.default().source
-                );
-                let Some(pid) = SshDouble::recorded_pid(&double.pid_file) else {
-                    return false;
-                };
-                assert!(
-                    process_is_gone(pid, Duration::from_secs(5)),
-                    "the flooding ssh double {pid} outlived the query"
-                );
-                true
-            });
+            // Timed at the query, the unit the bound covers: the resolve's
+            // local commands are not deadline-bounded (REMOTE_QUERY_BOUND).
+            let started = Instant::now();
+            let answer = query_remote_head(
+                &repo,
+                "origin",
+                &RemoteQuery::within(Duration::from_millis(500)),
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "a stderr flood held off the 500 ms deadline for {elapsed:?}"
+            );
+            assert_eq!(answer, RemoteAnswer::Silent(RemoteSilence::TimedOut));
+            let pid = started_ssh(&double);
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the flooding ssh double {pid} outlived the query"
+            );
         }
 
         /// A pipe that never stops being readable cannot hold off a cancel.
@@ -8629,52 +8622,39 @@ mod tests {
         #[test]
         fn remote_query_ignores_an_answer_first_seen_after_the_deadline() {
             use crate::git::QUERY_FIRST_OBSERVE_DELAY;
-            until_ssh_ran(|| {
-                let fixture = GitFixture::new();
-                let (repo, origin) = fixture.pushed("first-seen-late", "main");
-                let double = ssh_double(
-                    &fixture.root.join("ssh"),
-                    SshBehavior::Answer {
-                        upload_pack_repo: origin,
-                    },
-                );
-                use_ssh_double(&repo, "origin", &double);
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("first-seen-late", "main");
+            let double = ssh_double(
+                &fixture.root.join("ssh"),
+                SshBehavior::Answer {
+                    upload_pack_repo: origin,
+                },
+            );
+            use_ssh_double(&repo, "origin", &double);
 
-                // The bound leaves room for the resolve's local commands
-                // before the spawn, about 200 ms on macOS; the first
-                // observation comes well after both git's exit and the bound.
-                let snapshot = discover_repository(&repo).unwrap();
-                QUERY_FIRST_OBSERVE_DELAY
-                    .with(|delay| delay.set(Some(Duration::from_millis(2000))));
-                let proposal = propose_remote_default_branch(
-                    &snapshot,
-                    &RemoteQuery::within(Duration::from_millis(800)),
-                );
-                QUERY_FIRST_OBSERVE_DELAY.with(|delay| delay.set(None));
-                let proposal = proposal.unwrap();
-                // The bound passed before git was even spawned: nothing was
-                // observed late, so this run proves nothing.
-                if !double.args_file.exists() {
-                    return false;
-                }
-                assert!(
-                    matches!(
-                        proposal.default().source,
-                        DefaultBranchSource::NameFallback {
-                            silence: RemoteSilence::TimedOut,
-                            ..
-                        }
-                    ),
-                    "an answer first seen after the deadline was used: {:?}",
-                    proposal.default().source
-                );
-                let pid = SshDouble::recorded_pid(&double.pid_file).expect("double pid");
-                assert!(
-                    process_is_gone(pid, Duration::from_secs(5)),
-                    "the answering ssh double {pid} is still alive"
-                );
-                true
-            });
+            // At the query, so the 200 ms bound starts at the spawn: git
+            // answers and exits within the 1500 ms before the loop first looks.
+            QUERY_FIRST_OBSERVE_DELAY.with(|delay| delay.set(Some(Duration::from_millis(1500))));
+            let answer = query_remote_head(
+                &repo,
+                "origin",
+                &RemoteQuery::within(Duration::from_millis(200)),
+            );
+            QUERY_FIRST_OBSERVE_DELAY.with(|delay| delay.set(None));
+            assert!(
+                double.args_file.exists(),
+                "the double must have run and answered"
+            );
+            assert_eq!(
+                answer,
+                RemoteAnswer::Silent(RemoteSilence::TimedOut),
+                "an answer first seen after the deadline was used"
+            );
+            let pid = started_ssh(&double);
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the answering ssh double {pid} is still alive"
+            );
         }
     }
 
