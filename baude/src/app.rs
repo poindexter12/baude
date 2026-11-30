@@ -13801,7 +13801,8 @@ mod tests {
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("git remote set-head origin -a")),
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
             "message: {message:?}"
         );
         assert_eq!(recorded_origin_head(&repo), None);
@@ -14415,6 +14416,624 @@ mod tests {
             !after.iter().any(|line| line.contains("resolving…")),
             "resolving is gone once the answer lands:\n{}",
             after.join("\n")
+        );
+    }
+
+    /// The repository state in the state file under `state_root`, loaded
+    /// back from disk.
+    fn saved_state_at(state_root: &Path) -> RepositoryState {
+        persist::load_current_at(
+            state_root,
+            &baude_core::workspace::active().state_file("state"),
+        )
+        .expect("the state file loads")
+        .state
+    }
+
+    /// What `git rev-parse --verify -q <rev>` prints in `repo`, or `None`.
+    fn rev_parse(repo: &Path, rev: &str) -> Option<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", "-q", rev])
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// The add the plan 23-04 refusal test makes: the refusal shape added
+    /// online and drained, leaving an Unavailable parent with no default
+    /// row. Returns the app, its state root and the repository key.
+    fn failed_add(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, baude_core::repository::RepositoryKey) {
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(fixture, &repo);
+        let (mut app, state_root) = online_add_app(fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let key = repository_key_of(&app, &common_dir_of(&repo))
+            .unwrap_or_else(|| panic!("the refused add has a row; message: {message:?}"));
+        assert!(
+            matches!(
+                repository_health(&app, key),
+                Some(RepositoryHealth::Unavailable(_))
+            ),
+            "the add was refused; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.ends_with("fix it, then press r on the repository row")),
+            "the refusal names the repair: {message:?}"
+        );
+        (app, state_root, key)
+    }
+
+    /// The user's repair after a failed add: point origin back at the real
+    /// remote and fetch, so `origin/main` exists again. `refs/heads/main`
+    /// still does not: the refusal shape renamed it to trunk.
+    fn repair_remote(fixture: &AdmissionRepo, repo: &Path) {
+        let origin = fixture.root().join("origin.git");
+        git(
+            repo,
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        );
+        git(
+            repo,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+    }
+
+    /// Settled after research bullet 2: an unfetched remote default with a
+    /// verified recorded HEAD keeps the HEAD and names `git fetch`.
+    #[test]
+    fn refresh_default_keeps_the_recorded_head_and_names_git_fetch_when_unfetched() {
+        let fixture = admission_repo_cloned("refresh-unfetched");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        git(&origin, &["branch", "moved", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+    }
+
+    /// T-23-36 (review 23-06 HIGH): a refresh never reports a missing
+    /// primary as healthy, and never moves the row.
+    #[test]
+    fn refresh_default_leaves_a_missing_primary_unavailable_and_in_place() {
+        let fixture = admission_repo_cloned("refresh-missing-primary");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key, primary_path) = managed_primary_app(&fixture);
+        std::fs::remove_dir_all(&primary_path).unwrap();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let health = repository_health(&app, key);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.observed_path.to_path_buf(),
+                    checkout.observed_branch.clone(),
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert!(
+            matches!(health, Some(RepositoryHealth::Unavailable(_))),
+            "health: {health:?}; message: {message:?}"
+        );
+        assert_eq!(
+            primary,
+            Some((primary_path, Some("refs/heads/main".to_string()))),
+            "the default row keeps its path and branch"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected") && m.contains("still unavailable")),
+            "message: {message:?}"
+        );
+    }
+
+    /// T-23-49 and T-23-57: after the user repairs a failed add, r derives
+    /// the default row and saves it, Inactive, with no session started and
+    /// no reservation left behind, so Enter then opens it.
+    #[test]
+    fn refresh_default_derives_the_default_row_after_a_failed_add() {
+        let fixture = admission_repo("refresh-repair");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let sessions_before = app.sessions.len();
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&repo);
+        let health = repository_health(&app, key);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.key,
+                    checkout.observed_branch.clone(),
+                    baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
+                )
+            });
+        let saved = saved_state_at(&state_root);
+        let saved_health = saved
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health.clone());
+        let saved_primary = saved
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.key,
+                    checkout.observed_branch.clone(),
+                    checkout.lifecycle().clone(),
+                )
+            });
+        let primary_key = primary.as_ref().map(|(key, _, _)| *key);
+        let runtime_after_refresh =
+            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let sessions_after_refresh = app.sessions.len();
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let runtime_after_enter =
+            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let enter_message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            health,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        let (_, branch, capability) =
+            primary.unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            capability,
+            Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
+            "the derived row is authorized to reopen"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("default checkout ready, press enter to open it")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            saved_health,
+            Some(RepositoryHealth::Available),
+            "durable health"
+        );
+        assert_eq!(
+            saved_primary,
+            Some((
+                primary_key.expect("primary key"),
+                Some("refs/heads/main".to_string()),
+                CheckoutLifecycle::Inactive
+            )),
+            "the state file holds the derived default row, Inactive"
+        );
+        assert_eq!(
+            runtime_after_refresh, None,
+            "the refresh started no session"
+        );
+        assert_eq!(
+            sessions_after_refresh, sessions_before,
+            "no session was started"
+        );
+        assert!(
+            runtime_after_enter.is_some(),
+            "enter opens the derived row; message: {enter_message:?}"
+        );
+    }
+
+    /// T-23-57, the restart half: the repaired row is saved Inactive, so a
+    /// baude restarted over that state file does not launch it, and Enter
+    /// still opens it.
+    #[test]
+    fn refresh_default_repair_is_not_launched_on_restart() {
+        let fixture = admission_repo("refresh-repair-restart");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let primary_key = primary_key_of(&app, &common_dir_of(&repo))
+            .unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        kill_all_and_reap(&mut app);
+        drop(app);
+
+        // Launched outside the repository, so launch-directory admission
+        // cannot reopen it.
+        let outside = fixture.root().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut restarted = App::new(outside);
+        restarted.remote = None;
+        restarted.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        restarted.persistence_root_for_test = Some(state_root.clone());
+        restarted.restore();
+        let loaded = saved_state_at(&state_root);
+        let restored_for_launch = active_restore_checkouts(&loaded).contains(&primary_key);
+        let runtime_after_restart = restarted.runtime_checkouts.get(&primary_key).copied();
+        let lifecycle_after_restart = restarted
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary_key)
+            .map(|checkout| checkout.lifecycle().clone());
+
+        press_on_repository(&mut restarted, key, KeyCode::Enter);
+        let runtime_after_enter = restarted.runtime_checkouts.get(&primary_key).copied();
+        let enter_message = last_message(&restarted).map(str::to_owned);
+        kill_all_and_reap(&mut restarted);
+
+        assert!(!restored_for_launch, "restore does not select the row");
+        assert_eq!(runtime_after_restart, None, "the restart launches nothing");
+        assert_eq!(lifecycle_after_restart, Some(CheckoutLifecycle::Inactive));
+        assert!(
+            runtime_after_enter.is_some(),
+            "enter opens it after the restart; message: {enter_message:?}"
+        );
+    }
+
+    /// T-23-58 (review cycle 3, 23-06 MEDIUM): a save that fails after the
+    /// repair created a managed default worktree removes that worktree
+    /// again, keeping the branch the add created, so a retry creates it
+    /// anew and saves it as baude-managed.
+    #[test]
+    fn refresh_default_repair_save_failure_removes_the_worktree_it_created() {
+        let fixture = admission_repo("refresh-repair-save-fails");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        assert_eq!(
+            rev_parse(&repo, "refs/heads/main"),
+            None,
+            "no local main yet"
+        );
+
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let dirty = app.persistence_dirty;
+        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
+        let primary_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let worktrees = worktree_list(&repo);
+        let main_branch = rev_parse(&repo, "refs/heads/main");
+
+        app.atomic_failure_for_test = None;
+        app.save();
+        let dirty_after_save = app.persistence_dirty;
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let retried = saved_state_at(&state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let worktrees_after_retry = worktree_list(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("state not saved")),
+            "message: {message:?}"
+        );
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(primary_in_memory, None, "no default row in memory");
+        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(
+            worktrees.matches("worktree ").count(),
+            1,
+            "only the main worktree is registered:\n{worktrees}"
+        );
+        assert!(
+            main_branch.is_some(),
+            "the add ran and plain removal kept the branch it created"
+        );
+        assert!(!dirty_after_save, "the save after repair succeeds");
+        let retried =
+            retried.unwrap_or_else(|| panic!("the retry saves a default row: {retry_message:?}"));
+        assert!(retried.managed_by_baude, "the retried row is baude-managed");
+        let retried_path = retried.observed_path.to_path_buf();
+        assert!(retried_path.is_dir(), "its worktree exists");
+        assert!(
+            worktrees_after_retry.contains(&format!("worktree {}", retried_path.display())),
+            "and Git lists it:\n{worktrees_after_retry}"
+        );
+        assert_eq!(retried.lifecycle(), &CheckoutLifecycle::Inactive);
+    }
+
+    /// Decided (review cycle 2, 23-06 MEDIUM): a refresh reconciles the
+    /// default checkout exactly as startup and reopen do, so a switch made
+    /// outside baude is recorded on the row, which keeps its path. The
+    /// primary is closed first, as it is at startup, so the state file holds
+    /// what the reconciliation recorded rather than a live session's branch.
+    #[test]
+    fn refresh_default_observes_an_external_switch_like_any_reconcile() {
+        let fixture = admission_repo_cloned("refresh-observes-switch");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let path_before = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .map(|checkout| checkout.observed_path.clone())
+            .expect("primary path");
+        close_primary(&mut app, primary);
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let saved = saved_state_at(&state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.key == primary)
+            .map(|checkout| {
+                (
+                    checkout.observed_path,
+                    checkout.observed_branch,
+                    checkout.session.branch,
+                    checkout.role,
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            saved,
+            Some((
+                path_before,
+                Some("refs/heads/feature".to_string()),
+                Some("feature".to_string()),
+                CheckoutRole::PrimaryDefault
+            )),
+            "the row records the switch and keeps its path; message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(
+            message.as_deref().is_some_and(|m| !m.contains("moved")),
+            "message: {message:?}"
+        );
+    }
+
+    /// Close the primary's session the way the user does, `x` on its row
+    /// and `y` on the confirmation, leaving the row kept with no runtime,
+    /// the shape startup reconciles.
+    fn close_primary(app: &mut App, primary: CheckoutKey) {
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+        assert!(
+            matches!(app.modal, Modal::ConfirmCloseWorktree { .. }),
+            "x asks to close; message: {:?}",
+            last_message(app)
+        );
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            !app.runtime_checkouts.contains_key(&primary),
+            "the closed primary has no runtime; message: {:?}",
+            last_message(app)
+        );
+    }
+
+    /// Type `text` into the open input modal, then press Enter.
+    fn submit_modal_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// Review cycle 2, 23-02 MEDIUM: the real r, w, repair sequence. After r
+    /// moves origin/HEAD to a fetched branch with no local branch, w names
+    /// the exact command, and after the user runs it the same w succeeds.
+    #[test]
+    fn refresh_default_then_activation_names_the_local_branch_repair() {
+        let fixture = admission_repo_cloned("refresh-then-w");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let recorded = recorded_origin_head(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('w'));
+        let modal_opened = matches!(
+            app.modal,
+            Modal::Input {
+                kind: super::InputKind::NewWorktreeBranch { .. },
+                ..
+            }
+        );
+        submit_modal_text(&mut app, "topic");
+        let refusal = last_message(&app).map(str::to_owned);
+        let topic_row_after_refusal = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.observed_branch.as_deref() == Some("refs/heads/topic"));
+
+        git(
+            &clone,
+            &[
+                "branch",
+                "--track",
+                "release",
+                "refs/remotes/origin/release",
+            ],
+        );
+        press_on_repository(&mut app, key, KeyCode::Char('w'));
+        submit_modal_text(&mut app, "topic");
+        let success = last_message(&app).map(str::to_owned);
+        let topic_row = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.observed_branch.as_deref() == Some("refs/heads/topic"));
+        let topic = rev_parse(&clone, "refs/heads/topic");
+        let release = rev_parse(&clone, "refs/heads/release");
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert!(modal_opened, "w opens the branch modal");
+        assert!(
+            refusal.as_deref().is_some_and(|m| {
+                m.contains("git branch --track release refs/remotes/origin/release")
+                    && !m.contains("reopen the repository primary")
+            }),
+            "refusal: {refusal:?}"
+        );
+        assert!(!topic_row_after_refusal, "no topic row after the refusal");
+        assert!(
+            topic_row,
+            "w succeeds after the repair; message: {success:?}"
+        );
+        assert!(topic.is_some(), "refs/heads/topic exists");
+        assert_eq!(topic, release, "topic starts at release");
+    }
+
+    /// T-23-37 (review 23-06 MEDIUM): r refreshes metadata and is not an
+    /// admission of a path, so a default checkout the user removed with D
+    /// stays removed.
+    #[test]
+    fn refresh_default_leaves_a_deliberately_removed_primary_removed() {
+        let fixture = admission_repo_cloned("refresh-removed-primary");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir).expect("primary");
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(&mut app);
+        let modal_opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let removal_message = last_message(&app).map(str::to_owned);
+        let fact_after_removal = removed_primary_fact(&common_dir);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        let fact_after_refresh = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            fact_after_removal.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert_eq!(
+            primary_after, None,
+            "nothing is derived; message: {message:?}"
+        );
+        assert_eq!(
+            fact_after_refresh, fact_after_removal,
+            "the removed-primary entry stands"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {message:?}"
+        );
+    }
+
+    /// DEFR-04 through refresh: with nothing repaired, r refuses again with
+    /// the same repair hint, and the parent stays unavailable.
+    #[test]
+    fn refresh_default_refusal_updates_a_failed_add() {
+        let fixture = admission_repo("refresh-refused-again");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = failed_add(&fixture);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health = repository_health(&app, key);
+        let primary = primary_key_of(&app, &common_dir_of(&repo));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(
+                &health,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(cause)))
+                    if cause.contains("git remote set-head origin -a")
+            ),
+            "health: {health:?}"
+        );
+        assert_eq!(primary, None, "no default row");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {message:?}"
         );
     }
 
