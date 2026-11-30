@@ -144,7 +144,7 @@ through to Claude.
 | `n` | sidebar | new session (enter a repo path; `tab` completes, `ctrl+u` clears; not-yet-cloned repos fall through to `c`) |
 | `c` | sidebar | clone a repo (GitHub URL or `owner/repo`) and start a session in it |
 | `w` | local repository/child | create a valid branch or activate an eligible existing local branch as a managed worktree |
-| `r` | eligible child | retry only the reopen/recovery action authorized for that durable checkout |
+| `r` | eligible child, repository parent | on a child, retry only the reopen/recovery action authorized for that durable checkout; on a repository parent, ask the remote for its default branch again (see [Default branch](#default-branch)) |
 | `a` | applicable child | archive/unarchive (archived rows hide until revealed with `z`) |
 | `z` | sidebar | show/hide archived sessions (hidden by default; the footer shows the count) |
 | `f` | sidebar | show all sessions / scope back to the launch folder's context (see "Folder context") |
