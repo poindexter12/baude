@@ -10126,12 +10126,6 @@ mod tests {
             double
         }
 
-        fn scheduled(shared: &Shared) -> usize {
-            crate::manager::lock(shared)
-                .default_refreshes()
-                .scheduled_for_test()
-        }
-
         /// Remove the whole repository through `POST /removals/preview` and
         /// `POST /removals`, returning the removal's status and body.
         async fn remove_repository(app: &Router, key: u64) -> (StatusCode, String) {
@@ -10186,9 +10180,13 @@ mod tests {
 
             let first = spawn_request(&fixture.app, refresh_request(fixture.key));
             double_started(&double).await;
-            let scheduled_before = scheduled(&fixture.shared);
+            let scheduled_before = crate::manager::lock(&fixture.shared)
+                .default_refreshes()
+                .scheduled_for_test();
             let (status, body) = refresh(&fixture.app, fixture.key).await;
-            let scheduled_after = scheduled(&fixture.shared);
+            let scheduled_after = crate::manager::lock(&fixture.shared)
+                .default_refreshes()
+                .scheduled_for_test();
 
             assert_eq!(scheduled_before, 1);
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -10240,9 +10238,13 @@ mod tests {
 
             let first = spawn_request(&fixture.app, refresh_request(fixture.key));
             double_started(&first_double).await;
-            let scheduled_before = scheduled(&fixture.shared);
+            let scheduled_before = crate::manager::lock(&fixture.shared)
+                .default_refreshes()
+                .scheduled_for_test();
             let (status, body) = refresh(&fixture.app, second_key).await;
-            let scheduled_after = scheduled(&fixture.shared);
+            let scheduled_after = crate::manager::lock(&fixture.shared)
+                .default_refreshes()
+                .scheduled_for_test();
 
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert_eq!(
