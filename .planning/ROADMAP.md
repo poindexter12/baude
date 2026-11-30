@@ -112,7 +112,7 @@ MILESTONES.md.
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
-**Plans:** 5/7 plans executed
+**Plans:** 6/7 plans executed
 
 Plans:
 **Wave 1**
@@ -129,7 +129,7 @@ Plans:
 - [x] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default: outside the lock, commit under reservation, safe error bodies
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default with guarded completion, checkout-derived health and a save-only repair under one reservation
+- [x] 23-06-PLAN.md — TUI r on a repository row refreshes the default with guarded completion, checkout-derived health and a save-only repair under one reservation
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 23-07-PLAN.md — hints, help and README Default branch section; full and Linux gates
@@ -193,7 +193,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 23. Remote-Authoritative Default Branch | v3.0 | 5/7 | In Progress | - |
+| 23. Remote-Authoritative Default Branch | v3.0 | 6/7 | In Progress | - |
 | 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |

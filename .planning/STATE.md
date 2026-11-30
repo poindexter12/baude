@@ -5,16 +5,16 @@ milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
 status: executing
-stopped_at: Completed 23-05-PLAN.md
-last_updated: "2026-11-30T20:55:55.299Z"
+stopped_at: Completed 23-06-PLAN.md
+last_updated: "2026-11-30T21:24:44.740Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 23 execution started
-state_head: f2282f68bf5fb8070a06f6e5579de3ecb5dca66b
+state_head: 37edd760cb07c07247390c45be2dbcaaf8a917ef
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 5
+  completed_plans: 6
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
-Plan: 6 of 7
+Plan: 7 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 23 execution started
 
@@ -138,6 +138,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 23 P03 | 65min | 3 tasks | 2 files |
 | Phase 23 P04 | 34min | 3 tasks | 3 files |
 | Phase 23 P05 | 15 min | 3 tasks | 3 files |
+| Phase 23 P06 | 26 min | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -348,6 +349,10 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: 23-05: the daemon refresh takes its target and slot in the async handler before spawn_blocking, asks the remote with no lock and no reservation, and applies only after reserving and rechecking the row and common dir; removal outranks every resolution failure
 - [Phase 23]: 23-05: every refresh refusal body is a fixed public text from public_refresh_refusal; UnsupportedCommand detail and discovery errors are never formatted; QueryCancelled answers 503
 - [Phase 23]: 23-05: MAX_CONCURRENT_DEFAULT_REFRESHES is 4; a duplicate refresh answers 409 and an excess one 503 before any work is scheduled
+- [Phase 23]: 23-06: r on a repository parent row, available or not, is RefreshDefault; r on a checkout child keeps its retry and Enter on the parent still reopens
+- [Phase 23]: 23-06: a refresh observes an external branch switch of the default checkout exactly as startup and reopen do; Phase 24 pins default rows
+- [Phase 23]: 23-06: the failed-add repair derives the default row through admit_with PrimaryOpen::SaveOnly under one reservation, saved Inactive with no session; Enter opens it and a restart leaves it closed
+- [Phase 23]: 23-06: a failed save-only save removes a managed default worktree it created before rolling back, through git::compensate_created_default_worktree
 
 ### Pending Todos
 
@@ -453,8 +458,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T20:55:55.259Z
-Stopped at: Completed 23-05-PLAN.md
+Last session: 2026-11-30T21:24:44.706Z
+Stopped at: Completed 23-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
