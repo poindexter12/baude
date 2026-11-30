@@ -1161,11 +1161,11 @@ impl DefaultBranchUnavailable {
     fn record_failed_message(remote: &str, lock_held: bool) -> String {
         if lock_held {
             format!(
-                "Git could not record refs/remotes/{remote}/HEAD because the lock file refs/remotes/{remote}/HEAD.lock exists in the repository's Git directory; if no git command is running, delete it, then refresh"
+                "Git could not record refs/remotes/{remote}/HEAD because the lock file refs/remotes/{remote}/HEAD.lock exists in the repository's Git directory; if no git command is running, delete it, then try again"
             )
         } else {
             format!(
-                "Git could not record refs/remotes/{remote}/HEAD; check the repository's permissions and free disk space, then refresh"
+                "Git could not record refs/remotes/{remote}/HEAD; check the repository's permissions and free disk space, then try again"
             )
         }
     }

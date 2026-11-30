@@ -14334,6 +14334,10 @@ mod tests {
                     && !m.contains("cannot perform")
                     && !m.contains("File exists")
                     && !m.contains(&lock_text)
+                    // Review 23 IN-07: nothing was saved, so the only next
+                    // step named is adding the folder again.
+                    && !m.contains("refresh")
+                    && m.ends_with("then try again; press n to add it again")
             }),
             "message: {message:?}"
         );
