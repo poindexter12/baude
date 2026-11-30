@@ -81,7 +81,10 @@ fn local_admission_route(_route: LocalAdmissionRoute, remote_configured: bool) -
 /// The suffix names the repair path: `r` on the repository row asks the
 /// remote again and derives the default row once a default resolves (DEFR-04).
 fn default_unavailable_message(error: &git::DefaultBranchUnavailable) -> String {
-    format!("default checkout unavailable: {error}; fix it, then press r on the repository row")
+    format!(
+        "default checkout unavailable: {}; fix it, then press r on the repository row",
+        error.public_message()
+    )
 }
 
 /// A repository's name as rows and messages show it: its main worktree's
@@ -2791,8 +2794,9 @@ impl App {
                     .iter_mut()
                     .find(|repository| repository.key == repository_key)
                 {
-                    repository.health =
-                        RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+                    repository.health = RepositoryHealth::Unavailable(UnavailableCause::Other(
+                        error.public_message(),
+                    ));
                 }
                 self.save_durable()?;
                 self.set_message(default_unavailable_message(&error));
@@ -7159,7 +7163,10 @@ impl App {
                 let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
                     Ok(default) => default,
                     Err(error) => {
-                        self.set_message(format!("{name}: {error}; press n to add it again"));
+                        self.set_message(format!(
+                            "{name}: {}; press n to add it again",
+                            error.public_message()
+                        ));
                         return;
                     }
                 };
@@ -7219,7 +7226,7 @@ impl App {
                 // Unreachable while the add was pending (a second open says
                 // "still asking"), but never mark a repository admitted by
                 // another route unavailable on this answer.
-                self.set_message(format!("{name}: {error}"));
+                self.set_message(format!("{name}: {}", error.public_message()));
                 return;
             }
             Err(allocation) => {
@@ -7234,7 +7241,7 @@ impl App {
             .find(|repository| repository.key == key)
         {
             repository.health =
-                RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+                RepositoryHealth::Unavailable(UnavailableCause::Other(error.public_message()));
         }
         if let Err(save) = self.save_durable_status() {
             self.persistence_dirty = true;
@@ -7388,7 +7395,10 @@ impl App {
                 let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
                     Ok(default) => default,
                     Err(error) => {
-                        self.set_message(format!("{name}: {error}; press r to ask again"));
+                        self.set_message(format!(
+                            "{name}: {}; press r to ask again",
+                            error.public_message()
+                        ));
                         return;
                     }
                 };
@@ -7480,7 +7490,7 @@ impl App {
                     self.recheck_refreshed_primary(
                         repository,
                         existing,
-                        format!("{name}: {error}"),
+                        format!("{name}: {}", error.public_message()),
                     );
                     return;
                 }
@@ -7501,7 +7511,7 @@ impl App {
                     || suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
                         .is_some()
                 {
-                    self.set_message(format!("{name}: {error}"));
+                    self.set_message(format!("{name}: {}", error.public_message()));
                     return;
                 }
                 // No default row: the refusal is the repository's state, as
@@ -7513,8 +7523,9 @@ impl App {
                     .iter_mut()
                     .find(|saved| saved.key == repository)
                 {
-                    saved.health =
-                        RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+                    saved.health = RepositoryHealth::Unavailable(UnavailableCause::Other(
+                        error.public_message(),
+                    ));
                 }
                 if let Err(save) = self.save_refresh_change(before) {
                     self.set_message(format!("{name}: {save}"));
@@ -14272,6 +14283,36 @@ mod tests {
             recorded_origin_head(&clone).as_deref(),
             Some("refs/remotes/origin/main")
         );
+    }
+
+    /// Review 23 WR-06: when Git fails a write during an add, here over a
+    /// stale `HEAD.lock` a crashed git left, the TUI names the operation and
+    /// never shows Git's stderr, the rule the daemon applies to the same
+    /// value.
+    #[test]
+    fn online_add_shows_no_git_stderr_when_recording_fails() {
+        let fixture = admission_repo_cloned("online-lock-held");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        let lock = common_dir_of(&clone).join("refs/remotes/origin/HEAD.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        assert!(
+            message.as_deref().is_some_and(
+                |m| m.contains("cannot perform record remote HEAD") && !m.contains(".lock")
+            ),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded, None, "nothing was recorded");
     }
 
     /// DEFR-05 on add: a recorded HEAD that disagrees with the remote is

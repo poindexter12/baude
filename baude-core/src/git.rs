@@ -1106,6 +1106,33 @@ impl fmt::Display for DefaultBranchUnavailable {
 
 impl std::error::Error for DefaultBranchUnavailable {}
 
+impl DefaultBranchUnavailable {
+    /// The text any front end shows or saves for this refusal: the Display
+    /// text without `UnsupportedCommand`'s `detail`, which is Git's stderr
+    /// and can carry a credential-bearing URL. The daemon answers clients
+    /// with it and the TUI shows and persists it, so both apply one rule to
+    /// the same value (review 23 WR-06). The match lists every variant, so a
+    /// new one has to be judged here before it can reach a user.
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::UnsupportedCommand { operation, .. } => {
+                format!("installed Git cannot perform {operation}")
+            }
+            // These Display texts name only remotes, refs and fixed reasons.
+            Self::DetachedMainHead
+            | Self::UnbornMainHead { .. }
+            | Self::NoCandidate { .. }
+            | Self::MalformedMainHead { .. }
+            | Self::MalformedTarget { .. }
+            | Self::DanglingTarget { .. }
+            | Self::ProposalStale { .. }
+            | Self::UnfetchedRemoteDefault { .. }
+            | Self::DirectRemoteHead { .. }
+            | Self::QueryCancelled => self.to_string(),
+        }
+    }
+}
+
 fn git_probe(
     repo: &Path,
     args: &[&OsStr],
@@ -7821,6 +7848,32 @@ mod tests {
                 "a held lock is Git's failure, not a race: {result:?}"
             );
             assert_eq!(after, (Some(0), "refs/remotes/origin/main".to_owned()));
+        }
+
+        /// Review 23 WR-06: the public text drops Git's stderr from
+        /// `UnsupportedCommand` and is the Display text for every variant
+        /// that names only remotes, refs and fixed reasons.
+        #[test]
+        fn public_message_never_carries_command_detail() {
+            let command = DefaultBranchUnavailable::UnsupportedCommand {
+                operation: "record remote HEAD",
+                detail: "fatal: https://user:secret-token@example.invalid/repo.git".into(),
+            };
+            let unfetched = DefaultBranchUnavailable::UnfetchedRemoteDefault {
+                remote: "origin".into(),
+                branch: "renamed".into(),
+            };
+
+            assert_eq!(
+                command.public_message(),
+                "installed Git cannot perform record remote HEAD"
+            );
+            assert!(command.to_string().contains("secret-token"));
+            assert_eq!(unfetched.public_message(), unfetched.to_string());
+            assert_eq!(
+                DefaultBranchUnavailable::QueryCancelled.public_message(),
+                DefaultBranchUnavailable::QueryCancelled.to_string()
+            );
         }
 
         /// No version gate: Git cannot type-check a direct expected value on any

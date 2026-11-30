@@ -333,8 +333,9 @@ enum RefreshFailure {
 /// names and ref names. Discovery errors are never formatted, because their
 /// Git command text carries stderr, and neither is the `detail` of
 /// `UnsupportedCommand`, which is Git's stderr; either can carry a
-/// credential-bearing URL. The `Resolve` arm lists every variant so a new one
-/// has to be judged here before it can reach a client.
+/// credential-bearing URL. A resolve refusal's body is
+/// `DefaultBranchUnavailable::public_message`, which judges every variant;
+/// the `Resolve` arm lists every variant too, for its status.
 fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, String) {
     match failure {
         RefreshFailure::UnknownRepository => {
@@ -366,16 +367,15 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
             StatusCode::CONFLICT,
             format!("repository {key} no longer lives at its saved path; open it again"),
         ),
+        // The body is the one public text baude-core gives every front end,
+        // which omits Git's stderr (review 23 WR-06); only the status is
+        // decided here.
         RefreshFailure::Resolve(error) => match error {
-            DefaultBranchUnavailable::UnsupportedCommand { operation, .. } => (
-                StatusCode::CONFLICT,
-                format!("installed Git cannot perform {operation}"),
-            ),
             DefaultBranchUnavailable::QueryCancelled => {
-                (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+                (StatusCode::SERVICE_UNAVAILABLE, error.public_message())
             }
-            // These Display texts name only remotes, refs and fixed reasons.
-            DefaultBranchUnavailable::DetachedMainHead
+            DefaultBranchUnavailable::UnsupportedCommand { .. }
+            | DefaultBranchUnavailable::DetachedMainHead
             | DefaultBranchUnavailable::UnbornMainHead { .. }
             | DefaultBranchUnavailable::NoCandidate { .. }
             | DefaultBranchUnavailable::MalformedMainHead { .. }
@@ -384,7 +384,7 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
             | DefaultBranchUnavailable::ProposalStale { .. }
             | DefaultBranchUnavailable::UnfetchedRemoteDefault { .. }
             | DefaultBranchUnavailable::DirectRemoteHead { .. } => {
-                (StatusCode::CONFLICT, error.to_string())
+                (StatusCode::CONFLICT, error.public_message())
             }
         },
     }
