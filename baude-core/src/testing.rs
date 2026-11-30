@@ -1230,6 +1230,208 @@ impl Drop for RuntimeReaper {
     }
 }
 
+// ---- ssh command double for the bounded remote query (phase 23 plan 03) ----
+
+/// What the ssh command double does once git runs it for a remote, each one a
+/// shape a real ssh client or agent produces.
+pub enum SshBehavior {
+    /// Connects and never answers: the shape of an SSH agent waiting on an
+    /// unapproved 1Password sign request, which no client switch suppresses.
+    Hang,
+    /// Answers through the real `git-upload-pack` of `upload_pack_repo`, so git
+    /// prints that repository's real HEAD symref.
+    Answer { upload_pack_repo: PathBuf },
+    /// Answers like [`SshBehavior::Answer`], but only after `delay`: an agent
+    /// approved late, or a slow link.
+    AnswerAfter {
+        delay: Duration,
+        upload_pack_repo: PathBuf,
+    },
+    /// Never speaks the protocol, never exits, and writes stderr faster than
+    /// it is read: a chatty `ssh -v` or a ProxyCommand logging without end.
+    FloodStderr,
+    /// Leaves a same-group child holding stderr and exits without speaking
+    /// the protocol: an ssh helper that outlives the connection.
+    ExitLeavingStderrHolder,
+    /// Leaves a child that escaped the group and session holding stderr, then
+    /// answers: an ssh ControlPersist master that outlives the query.
+    AnswerLeavingEscapedStderrHolder { upload_pack_repo: PathBuf },
+    /// Fails the way an unreachable host does: a connect error on stderr
+    /// carrying `marker`, exit 255.
+    FailWithStderr { marker: String },
+}
+
+/// An ssh command double on disk and the files it reports through. Dropping
+/// it SIGKILLs the double and its holder if they are still alive, so a failed
+/// assertion never leaks a 30 s process.
+pub struct SshDouble {
+    /// The executable to name in `core.sshCommand`.
+    pub command: PathBuf,
+    /// The double's own pid, written when git runs it for a connection.
+    pub pid_file: PathBuf,
+    /// Every argument git passed, one per line.
+    pub args_file: PathBuf,
+    /// The double's environment, as `env` prints it.
+    pub env_file: PathBuf,
+    /// `tty` when the double could open `/dev/tty`, else `no-tty`.
+    pub tty_file: PathBuf,
+    /// The stderr holder's pid, for the holder behaviors.
+    pub holder_pid_file: PathBuf,
+}
+
+impl SshDouble {
+    /// The pid recorded in `file`, once the double has written it.
+    pub fn recorded_pid(file: &Path) -> Option<i32> {
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
+    /// Wait up to `within` for the pid recorded in `file`.
+    pub fn await_pid(file: &Path, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(pid) = Self::recorded_pid(file) {
+                return Some(pid);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for SshDouble {
+    fn drop(&mut self) {
+        for file in [&self.pid_file, &self.holder_pid_file] {
+            if let Some(pid) = Self::recorded_pid(file) {
+                if pid > 1 && !process_is_gone(pid, Duration::ZERO) {
+                    // SAFETY: the pid was written by this fixture's own double
+                    // or holder, and it is still alive.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Quote `path` for a POSIX shell script.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// Write an executable `/bin/sh` ssh double in `dir` that behaves as
+/// `behavior`. It accepts every appended argument. Given `-G` it exits 0, as
+/// git's OpenSSH variant probe expects. Otherwise it records its pid, its
+/// arguments, its environment and whether it can open `/dev/tty`, then acts.
+pub fn ssh_double(dir: &Path, behavior: SshBehavior) -> SshDouble {
+    std::fs::create_dir_all(dir)
+        .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
+    let double = SshDouble {
+        command: dir.join("ssh-double"),
+        pid_file: dir.join("ssh.pid"),
+        args_file: dir.join("ssh.args"),
+        env_file: dir.join("ssh.env"),
+        tty_file: dir.join("ssh.tty"),
+        holder_pid_file: dir.join("holder.pid"),
+    };
+    let upload_pack = |repo: &Path| format!("exec git-upload-pack {}\n", shell_quote(repo));
+    let action = match &behavior {
+        SshBehavior::Hang => "exec sleep 30\n".to_owned(),
+        SshBehavior::Answer { upload_pack_repo } => upload_pack(upload_pack_repo),
+        SshBehavior::AnswerAfter {
+            delay,
+            upload_pack_repo,
+        } => format!(
+            "sleep {:.3}\n{}",
+            delay.as_secs_f64(),
+            upload_pack(upload_pack_repo)
+        ),
+        SshBehavior::FloodStderr => "exec yes baude-noise >&2\n".to_owned(),
+        SshBehavior::ExitLeavingStderrHolder => format!(
+            "sleep 30 </dev/null >/dev/null &\necho $! > {}\nexit 0\n",
+            shell_quote(&double.holder_pid_file)
+        ),
+        SshBehavior::AnswerLeavingEscapedStderrHolder { upload_pack_repo } => {
+            let holder = shell_quote(&double.holder_pid_file);
+            // The holder records its pid only after setsid, and the double
+            // waits for that, so the holder has left the group before git can
+            // finish and the query sweeps the group.
+            format!(
+                "perl -MPOSIX -e 'my $sid = POSIX::setsid(); \
+                 exit 3 unless defined $sid && $sid != -1; \
+                 open(my $f, \">\", $ARGV[0]) or exit 4; print $f $$; close $f; sleep 30' \
+                 {holder} </dev/null >/dev/null &\n\
+                 while [ ! -s {holder} ]; do sleep 0.01; done\n{}",
+                upload_pack(upload_pack_repo)
+            )
+        }
+        SshBehavior::FailWithStderr { marker } => format!(
+            "echo 'ssh: connect to host example.invalid port 22: {}' >&2\nexit 255\n",
+            marker.replace('\'', "")
+        ),
+    };
+    let script = format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n  if [ \"$arg\" = -G ]; then exit 0; fi\ndone\n\
+         echo $$ > {pid}\n\
+         : > {args}\n\
+         for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> {args}; done\n\
+         env > {env}\n\
+         if ( : < /dev/tty ) 2>/dev/null; then echo tty > {tty}; else echo no-tty > {tty}; fi\n\
+         {action}",
+        pid = shell_quote(&double.pid_file),
+        args = shell_quote(&double.args_file),
+        env = shell_quote(&double.env_file),
+        tty = shell_quote(&double.tty_file),
+    );
+    std::fs::write(&double.command, script)
+        .unwrap_or_else(|error| panic!("write {}: {error}", double.command.display()));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&double.command, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("chmod {}: {error}", double.command.display()));
+    double
+}
+
+/// Point `remote` of `repo` at an ssh URL that `double` answers: the
+/// repository's own `core.sshCommand` names the double, the way a user's
+/// configuration names their ssh, and the URL's host never resolves.
+pub fn use_ssh_double(repo: &Path, remote: &str, double: &SshDouble) {
+    let command = double.command.to_str().expect("UTF-8 double path");
+    git_in(repo, &["config", "core.sshCommand", command]);
+    git_in(
+        repo,
+        &[
+            "remote",
+            "set-url",
+            remote,
+            "ssh://example.invalid/team/repo.git",
+        ],
+    );
+}
+
+/// Whether `pid` is gone, or a zombie, within `within`. A zombie counts as
+/// gone: it runs nothing, and PID 1 in a container may not reap it promptly.
+pub fn process_is_gone(pid: i32, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        if stat.is_empty() || stat.starts_with('Z') {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

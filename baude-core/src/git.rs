@@ -1785,6 +1785,79 @@ fn tracking_commit(
     ))
 }
 
+/// The most one pipe read takes per loop iteration.
+#[cfg_attr(not(test), allow(dead_code))]
+const READ_CHUNK: usize = 4 * 1024;
+
+/// What one pipe read found.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkRead {
+    Data(usize),
+    WouldBlock,
+    Closed,
+}
+
+/// RED shape: drains the pipe until it would block.
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_chunk(
+    pipe: &mut impl std::io::Read,
+    buffer: &mut Vec<u8>,
+    _cap: usize,
+) -> std::io::Result<ChunkRead> {
+    let mut total = 0;
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) if total == 0 => return Ok(ChunkRead::Closed),
+            Ok(0) => return Ok(ChunkRead::Data(total)),
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                total += read;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(if total == 0 {
+                    ChunkRead::WouldBlock
+                } else {
+                    ChunkRead::Data(total)
+                })
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The git leader's state, observed without reaping it.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaderState {
+    Running,
+    Exited,
+    Unobservable,
+}
+
+/// What one loop iteration does next.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryStep {
+    Accept,
+    Cancel,
+    Expire,
+    Abandon,
+    Wait,
+}
+
+/// RED shape: accepts any observed exit before the deadline is checked.
+#[cfg_attr(not(test), allow(dead_code))]
+fn settle_query(leader: &LeaderState, _cancelled: bool, expired: bool) -> QueryStep {
+    match leader {
+        LeaderState::Exited => QueryStep::Accept,
+        _ if expired => QueryStep::Expire,
+        LeaderState::Unobservable => QueryStep::Abandon,
+        LeaderState::Running => QueryStep::Wait,
+    }
+}
+
 /// A remote's answer to "what is your HEAD?".
 enum RemoteAnswer {
     Branch(String),
@@ -7480,6 +7553,142 @@ mod tests {
             assert!(!supports_symref_update(Some((2, 45))));
             assert!(!supports_symref_update(Some((2, 39))));
             assert!(!supports_symref_update(None));
+        }
+    }
+
+    /// The bounded, non-interactive remote query, driven through an ssh
+    /// command double that models a real SSH remote (`baude_core::testing`).
+    mod remote_query {
+        use super::*;
+        use crate::git::{read_chunk, settle_query, ChunkRead, LeaderState, QueryStep, READ_CHUNK};
+        use crate::testing::{process_is_gone, ssh_double, use_ssh_double, SshBehavior, SshDouble};
+        use std::time::Instant;
+
+        /// An SSH remote that connects and never answers, the unapproved
+        /// 1Password sign request, costs one bound: the query gives up, its
+        /// ssh is gone, and the proposal falls back to origin/main by name.
+        #[test]
+        fn remote_query_times_out_and_falls_back_within_the_bound() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("silent", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            use_ssh_double(&repo, "origin", &double);
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let started = Instant::now();
+            let proposal = propose_remote_default_branch(
+                &snapshot,
+                &RemoteQuery::within(Duration::from_millis(500)),
+            )
+            .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "a silent remote must cost one 500 ms bound, took {elapsed:?}"
+            );
+            assert_eq!(proposal.default().local_branch, "main");
+            assert_eq!(
+                proposal.default().source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::TimedOut,
+                    recorded: true,
+                }
+            );
+
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+            let pid = SshDouble::recorded_pid(&double.pid_file).expect("git ran the ssh double");
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the ssh double {pid} outlived the timed-out query"
+            );
+        }
+
+        /// Cancellation, then the deadline, are decided before an exit is
+        /// accepted, so an answer first seen after either never wins.
+        #[test]
+        fn query_step_never_accepts_an_exit_after_the_deadline_or_a_cancel() {
+            use LeaderState::{Exited, Running, Unobservable};
+            let cases = [
+                (Exited, false, false, QueryStep::Accept),
+                (Exited, false, true, QueryStep::Expire),
+                (Running, false, true, QueryStep::Expire),
+                (Unobservable, false, true, QueryStep::Expire),
+                (Exited, true, false, QueryStep::Cancel),
+                (Exited, true, true, QueryStep::Cancel),
+                (Running, true, false, QueryStep::Cancel),
+                (Unobservable, false, false, QueryStep::Abandon),
+                (Running, false, false, QueryStep::Wait),
+            ];
+            for (leader, cancelled, expired, expected) in cases {
+                assert_eq!(
+                    settle_query(&leader, cancelled, expired),
+                    expected,
+                    "leader {leader:?}, cancelled {cancelled}, expired {expired}"
+                );
+            }
+        }
+
+        /// One call reads one chunk, never the whole pipe, so a pipe that is
+        /// always readable cannot hold off the deadline or a cancel.
+        #[test]
+        fn read_chunk_reads_at_most_one_chunk_per_call() {
+            use std::io::Write;
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::net::UnixStream;
+
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            // Room for the whole 16 KiB, so the write never blocks the test.
+            for fd in [writer.as_raw_fd(), reader.as_raw_fd()] {
+                for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                    let size: libc::c_int = 256 * 1024;
+                    // SAFETY: fd is a live socket owned by this test, and the
+                    // option value is a c_int of the size passed.
+                    let set = unsafe {
+                        libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            option,
+                            std::ptr::addr_of!(size).cast(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        )
+                    };
+                    assert_eq!(set, 0, "setsockopt: {}", std::io::Error::last_os_error());
+                }
+            }
+            reader.set_nonblocking(true).unwrap();
+            let mut buffer = Vec::new();
+
+            assert_eq!(
+                read_chunk(&mut reader, &mut buffer, usize::MAX).unwrap(),
+                ChunkRead::WouldBlock,
+                "an empty open stream has nothing to read"
+            );
+            writer.write_all(&[7u8; 16 * 1024]).unwrap();
+            assert_eq!(
+                read_chunk(&mut reader, &mut buffer, usize::MAX).unwrap(),
+                ChunkRead::Data(READ_CHUNK)
+            );
+            assert_eq!(buffer.len(), READ_CHUNK);
+            assert_eq!(
+                read_chunk(&mut reader, &mut buffer, usize::MAX).unwrap(),
+                ChunkRead::Data(READ_CHUNK)
+            );
+            assert_eq!(buffer.len(), 2 * READ_CHUNK);
+
+            drop(writer);
+            let mut last = ChunkRead::WouldBlock;
+            for _ in 0..16 {
+                last = read_chunk(&mut reader, &mut buffer, usize::MAX).unwrap();
+                if last == ChunkRead::Closed {
+                    break;
+                }
+            }
+            assert_eq!(last, ChunkRead::Closed);
+            assert_eq!(buffer.len(), 16 * 1024);
         }
     }
 
