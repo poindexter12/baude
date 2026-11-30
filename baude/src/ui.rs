@@ -1573,6 +1573,20 @@ fn action_status_hint(focus: Focus, view: Option<ActionView>, width: usize) -> &
             if view.kind == ActionKind::Remote {
                 return "enter attach · r restart · x close · D remove* · ? help";
             }
+            // `r` on a repository parent, available or not, refreshes the
+            // default branch (plan 23-06), ahead of any retry capability an
+            // unavailable parent's kind carries.
+            if view.repository_parent {
+                let available = view.kind == ActionKind::Repository;
+                return match (available, width < 80) {
+                    (true, true) => "enter open · w branch · r refresh · D rm · ? more",
+                    (true, false) => {
+                        "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help"
+                    }
+                    (false, true) => "i details · r refresh · D rm · ? more",
+                    (false, false) => "i details · r refresh default · D remove* · ? help",
+                };
+            }
             if width < 80 {
                 return match view.kind {
                     ActionKind::Repository => "enter open · w branch · D rm · ? more",
@@ -2535,7 +2549,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 Line::raw("  n           new session (repo path; clones if missing)"),
                 Line::raw("  c           clone a repo (github url) into a new session"),
                 Line::raw("  w           new worktree session for selected repo"),
-                Line::raw("  r           restart exited claude"),
+                Line::raw("  r           restart/retry; repo: refresh default branch"),
                 Line::raw("  a           archive/unarchive (auto after idle timeout)"),
                 Line::raw("  z           show/hide archived sessions"),
                 Line::raw("  f           show all sessions / scope to this folder"),
