@@ -77,6 +77,15 @@ fn local_admission_route(_route: LocalAdmissionRoute, remote_configured: bool) -
     !remote_configured
 }
 
+/// A repository's name as rows and messages show it: its main worktree's
+/// folder name.
+fn repository_display_name(main_worktree: &Path) -> String {
+    main_worktree
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| main_worktree.display().to_string())
+}
+
 fn active_restore_checkouts(state: &RepositoryState) -> Vec<CheckoutKey> {
     state
         .checkouts
@@ -465,6 +474,51 @@ struct PendingClone {
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// What a pending default-branch query is for.
+enum PendingPurpose {
+    /// A repository not yet in state, reached by `n` or a finished clone.
+    /// `identity` is the repository the query was started for: the
+    /// completion refuses unless the path still holds that same directory
+    /// object, which a byte-identical copy at the same path does not.
+    /// `common_dir` is kept beside it for the one-query-per-repository
+    /// lookup, because the identity's own fields are private to baude-core.
+    Add {
+        path: PathBuf,
+        common_dir: PathBuf,
+        identity: git::RepositoryIdentity,
+    },
+}
+
+/// A remote default-branch query running on a background thread; polled
+/// from `tick`, like [`PendingClone`].
+///
+/// CONTEXT "Settled after research": asking the remote runs in the
+/// background, so a pending 1Password approval or a slow remote never
+/// freezes the TUI. Commit ownership (review 23-04): the worker only
+/// proposes, through the read-only `git::propose_remote_default_branch`;
+/// the UI thread revalidates, applies and records in the poll. Nothing
+/// reaches Git or durable state while the query runs.
+struct PendingDefaultResolution {
+    purpose: PendingPurpose,
+    /// The repository's display name, for the sidebar line and messages.
+    name: String,
+    /// Quit cancels the query through this; see `cancel_default_resolutions`.
+    cancel: git::RemoteQueryCancel,
+    worker: Option<std::thread::JoinHandle<()>>,
+    rx: std::sync::mpsc::Receiver<
+        std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    >,
+}
+
+/// Which default branch `App::admit_with` derives the default row from.
+enum DefaultChoice {
+    /// Resolve offline: recorded HEAD, then main, then master; writes nothing.
+    Offline,
+    /// The default an online add just applied; admission takes it as is and
+    /// never resolves a second time.
+    Resolved(git::DefaultBranch),
+}
+
 pub enum Modal {
     None,
     Help,
@@ -775,6 +829,11 @@ pub struct App {
     folder_context_enabled_for_test: bool,
     /// Clones in flight (`c` key); sessions open as each one lands.
     pending_clones: Vec<PendingClone>,
+    /// Remote default-branch queries in flight, at most one per repository.
+    pending_default_resolutions: Vec<PendingDefaultResolution>,
+    /// The bound one online resolve may spend asking remotes. Production
+    /// keeps `git::REMOTE_QUERY_BOUND`; tests shorten it.
+    pub(crate) remote_query_bound: std::time::Duration,
     /// macOS banner state machine (waiting/permission/finished/exited).
     desktop_notifier: DesktopNotifier,
     /// Resolved once at startup: BAUDE_NOTIFY env, then config
@@ -1082,6 +1141,8 @@ impl App {
             #[cfg(test)]
             folder_context_enabled_for_test: false,
             pending_clones: Vec::new(),
+            pending_default_resolutions: Vec::new(),
+            remote_query_bound: git::REMOTE_QUERY_BOUND,
             desktop_notifier: DesktopNotifier::default(),
             desktop_notify_enabled,
             repository_state: RepositoryState::default(),
@@ -2512,13 +2573,31 @@ impl App {
         }
     }
 
+    /// Offline admission: discover `path`, lift its suppression entry, and
+    /// derive the default row from the offline resolver. Every route except
+    /// the online add (a repository new to state reached by `n` or a finished
+    /// clone) comes through here and never contacts a remote.
     pub fn admit_repository(&mut self, path: &Path) -> Result<Option<u64>> {
         let snapshot = git::discover_repository(path)?;
-        // Lift before either sweep site below so an explicit admission of a
-        // removed checkout brings it back in this same pass. The lift also
-        // comes before the removed-primary consult ahead of derivation, so
-        // naming a removed primary's own folder derives it again here.
+        // Lift before either sweep site in `admit_with` so an explicit
+        // admission of a removed checkout brings it back in this same pass.
+        // The lift also comes before the removed-primary consult ahead of
+        // derivation, so naming a removed primary's own folder derives it
+        // again here.
         self.lift_suppression(path);
+        self.admit_with(snapshot, DefaultChoice::Offline)
+    }
+
+    /// Admit an already discovered, already validated `snapshot` and derive
+    /// its default row from `default`. It never discovers again: the online
+    /// add passes the snapshot that passed its identity check (review 23-04).
+    /// Callers lift suppression first, so the lift still precedes the
+    /// removed-primary consult below.
+    fn admit_with(
+        &mut self,
+        snapshot: git::RepositorySnapshot,
+        default: DefaultChoice,
+    ) -> Result<Option<u64>> {
         // Admission is the reconciliation seam: resolve origin once here and
         // retain only its browser-addressable identity for gesture-time hints.
         let origin = git::origin_target(&snapshot.main_worktree).map(|target| RepositoryOrigin {
@@ -2565,7 +2644,11 @@ impl App {
             repository.health = RepositoryHealth::Available;
         }
 
-        let default = match git::resolve_default_branch(&snapshot) {
+        let resolved = match default {
+            DefaultChoice::Resolved(default) => Ok(default),
+            DefaultChoice::Offline => git::resolve_default_branch(&snapshot),
+        };
+        let default = match resolved {
             Ok(default) => default,
             Err(error) => {
                 if let Some(repository) = self
@@ -5321,6 +5404,7 @@ impl App {
             }
         }
         self.poll_pending_clones();
+        self.poll_default_resolutions();
         // The first tick always polls so the first frame is followed by fresh
         // metadata immediately; afterwards polls are spaced by META_POLL_MS.
         if !self.polled_meta_once || now_ms().saturating_sub(self.last_meta_poll) >= META_POLL_MS {
@@ -6608,7 +6692,7 @@ impl App {
             }
         }
         match git::discover_repository(&path) {
-            Ok(_) => {
+            Ok(snapshot) => {
                 if let Some(remote) = &self.remote {
                     match remote.create(&path.to_string_lossy(), None, None) {
                         Ok(()) => self.set_message("session queued on daemon".into()),
@@ -6617,6 +6701,24 @@ impl App {
                     return;
                 }
                 debug_assert!(local_admission_route(route, false));
+                // CONTEXT "Settled after research": only an add, a repository
+                // not yet in state reached through Open or CloneCompletion,
+                // asks the remote. Launch-directory admission and a repository
+                // already in state stay offline.
+                let common = PersistedPath::from_path(&snapshot.common_dir);
+                let known = self
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .any(|repository| repository.observed_common_dir == common);
+                if matches!(
+                    route,
+                    LocalAdmissionRoute::Open | LocalAdmissionRoute::CloneCompletion
+                ) && !known
+                {
+                    self.begin_online_add(path, snapshot);
+                    return;
+                }
                 match self.admit_repository(&path) {
                     Ok(Some(runtime)) => {
                         self.focus = Focus::Claude;
@@ -6642,17 +6744,211 @@ impl App {
         }
     }
 
-    /// RED shape (23-04 Task 1): the online add poll, not yet implemented.
-    fn poll_default_resolutions(&mut self) {}
+    /// Start a remote default-branch query for `snapshot` on a worker thread.
+    /// The worker only proposes; the poll applies on the UI thread.
+    fn spawn_default_resolution(
+        &mut self,
+        purpose: PendingPurpose,
+        name: String,
+        snapshot: git::RepositorySnapshot,
+    ) {
+        let query = git::RemoteQuery::within(self.remote_query_bound);
+        let cancel = query.cancel_handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("baude-default-branch".into())
+            .spawn(move || {
+                let _ = tx.send(git::propose_remote_default_branch(&snapshot, &query));
+            });
+        match spawned {
+            Ok(worker) => self
+                .pending_default_resolutions
+                .push(PendingDefaultResolution {
+                    purpose,
+                    name,
+                    cancel,
+                    worker: Some(worker),
+                    rx,
+                }),
+            Err(error) => self.set_message(format!(
+                "{name}: could not start the default branch query: {error}"
+            )),
+        }
+    }
 
-    /// RED shape (23-04 Task 1): whether an add of `common_dir` is pending.
-    pub(crate) fn default_add_pending(&self, _common_dir: &Path) -> bool {
-        false
+    /// Begin adding a repository new to state: ask its remote in the
+    /// background. Nothing durable changes here, no `SavedRepository`, no Git
+    /// ref and no suppression lift, until a validated completion (review
+    /// 23-04, rounds 1 and 2). The add writes Git metadata and state when it
+    /// completes, so it is refused while persistence is unsafe, like the
+    /// other lifecycle actions.
+    fn begin_online_add(&mut self, path: PathBuf, snapshot: git::RepositorySnapshot) {
+        if self.persistence_blocked || self.persistence_dirty {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
+            return;
+        }
+        let identity = match git::repository_identity(&snapshot) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.set_message(format!("repository discovery failed: {error}"));
+                return;
+            }
+        };
+        let name = repository_display_name(&snapshot.main_worktree);
+        self.set_message(format!("asking the remote for {name}'s default branch…"));
+        self.spawn_default_resolution(
+            PendingPurpose::Add {
+                path,
+                common_dir: snapshot.common_dir.clone(),
+                identity,
+            },
+            name,
+            snapshot,
+        );
+    }
+
+    /// Poll the default-branch workers; complete each one that answered.
+    fn poll_default_resolutions(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let mut i = 0;
+        while i < self.pending_default_resolutions.len() {
+            let received = match self.pending_default_resolutions[i].rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let mut pending = self.pending_default_resolutions.remove(i);
+            if let Some(worker) = pending.worker.take() {
+                // The worker has sent, or died; either way it is finishing.
+                let _ = worker.join();
+            }
+            let Some(result) = received else {
+                self.set_message(format!("{}: default branch worker died", pending.name));
+                continue;
+            };
+            match pending.purpose {
+                PendingPurpose::Add { path, identity, .. } => {
+                    self.complete_add(path, identity, pending.name, result)
+                }
+            }
+        }
+        // Keep a visible heartbeat while queries run (messages expire).
+        if !self.pending_default_resolutions.is_empty() && self.message.is_none() {
+            let names: Vec<&str> = self
+                .pending_default_resolutions
+                .iter()
+                .map(|pending| pending.name.as_str())
+                .collect();
+            self.set_message(format!(
+                "asking the remote for {}'s default branch…",
+                names.join(", ")
+            ));
+        }
+    }
+
+    /// Finish an online add on the UI thread. A shared prelude runs for every
+    /// result, and each failing step returns with nothing applied, saved or
+    /// lifted: the path must still hold the repository the add started with
+    /// (identity, not path), and persistence must still be safe. Only then is
+    /// the proposal applied, the suppression lifted (the explicit add's lift,
+    /// at the validated completion) and the default row derived from the
+    /// applied default and the validated snapshot, never from a second
+    /// resolution or discovery (review 23-04).
+    fn complete_add(
+        &mut self,
+        path: PathBuf,
+        identity: git::RepositoryIdentity,
+        name: String,
+        result: std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    ) {
+        // Review cycle 3: `admit_with` ends in `ensure_primary`, whose reopen
+        // selects the new checkout and restores pane focus before it returns,
+        // so selection and focus are captured before anything can move them.
+        let (prev_sel, prev_focus) = (self.selected_id, self.focus);
+        let fresh = match git::discover_repository(&path) {
+            Ok(fresh)
+                if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
+            {
+                fresh
+            }
+            _ => {
+                self.set_message(format!(
+                    "{name}: the folder changed while the remote was asked; nothing was recorded. Press n to add it again"
+                ));
+                return;
+            }
+        };
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(format!(
+                "{name} was not added: {PERSISTENCE_ACTION_REFUSAL}"
+            ));
+            return;
+        }
+        let admitted = match result {
+            Ok(proposal) => {
+                let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
+                    Ok(default) => default,
+                    Err(error) => {
+                        self.set_message(format!("{name}: {error}; press n to add it again"));
+                        return;
+                    }
+                };
+                self.lift_suppression(&path);
+                self.set_message(format!("{name}: {}", default.summary()));
+                self.admit_with(fresh, DefaultChoice::Resolved(default))
+            }
+            Err(error) => {
+                self.set_message(format!("{name}: {error}; press n to add it again"));
+                return;
+            }
+        };
+        match admitted {
+            Ok(Some(runtime)) => {
+                if prev_focus == Focus::Sidebar {
+                    self.focus = Focus::Claude;
+                }
+                self.record_context_use_for_runtime(runtime);
+            }
+            Ok(None) => {}
+            Err(error) => self.set_message(format!("repository admission failed: {error}")),
+        }
+        if prev_focus != Focus::Sidebar {
+            self.selected_id = prev_sel;
+            self.focus = prev_focus;
+        }
+    }
+
+    /// Whether an add of the repository at `common_dir` is waiting on its
+    /// remote.
+    pub(crate) fn default_add_pending(&self, common_dir: &Path) -> bool {
+        self.pending_default_resolutions
+            .iter()
+            .any(|pending| match &pending.purpose {
+                PendingPurpose::Add {
+                    common_dir: dir, ..
+                } => dir == common_dir,
+            })
+    }
+
+    /// Display names of the repositories whose add is waiting on a remote,
+    /// for the sidebar's transient `resolving…` lines.
+    pub(crate) fn pending_add_names(&self) -> Vec<String> {
+        self.pending_default_resolutions
+            .iter()
+            .filter(|pending| matches!(pending.purpose, PendingPurpose::Add { .. }))
+            .map(|pending| pending.name.clone())
+            .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn pending_default_resolution_count(&self) -> usize {
-        0
+        self.pending_default_resolutions.len()
     }
 
     /// Poll background clones; open a session for each one that finished.
@@ -12136,6 +12432,10 @@ mod tests {
         seed_suppression(&dest, &dest_common);
 
         relaunched.open_repo_session_via(dest.clone(), LocalAdmissionRoute::CloneCompletion);
+        // The destination is new to this App, so the route is online and the
+        // lift happens at the validated completion; were it already known,
+        // the route would lift synchronously and draining returns at once.
+        drain_default_resolutions(&mut relaunched);
 
         assert!(
             !is_suppressed(&dest),
