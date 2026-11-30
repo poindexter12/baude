@@ -112,24 +112,27 @@ MILESTONES.md.
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
-**Plans:** 6 plans
+**Plans:** 7 plans
 
 Plans:
 **Wave 1**
-- [ ] 23-01-PLAN.md — baude-core asks the remote: ls-remote symref parse, verify, record, correct a stale HEAD
+- [ ] 23-01-PLAN.md — baude-core asks the remote: read-only proposal, guarded apply, scoped git builder, exact tracking refs, precedence contract
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed
+- [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed, precedence table test
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, one deadline, group kill, ssh double, Linux gate
+- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, waitid before reap, threadless bounded pipes, cancel, ssh double, Linux gate
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 23-04-PLAN.md — TUI add asks the remote in the background; row shows resolving; offline routes stay offline
-- [ ] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default without holding the manager lock
+- [ ] 23-04-PLAN.md — TUI add proposes in the background, applies on the UI thread; nothing durable until done; quit cancels
+- [ ] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default: outside the lock, commit under reservation, safe error bodies
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default; hints, help, README; full and Linux gates
+- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default with guarded completion and checkout-derived health
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 23-07-PLAN.md — hints, help and README Default branch section; full and Linux gates
 
 ### Phase 24: Pinned Default Rows
 
@@ -190,7 +193,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 23. Remote-Authoritative Default Branch | v3.0 | 0/6 | Planned | - |
+| 23. Remote-Authoritative Default Branch | v3.0 | 0/7 | Planned | - |
 | 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
