@@ -11,15 +11,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
+use baude_core::git::{self, DefaultBranch, DefaultBranchSource, DefaultBranchUnavailable};
 use baude_core::meta::{HookEvent, ACTIVITY_CAP};
 use baude_core::removal::{RemovalError, RemovalReport, RemovalTarget};
 
 use crate::manager::{
-    lock, MutationError, PermissionView, RemoveRowsError, RowsView, SessionBusy, SessionInfo,
-    Shared,
+    lock, DefaultRefreshRefusal, DefaultRefreshTarget, MutationError, PermissionView,
+    RefreshCommitRefusal, RemoveRowsError, RowsView, SessionBusy, SessionInfo, Shared,
 };
 use crate::transcript::{self, ChatMessage, EventTail, Tail};
 
@@ -52,6 +53,7 @@ pub fn router(state: Shared) -> Router {
         .route("/sessions/{id}/activity-stream", get(activity_stream))
         .route("/removals/preview", post(preview_removal))
         .route("/removals", post(execute_removal))
+        .route("/repositories/{key}/refresh-default", post(refresh_default))
         .route("/rows", get(list_rows))
         .with_state(state)
 }
@@ -272,6 +274,192 @@ fn removal_refusal(
             None => removal_error(RemoveRowsError::FolderBusy(key)),
         },
         error => removal_error(error),
+    }
+}
+
+/// The 200 body of `POST /repositories/{key}/refresh-default`.
+#[derive(Serialize)]
+struct RefreshDefaultResponse {
+    remote: String,
+    branch: String,
+    /// Where the default came from: `recorded`, `remote`, `corrected`,
+    /// `kept_recorded`, `remote_moved_unfetched` or `fallback`.
+    outcome: &'static str,
+    /// [`DefaultBranch::summary`], which never carries Git or ssh stderr.
+    message: String,
+}
+
+impl RefreshDefaultResponse {
+    fn new(default: &DefaultBranch) -> Self {
+        let outcome = match default.source {
+            DefaultBranchSource::Recorded => "recorded",
+            DefaultBranchSource::Remote => "remote",
+            DefaultBranchSource::Corrected { .. } => "corrected",
+            DefaultBranchSource::KeptRecorded { .. } => "kept_recorded",
+            DefaultBranchSource::RemoteMovedUnfetched { .. } => "remote_moved_unfetched",
+            DefaultBranchSource::NameFallback { .. } => "fallback",
+        };
+        Self {
+            remote: default.remote.clone(),
+            branch: default.local_branch.clone(),
+            outcome,
+            message: default.summary(),
+        }
+    }
+}
+
+/// Every way a default-branch refresh can fail to answer 200. Turned into a
+/// response only by [`public_refresh_refusal`].
+#[derive(Debug)]
+enum RefreshFailure {
+    UnknownRepository,
+    AlreadyRunning,
+    AtCapacity,
+    /// Git could not read the repository at its saved path.
+    Unreadable,
+    /// The saved path now holds another repository, or the row names another
+    /// common dir.
+    Moved,
+    /// The repository's row went away while the remote was asked.
+    Removed,
+    /// A removal or activation holds the repository.
+    Busy,
+    Resolve(DefaultBranchUnavailable),
+}
+
+/// The status and body for a refresh that did not answer 200.
+fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, String) {
+    match failure {
+        RefreshFailure::UnknownRepository => {
+            (StatusCode::NOT_FOUND, format!("no repository {key}"))
+        }
+        RefreshFailure::Removed => (
+            StatusCode::NOT_FOUND,
+            format!("repository {key} was removed"),
+        ),
+        RefreshFailure::AlreadyRunning => (
+            StatusCode::CONFLICT,
+            format!("refresh running for repository {key}"),
+        ),
+        RefreshFailure::AtCapacity => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many refreshes".to_owned(),
+        ),
+        RefreshFailure::Busy => (StatusCode::CONFLICT, format!("repository {key} is busy")),
+        RefreshFailure::Unreadable => (
+            StatusCode::CONFLICT,
+            format!("repository {key} is unreadable"),
+        ),
+        RefreshFailure::Moved => (StatusCode::CONFLICT, format!("repository {key} moved")),
+        RefreshFailure::Resolve(error) => (StatusCode::CONFLICT, error.to_string()),
+    }
+}
+
+fn refresh_refusal(key: u64, failure: &RefreshFailure) -> axum::response::Response {
+    public_refresh_refusal(key, failure).into_response()
+}
+
+/// `POST /repositories/{key}/refresh-default`: ask the repository's remote
+/// for its default branch and record it as `refs/remotes/<remote>/HEAD`.
+///
+/// The lock is taken here, in the async handler, to read the repository's
+/// saved target and take a refresh slot before any work is scheduled, so a
+/// duplicate or excess request is refused without costing a thread. The
+/// lock is released before Git runs and taken again, on the blocking thread,
+/// only to reserve the repository for the commit. No `MutexGuard` crosses an
+/// await or a network call, and no reservation is held while the remote is
+/// asked, so removal and activation are never blocked by a slow remote.
+/// The daemon stores no default branch: nothing in its state changes and
+/// nothing is saved.
+async fn refresh_default(
+    State(state): State<Shared>,
+    Path(key): Path<u64>,
+) -> axum::response::Response {
+    // Fixture redirects are thread-local; the blocking thread gets the
+    // handler thread's before it resolves any path.
+    #[cfg(test)]
+    let redirects = baude_core::testing::capture();
+    let (target, slot) = {
+        let manager = lock(&state);
+        let Some(target) = manager.default_refresh_target(key) else {
+            return refresh_refusal(key, &RefreshFailure::UnknownRepository);
+        };
+        let slots = manager.default_refreshes();
+        let slot = match slots.try_acquire(target.repository) {
+            Ok(slot) => slot,
+            Err(DefaultRefreshRefusal::AlreadyRunning) => {
+                return refresh_refusal(key, &RefreshFailure::AlreadyRunning)
+            }
+            Err(DefaultRefreshRefusal::AtCapacity) => {
+                return refresh_refusal(key, &RefreshFailure::AtCapacity)
+            }
+        };
+        // Nothing between here and spawn_blocking can refuse.
+        #[cfg(test)]
+        slots.note_scheduled();
+        (target, slot)
+    };
+    let joined = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _redirect = baude_core::testing::TestRedirect::install(redirects);
+        // Released when the blocking work ends, however it ends.
+        let _slot = slot;
+        run_refresh_default(&state, key, target)
+    })
+    .await;
+    match joined {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "refresh task failed".to_owned(),
+        )
+            .into_response(),
+    }
+}
+
+/// The blocking stages of a refresh: (b) ask the remote with no lock and no
+/// reservation, (c) reserve the repository under the lock and confirm it is
+/// still the one asked about, and (d) rediscover it and apply the proposal
+/// while holding the reservation.
+fn run_refresh_default(
+    state: &Shared,
+    key: u64,
+    target: DefaultRefreshTarget,
+) -> axum::response::Response {
+    // (b) Whatever this produces, stage (c) runs next: a removal made
+    // meanwhile outranks every resolution failure.
+    let proposed = match git::discover_repository(&target.main_worktree) {
+        Ok(snapshot) if snapshot.common_dir == target.common_dir => {
+            git::propose_remote_default_branch(&snapshot, &git::RemoteQuery::within(target.bound))
+                .map_err(RefreshFailure::Resolve)
+        }
+        Ok(_) => Err(RefreshFailure::Moved),
+        Err(_) => Err(RefreshFailure::Unreadable),
+    };
+    // (c) The lock is held only for the reservation.
+    let reserved =
+        lock(state).reserve_for_default_refresh_commit(target.repository, &target.common_dir);
+    let _reservation = match reserved {
+        Ok(reservation) => reservation,
+        Err(RefreshCommitRefusal::Removed) => {
+            return refresh_refusal(key, &RefreshFailure::Removed)
+        }
+        Err(RefreshCommitRefusal::Moved) => return refresh_refusal(key, &RefreshFailure::Moved),
+        Err(RefreshCommitRefusal::Busy) => return refresh_refusal(key, &RefreshFailure::Busy),
+    };
+    let proposal = match proposed {
+        Ok(proposal) => proposal,
+        Err(failure) => return refresh_refusal(key, &failure),
+    };
+    // (d) No lock; the reservation keeps removal and activation out.
+    let fresh = match git::discover_repository(&target.main_worktree) {
+        Ok(fresh) if fresh.common_dir == target.common_dir => fresh,
+        Ok(_) => return refresh_refusal(key, &RefreshFailure::Moved),
+        Err(_) => return refresh_refusal(key, &RefreshFailure::Unreadable),
+    };
+    match git::apply_default_branch_proposal(&fresh, &proposal) {
+        Ok(default) => Json(RefreshDefaultResponse::new(&default)).into_response(),
+        Err(error) => refresh_refusal(key, &RefreshFailure::Resolve(error)),
     }
 }
 
