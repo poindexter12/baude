@@ -13349,6 +13349,248 @@ mod tests {
         assert_eq!(message.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
     }
 
+    /// Point `repo`'s origin at a path that does not exist, so `ls-remote`
+    /// fails the way an unreachable host does.
+    fn make_origin_unreachable(fixture: &AdmissionRepo, repo: &Path) {
+        let missing = fixture.root().join("missing.git");
+        git(
+            repo,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+    }
+
+    /// The refusal shape: the only remote-tracking branch is `trunk`, the
+    /// branch the checkout tracks, and the remote cannot be reached. Nothing
+    /// may adopt `trunk` as the default.
+    fn make_refusal_shape(fixture: &AdmissionRepo, repo: &Path) {
+        git(repo, &["branch", "-m", "main", "trunk"]);
+        git(repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        make_origin_unreachable(fixture, repo);
+    }
+
+    /// DEFR-03: an unreachable remote with origin/main present falls back to
+    /// main and records it.
+    #[test]
+    fn online_add_falls_back_to_main_when_the_remote_is_unreachable() {
+        let fixture = admission_repo("online-unreachable");
+        let repo = fixture.path().to_path_buf();
+        make_origin_unreachable(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/main")),
+            "message: {message:?}"
+        );
+    }
+
+    /// DEFR-04: no resolvable default refuses the add, saves the repository
+    /// as an unavailable parent the user can repair, and adopts nothing.
+    #[test]
+    fn online_add_refuses_a_repository_with_no_resolvable_default() {
+        let fixture = admission_repo("online-refused");
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let common = PersistedPath::from_path(&common_dir);
+        let health = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.health.clone());
+        let has_primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let trunk_default = app.repository_state.checkouts.iter().any(|checkout| {
+            checkout.role == CheckoutRole::PrimaryDefault
+                && checkout.observed_branch.as_deref() == Some("refs/heads/trunk")
+        });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(health, Some(RepositoryHealth::Unavailable(_))),
+            "the repository row is saved unavailable: {health:?}; message: {message:?}"
+        );
+        assert!(
+            saved_common_dirs(&state_root).contains(&common),
+            "the state file holds the refused repository"
+        );
+        assert!(!has_primary, "no default row");
+        assert!(!trunk_default, "trunk is never adopted");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded_origin_head(&repo), None);
+    }
+
+    /// T-23-33: the childless repair target stays visible with folder
+    /// scoping on.
+    #[test]
+    fn failed_add_parent_stays_visible_under_folder_scoping() {
+        let fixture = admission_repo("refused-scoped");
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &repo);
+        let kept = pushed_sibling(&fixture, "kept-sibling");
+        let hidden = pushed_sibling(&fixture, "hidden-sibling");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        scope_to(&mut app, &kept, &hidden);
+        let common = PersistedPath::from_path(&common_dir_of(&repo));
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.key);
+        let visible = key.is_some_and(|key| {
+            app.visible_hierarchy_rows()
+                .iter()
+                .any(|row| matches!(row, LocalRow::Repository(parent) if parent.key == key))
+        });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            key.is_some(),
+            "the refused repository has a row; message: {message:?}"
+        );
+        assert!(visible, "its parent row is visible under folder scoping");
+    }
+
+    /// DEFR-01, ROADMAP success criterion 1: the default row follows the
+    /// remote's default, never the branch the main checkout is on.
+    #[test]
+    fn online_add_of_a_clone_on_a_feature_branch_uses_the_default_not_the_checkout() {
+        let fixture = admission_repo_cloned("online-feature");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
+            .map(|checkout| {
+                (
+                    checkout.observed_branch.clone(),
+                    checkout.observed_path.clone(),
+                )
+            });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let (branch, path) = primary.unwrap_or_else(|| panic!("a default row; {message:?}"));
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        assert_ne!(
+            path,
+            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+            "the default row is not the feature checkout"
+        );
+    }
+
+    /// DEFR-01 with the remote away: the recorded main is kept.
+    #[test]
+    fn online_add_keeps_the_recorded_default_when_the_remote_is_unreachable() {
+        let fixture = admission_repo_cloned("online-kept");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        make_origin_unreachable(&fixture, &clone);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+    }
+
+    /// DEFR-05 on add: a recorded HEAD that disagrees with the remote is
+    /// corrected, and the default row follows the remote.
+    #[test]
+    fn online_add_corrects_a_stale_recorded_head() {
+        let fixture = admission_repo_cloned("online-corrected");
+        let clone = fixture.path().to_path_buf();
+        let pushed = fixture.root().join("repo");
+        let origin = fixture.root().join("origin.git");
+        git(&pushed, &["switch", "-q", "-c", "release"]);
+        git(&pushed, &["push", "-q", "-u", "origin", "release"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/release"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/release")
+        );
+        assert!(
+            message.as_deref().is_some_and(|m| m.contains("corrected")),
+            "message: {message:?}"
+        );
+    }
+
     #[test]
     fn lifecycle_create_activate_local_persists_once_and_reuses_runtime() {
         let fixture = admission_repo("branch-activation");
