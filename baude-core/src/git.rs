@@ -2552,12 +2552,27 @@ fn record_remote_head(
         {
             use std::io::Write;
             let mut stdin = child.stdin.take().expect("piped stdin");
-            stdin.write_all(line.as_bytes()).map_err(unsupported)?;
+            if let Err(error) = stdin.write_all(line.as_bytes()) {
+                // Git exited before reading the line (EPIPE): reap it, so the
+                // long-lived daemon gathers no zombies (review 23 WR-03).
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unsupported(error));
+            }
         }
         let output = child.wait_with_output().map_err(unsupported)?;
         if !output.status.success() {
-            return Err(DefaultBranchUnavailable::ProposalStale {
-                reason: "recorded remote HEAD changed while recording",
+            // Only a HEAD that no longer holds the expected value is a race.
+            // A stale `HEAD.lock` from a crashed git, a permission error or a
+            // full disk leaves it as it was, and calling those "changed while
+            // recording" would point the user at a race that never happened,
+            // on every refresh for as long as the lock stays (review 23 WR-03).
+            return Err(match observe_head(&snapshot.main_worktree, remote) {
+                Ok(now) if now != *expected => DefaultBranchUnavailable::ProposalStale {
+                    reason: "recorded remote HEAD changed while recording",
+                },
+                _ => unsupported_from_output(OPERATION, &output),
             });
         }
         return Ok(());
@@ -7723,14 +7738,24 @@ mod tests {
                 target: "refs/remotes/origin/main".into(),
             };
 
-            assert!(record_remote_head(&snapshot, "origin", "main", &expected_main).is_err());
+            let stale =
+                |result| matches!(result, Err(DefaultBranchUnavailable::ProposalStale { .. }));
+            assert!(stale(record_remote_head(
+                &snapshot,
+                "origin",
+                "main",
+                &expected_main
+            )));
             assert_eq!(
                 git_read(&repo, &no_recurse),
                 (Some(0), "refs/remotes/origin/alias".to_owned())
             );
-            assert!(
-                record_remote_head(&snapshot, "origin", "main", &ObservedHead::Absent).is_err()
-            );
+            assert!(stale(record_remote_head(
+                &snapshot,
+                "origin",
+                "main",
+                &ObservedHead::Absent
+            )));
             assert_eq!(
                 git_read(&repo, &no_recurse),
                 (Some(0), "refs/remotes/origin/alias".to_owned())
@@ -7743,12 +7768,59 @@ mod tests {
                 &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
             );
             git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
-            assert!(record_remote_head(&snapshot, "origin", "main", &expected_main).is_err());
+            assert!(stale(record_remote_head(
+                &snapshot,
+                "origin",
+                "main",
+                &expected_main
+            )));
             assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
             assert_eq!(
                 git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
                 (Some(0), oid)
             );
+        }
+
+        /// Review 23 WR-03: a write that fails while the HEAD still holds the
+        /// expected value, here over a stale `HEAD.lock` a crashed git left,
+        /// is reported as Git's failure, never as a race, and changes
+        /// nothing. No version gate: the symref transaction and the older
+        /// `symbolic-ref` both refuse a held lock.
+        #[test]
+        fn record_remote_head_reports_a_stale_lock_as_a_git_failure() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("stale lock", "main");
+            git_run(
+                &repo,
+                &["update-ref", "refs/remotes/origin/release", "main"],
+            );
+            record_origin_head(&repo, "main");
+            let lock = repo.join(".git/refs/remotes/origin/HEAD.lock");
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, b"").unwrap();
+            let snapshot = discover_repository(&repo).unwrap();
+            let expected = ObservedHead::Symbolic {
+                target: "refs/remotes/origin/main".into(),
+            };
+
+            let result = record_remote_head(&snapshot, "origin", "release", &expected);
+            let after = git_read(
+                &repo,
+                &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"],
+            );
+            std::fs::remove_file(&lock).unwrap();
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(DefaultBranchUnavailable::UnsupportedCommand {
+                        operation: "record remote HEAD",
+                        detail,
+                    }) if detail.contains(".lock")
+                ),
+                "a held lock is Git's failure, not a race: {result:?}"
+            );
+            assert_eq!(after, (Some(0), "refs/remotes/origin/main".to_owned()));
         }
 
         /// No version gate: Git cannot type-check a direct expected value on any
