@@ -944,6 +944,13 @@ pub enum DefaultBranchUnavailable {
         remote: String,
         branch: String,
     },
+    /// `refs/remotes/<remote>/HEAD` is a plain ref, not a symref. Git can only
+    /// compare a direct expected value by OID, never by ref type, so baude
+    /// never writes over one; the user repairs it with `git remote set-head`.
+    DirectRemoteHead {
+        remote: String,
+        branch: String,
+    },
 }
 
 impl fmt::Display for DefaultBranchUnavailable {
@@ -990,6 +997,10 @@ impl fmt::Display for DefaultBranchUnavailable {
             Self::UnfetchedRemoteDefault { remote, branch } => write!(
                 f,
                 "remote {remote} names {branch} as its default branch, but refs/remotes/{remote}/{branch} is not fetched or does not point at a commit; run `git fetch {remote}`, then refresh"
+            ),
+            Self::DirectRemoteHead { remote, branch } => write!(
+                f,
+                "refs/remotes/{remote}/HEAD is a plain ref, not a symbolic ref, so baude will not replace it; run `git remote set-head {remote} {branch}`, then refresh"
             ),
         }
     }
@@ -1655,6 +1666,32 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
         Some(branch) => RemoteAnswer::Branch(branch.to_owned()),
         None => RemoteAnswer::Silent(RemoteSilence::NoSymref),
     }
+}
+
+/// Whether `branch` from a remote is safe to name a local tracking ref.
+fn valid_remote_branch(
+    _repo: &Path,
+    _remote: &str,
+    _branch: &str,
+) -> std::result::Result<bool, DefaultBranchUnavailable> {
+    Ok(true)
+}
+
+/// The major and minor version from `git version` output.
+fn parse_git_version(_output: &str) -> Option<(u32, u32)> {
+    None
+}
+
+/// Whether `update-ref --stdin` understands symref-create and symref-update.
+fn supports_symref_update(_version: Option<(u32, u32)>) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs once between the online arm's two HEAD reads.
+    static BETWEEN_HEAD_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The branch named by the exact `ref: refs/heads/<branch>\tHEAD` line of
@@ -4465,8 +4502,10 @@ mod tests {
         RepositoryDiscoveryError, RepositorySnapshot,
     };
     use super::{
-        apply_default_branch_proposal, propose_remote_default_branch, DefaultBranchSource,
-        RemoteQuery, RemoteSilence,
+        apply_default_branch_proposal, exact_tracking_ref, observe_head, parse_git_version,
+        propose_remote_default_branch, record_remote_head, supports_symref_update,
+        valid_remote_branch, DefaultBranchSource, ObservedHead, RemoteQuery, RemoteSilence,
+        TrackingRef, BETWEEN_HEAD_READS,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -5492,6 +5531,666 @@ mod tests {
                 }
             }
         }
+
+        /// The child process marker for the override test: it names the target repo.
+        const OVERRIDE_CHILD: &str = "BAUDE_GIT_OVERRIDE_CHILD";
+
+        /// An inherited GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE or GIT_INDEX_FILE
+        /// must never retarget a lookup, the query or the write. The case runs in
+        /// a re-executed child so the overrides reach every git command baude starts.
+        #[test]
+        fn online_resolve_ignores_inherited_git_dir_overrides() {
+            if let Some(target) = std::env::var_os(OVERRIDE_CHILD) {
+                let snapshot = discover_repository(Path::new(&target)).unwrap();
+                ask_and_apply(&snapshot, BOUND).unwrap();
+                return;
+            }
+            let fixture = GitFixture::new();
+            let (target, _) = fixture.pushed("override target", "main");
+            let (decoy, _) = fixture.pushed("override decoy", "main");
+            let decoy_git = decoy.join(".git");
+
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git::tests::default_branch::online_resolve_ignores_inherited_git_dir_overrides",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("GIT_DIR", &decoy_git)
+                .env("GIT_COMMON_DIR", &decoy_git)
+                .env("GIT_WORK_TREE", &decoy)
+                .env("GIT_INDEX_FILE", decoy_git.join("index"))
+                .env(OVERRIDE_CHILD, &target)
+                .output()
+                .expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "override child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have RUN the case:\n{stdout}"
+            );
+
+            assert_eq!(
+                git_read(&target, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+            assert_eq!(
+                recorded_remote_head(&decoy, "origin").0,
+                Some(1),
+                "the decoy named by the inherited overrides is never written"
+            );
+        }
+
+        #[test]
+        fn online_resolve_never_records_head_as_its_own_target() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("self target", "main");
+            record_origin_head(&repo, "main");
+            let oid = git_run(&origin, &["rev-parse", "main"]);
+            git_run(&origin, &["update-ref", "refs/heads/HEAD", &oid]);
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/HEAD"]);
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::KeptRecorded {
+                    silence: RemoteSilence::NoSymref
+                }
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        #[test]
+        fn exact_tracking_ref_tells_present_symbolic_and_missing_apart() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("exact refs", "main");
+            record_origin_head(&repo, "main");
+
+            for (reference, expected) in [
+                ("refs/remotes/origin/main", TrackingRef::Present),
+                ("refs/remotes/origin/HEAD", TrackingRef::Symbolic),
+                ("refs/remotes/origin/nothere", TrackingRef::Missing),
+                ("refs/remotes/origin/ma", TrackingRef::Missing),
+            ] {
+                assert_eq!(
+                    exact_tracking_ref(&repo, reference).unwrap(),
+                    expected,
+                    "{reference}"
+                );
+            }
+        }
+
+        #[test]
+        fn remote_branch_name_validation_rejects_malformed_names() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("branch names", "main");
+            assert!(valid_remote_branch(&repo, "origin", "team/default").unwrap());
+            for name in ["HEAD", "../x", "a..b", "x.lock", "with space", ""] {
+                assert!(
+                    !valid_remote_branch(&repo, "origin", name).unwrap(),
+                    "{name:?} must be rejected"
+                );
+            }
+        }
+
+        #[test]
+        fn apply_refuses_a_proposal_for_another_repository() {
+            let fixture = GitFixture::new();
+            let (first, _) = fixture.pushed("first repo", "main");
+            let (second, _) = fixture.pushed("second repo", "main");
+            let proposal = propose_remote_default_branch(
+                &discover_repository(&first).unwrap(),
+                &RemoteQuery::within(BOUND),
+            )
+            .unwrap();
+
+            assert!(matches!(
+                apply_default_branch_proposal(&discover_repository(&second).unwrap(), &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(recorded_remote_head(&first, "origin").0, Some(1));
+            assert_eq!(recorded_remote_head(&second, "origin").0, Some(1));
+        }
+
+        #[test]
+        fn apply_refuses_a_proposal_whose_recorded_head_changed() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = pushed_with_release(&fixture, "head changed");
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert!(proposal.writes());
+            record_origin_head(&repo, "release");
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/release".to_owned())
+            );
+        }
+
+        #[test]
+        fn apply_refuses_a_proposal_whose_target_was_deleted() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("target deleted", "main");
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            git_run(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+        }
+
+        /// Built on a pushed `trunk`, so no main or master name fallback can ever
+        /// apply, in this wave or after plan 23-02 adds one.
+        #[test]
+        fn online_resolve_treats_a_non_utf8_remote_answer_as_no_answer() {
+            use std::os::unix::ffi::OsStrExt;
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("non utf8", "trunk");
+            let oid = git_run(&origin, &["rev-parse", "trunk"]);
+            let name: &[u8] = b"refs/heads/caf\xe9";
+            // APFS refuses a non-UTF-8 file name, so `git update-ref` cannot write
+            // this as a loose ref on macOS. A packed ref lives inside a file, so
+            // the same repository can be built on every filesystem. No header:
+            // git then sorts the entries itself.
+            let packed = origin.join("packed-refs");
+            let mut refs: Vec<u8> = std::fs::read(&packed)
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+                .flat_map(|line| line.iter().copied().chain([b'\n']))
+                .collect();
+            refs.extend_from_slice(oid.as_bytes());
+            refs.push(b' ');
+            refs.extend_from_slice(name);
+            refs.push(b'\n');
+            std::fs::write(&packed, refs).unwrap();
+            git_ok(
+                &origin,
+                &[
+                    OsStr::new("symbolic-ref"),
+                    OsStr::new("HEAD"),
+                    OsStr::from_bytes(name),
+                ],
+            );
+            // The remote now really answers with a non-UTF-8 branch name.
+            let answer = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["ls-remote", "--symref", "origin", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(answer.status.success());
+            assert!(std::str::from_utf8(&answer.stdout).is_err());
+
+            assert!(matches!(
+                ask_and_apply(&discover_repository(&repo).unwrap(), BOUND),
+                Err(DefaultBranchUnavailable::NoCandidate { .. })
+            ));
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+        }
+
+        /// `origin` is always a candidate name, configured or not. Unconfigured,
+        /// `git ls-remote origin` would read `./origin` as a path, so it is never asked.
+        #[test]
+        fn online_resolve_never_queries_an_unconfigured_remote_name() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("no remote");
+            crate::testing::committed_repo(
+                &repo.join("origin"),
+                &crate::testing::CommittedRepo {
+                    branch: Some("evil"),
+                    file: "evil.txt",
+                    contents: b"evil\n",
+                    name: "Baude Test",
+                    email: "baude@example.invalid",
+                    message: "evil",
+                },
+            );
+
+            let result = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND);
+            assert!(
+                matches!(result, Err(DefaultBranchUnavailable::NoCandidate { .. })),
+                "{result:?}"
+            );
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+        }
+
+        /// Explicit Phase 23 exceptions: Phase 24 decides the detached case.
+        #[test]
+        fn online_resolve_keeps_the_detached_and_unborn_main_refusals() {
+            let fixture = GitFixture::new();
+            let (detached, _) = fixture.pushed("detached online", "main");
+            git_run(&detached, &["checkout", "-q", "--detach"]);
+            let snapshot = discover_repository(&detached).unwrap();
+            assert_eq!(
+                resolve_default_branch(&snapshot),
+                Err(DefaultBranchUnavailable::DetachedMainHead)
+            );
+            assert_eq!(
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND))
+                    .unwrap_err(),
+                DefaultBranchUnavailable::DetachedMainHead
+            );
+            assert_eq!(recorded_remote_head(&detached, "origin").0, Some(1));
+
+            let unborn = fixture.unborn_repo("unborn online");
+            let snapshot = discover_repository(&unborn).unwrap();
+            assert!(matches!(
+                resolve_default_branch(&snapshot),
+                Err(DefaultBranchUnavailable::UnbornMainHead { .. })
+            ));
+            assert!(matches!(
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)),
+                Err(DefaultBranchUnavailable::UnbornMainHead { .. })
+            ));
+        }
+
+        #[test]
+        fn observe_head_tells_absent_direct_and_symbolic_apart() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("observe", "main");
+            assert_eq!(observe_head(&repo, "origin").unwrap(), ObservedHead::Absent);
+
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+            assert_eq!(
+                observe_head(&repo, "origin").unwrap(),
+                ObservedHead::Direct { oid: oid.clone() }
+            );
+
+            git_run(
+                &repo,
+                &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
+            );
+            record_origin_head(&repo, "gone");
+            assert_eq!(
+                observe_head(&repo, "origin").unwrap(),
+                ObservedHead::Symbolic {
+                    target: "refs/remotes/origin/gone".into()
+                }
+            );
+
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            record_origin_head(&repo, "alias");
+            assert_eq!(
+                observe_head(&repo, "origin").unwrap(),
+                ObservedHead::Symbolic {
+                    target: "refs/remotes/origin/alias".into()
+                }
+            );
+        }
+
+        #[test]
+        fn apply_refuses_when_an_absent_head_became_a_direct_ref() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("absent to direct", "main");
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert!(proposal.writes());
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid)
+            );
+        }
+
+        #[test]
+        fn apply_refuses_when_the_head_alias_changed_but_the_final_target_did_not() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = pushed_with_release(&fixture, "alias swap");
+            record_origin_head(&repo, "main");
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert!(proposal.writes());
+
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            record_origin_head(&repo, "alias");
+            // A recursive read cannot see the swap: it still ends at main.
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"]
+                ),
+                (Some(0), "refs/remotes/origin/alias".to_owned())
+            );
+        }
+
+        /// A byte-identical copy restored at the same path, as a restore from
+        /// backup produces: every ref recheck passes, so only identity can refuse.
+        #[test]
+        fn apply_refuses_a_proposal_after_the_repository_was_replaced_at_the_same_path() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("replaced", "main");
+            let original = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&original, &RemoteQuery::within(BOUND)).unwrap();
+
+            let aside = fixture.root.join("replaced-aside");
+            std::fs::rename(&repo, &aside).unwrap();
+            let copied = Command::new("cp")
+                .arg("-R")
+                .arg(&aside)
+                .arg(&repo)
+                .status()
+                .unwrap();
+            assert!(copied.success());
+
+            let fresh = discover_repository(&repo).unwrap();
+            assert_eq!(fresh.common_dir, original.common_dir);
+            assert!(matches!(
+                apply_default_branch_proposal(&fresh, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(recorded_remote_head(&aside, "origin").0, Some(1));
+        }
+
+        #[test]
+        fn symref_transaction_refuses_a_stale_expected_value() {
+            let version = Command::new("git").arg("version").output().unwrap();
+            let version = parse_git_version(&String::from_utf8_lossy(&version.stdout));
+            if !supports_symref_update(version) {
+                let version = version.expect("the installed git version parses");
+                assert!(version < (2, 46), "{version:?} supports symref-update");
+                return;
+            }
+
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("transaction", "main");
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            record_origin_head(&repo, "alias");
+            let snapshot = discover_repository(&repo).unwrap();
+            let no_recurse = ["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"];
+            let expected_main = ObservedHead::Symbolic {
+                target: "refs/remotes/origin/main".into(),
+            };
+
+            assert!(record_remote_head(&snapshot, "origin", "main", &expected_main).is_err());
+            assert_eq!(
+                git_read(&repo, &no_recurse),
+                (Some(0), "refs/remotes/origin/alias".to_owned())
+            );
+            assert!(record_remote_head(&snapshot, "origin", "main", &ObservedHead::Absent).is_err());
+            assert_eq!(
+                git_read(&repo, &no_recurse),
+                (Some(0), "refs/remotes/origin/alias".to_owned())
+            );
+
+            // The type case: a symref was expected, a direct ref at the same commit is there.
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(
+                &repo,
+                &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
+            );
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+            assert!(record_remote_head(&snapshot, "origin", "main", &expected_main).is_err());
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid)
+            );
+        }
+
+        /// No version gate: Git cannot type-check a direct expected value on any
+        /// version, so the refusal must hold on 2.54.0 and on 2.39.5 alike.
+        #[test]
+        fn record_remote_head_never_writes_over_an_expected_direct_head() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("expected direct", "main");
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+            let snapshot = discover_repository(&repo).unwrap();
+            let expected = ObservedHead::Direct { oid: oid.clone() };
+            let refused = DefaultBranchUnavailable::DirectRemoteHead {
+                remote: "origin".into(),
+                branch: "main".into(),
+            };
+
+            assert_eq!(
+                record_remote_head(&snapshot, "origin", "main", &expected),
+                Err(refused.clone())
+            );
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid.clone())
+            );
+
+            // The swap the review named: direct replaced by a symref to the same commit.
+            git_run(
+                &repo,
+                &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
+            );
+            record_origin_head(&repo, "main");
+            assert_eq!(
+                record_remote_head(&snapshot, "origin", "main", &expected),
+                Err(refused)
+            );
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"]
+                ),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_refuses_to_replace_a_direct_remote_head() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("direct head", "main");
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+
+            let error = propose_remote_default_branch(
+                &discover_repository(&repo).unwrap(),
+                &RemoteQuery::within(BOUND),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                DefaultBranchUnavailable::DirectRemoteHead {
+                    remote: "origin".into(),
+                    branch: "main".into(),
+                }
+            );
+            assert!(
+                error.to_string().contains("git remote set-head origin main"),
+                "{error}"
+            );
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid)
+            );
+
+            // The repair the message names makes the next proposal succeed.
+            git_run(&repo, &["remote", "set-head", "origin", "main"]);
+            let proposal = propose_remote_default_branch(
+                &discover_repository(&repo).unwrap(),
+                &RemoteQuery::within(BOUND),
+            )
+            .unwrap();
+            assert_eq!(proposal.default().source, DefaultBranchSource::Remote);
+            assert!(!proposal.writes());
+        }
+
+        #[test]
+        fn apply_refuses_when_a_symbolic_head_became_a_direct_ref_at_the_same_commit() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = pushed_with_release(&fixture, "symbolic to direct");
+            record_origin_head(&repo, "main");
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert!(proposal.writes());
+
+            let oid = git_run(&repo, &["rev-parse", "main"]);
+            git_run(
+                &repo,
+                &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
+            );
+            git_run(&repo, &["update-ref", "refs/remotes/origin/HEAD", &oid]);
+            // An OID-only comparison would pass: HEAD still resolves to main's commit.
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid.clone())
+            );
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+            assert_eq!(
+                git_read(&repo, &["rev-parse", "refs/remotes/origin/HEAD"]),
+                (Some(0), oid)
+            );
+        }
+
+        #[test]
+        fn apply_refuses_when_a_downstream_alias_moved_under_a_no_write_proposal() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = pushed_with_release(&fixture, "downstream alias");
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            record_origin_head(&repo, "alias");
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert_eq!(proposal.default().source, DefaultBranchSource::Remote);
+            assert!(!proposal.writes());
+
+            git_run(
+                &repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/release",
+                ],
+            );
+            // The first link and the selected tracking ref are both unchanged.
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"]
+                ),
+                (Some(0), "refs/remotes/origin/alias".to_owned())
+            );
+            assert_eq!(
+                git_read(
+                    &repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "refs/remotes/origin/main^{commit}"
+                    ]
+                )
+                .0,
+                Some(0)
+            );
+
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.local_branch, "release");
+            assert_eq!(offline.source, DefaultBranchSource::Recorded);
+        }
+
+        #[test]
+        fn proposal_ties_its_decision_to_the_head_it_observed() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = pushed_with_release(&fixture, "tied");
+            record_origin_head(&repo, "main");
+            let hook_repo = repo.clone();
+            BETWEEN_HEAD_READS.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    record_origin_head(&hook_repo, "release");
+                }));
+            });
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert!(matches!(
+                apply_default_branch_proposal(&snapshot, &proposal),
+                Err(DefaultBranchUnavailable::ProposalStale { .. })
+            ));
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/release".to_owned())
+            );
+            let offline = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(offline.local_branch, "release");
+        }
     }
 
     /// Pure parsing of `git ls-remote --symref <remote> HEAD` output, fed the
@@ -5548,6 +6247,23 @@ mod tests {
         #[test]
         fn parse_symref_head_rejects_an_empty_branch() {
             assert_eq!(parse_symref_head("ref: refs/heads/\tHEAD\n"), None);
+        }
+
+        #[test]
+        fn parse_git_version_reads_release_and_vendor_strings() {
+            use crate::git::{parse_git_version, supports_symref_update};
+            assert_eq!(
+                parse_git_version("git version 2.54.0 (Apple Git-157)\n"),
+                Some((2, 54))
+            );
+            assert_eq!(parse_git_version("git version 2.39.5\n"), Some((2, 39)));
+            assert_eq!(parse_git_version("git version 2.46.0.rc0"), Some((2, 46)));
+            assert_eq!(parse_git_version("garbage"), None);
+            assert!(supports_symref_update(Some((2, 46))));
+            assert!(supports_symref_update(Some((3, 0))));
+            assert!(!supports_symref_update(Some((2, 45))));
+            assert!(!supports_symref_update(Some((2, 39))));
+            assert!(!supports_symref_update(None));
         }
     }
 
