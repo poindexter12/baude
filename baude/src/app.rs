@@ -7321,7 +7321,9 @@ impl App {
     /// repository must be free to reserve, and its saved main worktree must
     /// still hold the same directory object. Only then is the proposal
     /// applied (review 23-04 and 23-06: revalidate identity and request
-    /// ownership, then apply).
+    /// ownership, then apply). A proposal Git then refuses to apply is
+    /// handled as a refusal the remote gave, so the default checkout is
+    /// still checked again (review 23 WR-01, iteration 3).
     ///
     /// The one `reserve()` guard taken here is held to the end of the
     /// function, and nothing called while it is held may request a second
@@ -7390,18 +7392,15 @@ impl App {
                     && checkout.role == CheckoutRole::PrimaryDefault
             })
             .map(|checkout| checkout.key);
+        // A proposal Git refuses to apply, for example over a stale
+        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
+        // the same arm: the default checkout is checked again and a
+        // removed-primary repository is cleared whatever the remote or the
+        // local write answered (review 23 WR-01, iteration 3).
+        let result =
+            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
         match result {
-            Ok(proposal) => {
-                let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
-                    Ok(default) => default,
-                    Err(error) => {
-                        self.set_message(format!(
-                            "{name}: {}; press r to ask again",
-                            error.public_message()
-                        ));
-                        return;
-                    }
-                };
+            Ok(default) => {
                 let summary = format!("{name}: {}", default.summary());
                 let Some(existing) = primary else {
                     // No default row. A default checkout the user removed
@@ -7411,8 +7410,9 @@ impl App {
                     if let Some(removed) =
                         suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
                     {
-                        // No default row means no checkout to be
-                        // unavailable, whatever cause is saved.
+                        // With no default row, a refresh resets the
+                        // repository's health to Available, as admission
+                        // does (review 23 IN-09).
                         if let Err(save) = self.clear_removed_primary_health(repository) {
                             self.set_message(format!("{summary}; {save}"));
                             return;
@@ -7459,7 +7459,8 @@ impl App {
                     // The refusal changes nothing in Git, but the default
                     // checkout is checked again all the same, so `r` on an
                     // unavailable parent is its retry whatever the remote
-                    // answers (review 23 WR-04).
+                    // answers (review 23 WR-04), and whether or not Git
+                    // could record the answer (review 23 WR-01, iteration 3).
                     self.recheck_refreshed_primary(
                         repository,
                         existing,
@@ -7496,7 +7497,10 @@ impl App {
                     return;
                 }
                 // No default row: the refusal is the repository's state, as
-                // on add, saved with the checked convention.
+                // on add, saved with the checked convention. A refusal from
+                // the local apply, such as a held `HEAD.lock`, is saved the
+                // same way: the repository is already refused, and the
+                // newest cause is the one the user has to fix.
                 let before = self.repository_state.clone();
                 if let Some(saved) = self
                     .repository_state
@@ -7577,14 +7581,16 @@ impl App {
     }
 
     /// Make a repository whose default checkout the user removed with `D`
-    /// Available, whatever cause it holds, and save that. With no default
-    /// row there is no checkout to be unavailable. The cause is either a
-    /// default-branch refusal saved before review 23 CR-01 stopped writing
-    /// one, or a reconcile cause such as `Missing` from the removed
-    /// checkout, which removal leaves behind. Admission sets a repository
-    /// Available before it decides anything else, whatever cause it held,
-    /// and a refresh now repairs as much (review 23 WR-02). Nothing is
-    /// saved when it is already Available.
+    /// Available, whatever cause it holds, and save that. A repository's
+    /// health is the last observation admission, reopen or refresh wrote:
+    /// an old default-branch refusal, a reconcile cause such as `Missing`
+    /// that the removed checkout left behind, or a cause from reopening a
+    /// sibling checkout, since reopen writes the repository's health from
+    /// whichever checkout it opens. With no default row, a refresh resets it
+    /// to Available, as admission and a successful reopen do whatever the
+    /// prior cause (review 23 WR-02 and IN-09). A sibling's own protection
+    /// stays on that sibling's row. Nothing is saved when the repository is
+    /// already Available.
     fn clear_removed_primary_health(
         &mut self,
         repository: RepositoryKey,
@@ -15903,6 +15909,189 @@ mod tests {
         );
         assert_eq!(saved_after, Some(RepositoryHealth::Available));
         assert_eq!(recorded, None, "the refusal recorded nothing");
+    }
+
+    /// Leave a stale `refs/remotes/origin/HEAD.lock` in `repo`'s Git
+    /// directory, as a git that crashed mid-write does, so every write of
+    /// `origin/HEAD` fails until it is deleted. Returns the lock's path.
+    fn plant_stale_origin_head_lock(repo: &Path) -> PathBuf {
+        let lock = common_dir_of(repo).join("refs/remotes/origin/HEAD.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        lock
+    }
+
+    /// Review 23 WR-01, iteration 3: when Git refuses to record the
+    /// remote's answer, here over a stale `HEAD.lock`, `r` still checks the
+    /// default checkout again, so it stays the retry Enter's refusal names.
+    /// The managed default checkout's folder is moved away, and `r` saves
+    /// the repository `Missing`. The user moves it back. The remote's
+    /// default has meanwhile moved to a fetched `release`, so this refresh
+    /// has a HEAD to record and the lock fails that write. The repository
+    /// is Available again, in memory and on disk, the message names the
+    /// lock, and nothing was recorded.
+    #[test]
+    fn refresh_default_rechecks_the_default_checkout_when_recording_fails() {
+        let fixture = admission_repo_cloned("refresh-record-fails-recheck");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root, key, primary_path) = managed_primary_app(&fixture);
+        let aside = primary_path.with_file_name("moved-aside");
+        std::fs::rename(&primary_path, &aside).unwrap();
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let health_while_moved = repository_health(&app, key);
+        let saved_while_moved = saved_health_at(&state_root, key);
+        std::fs::rename(&aside, &primary_path).unwrap();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let lock = plant_stale_origin_head_lock(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir_of(&clone));
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        assert_eq!(
+            health_while_moved,
+            Some(RepositoryHealth::Unavailable(UnavailableCause::Missing)),
+            "the first r saw the moved folder"
+        );
+        assert_eq!(
+            saved_while_moved,
+            Some(RepositoryHealth::Unavailable(UnavailableCause::Missing))
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")),
+            "the refresh names the held lock: {message:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "the restored checkout was checked again; message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert!(primary_after.is_some(), "the default row stays");
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the held lock let nothing be recorded"
+        );
+    }
+
+    /// Review 23 WR-01, iteration 3, removed primary: the repository whose
+    /// default checkout `D` removed holds the `Missing` that checkout left.
+    /// The remote's default moved to a fetched `release` and a stale
+    /// `HEAD.lock` fails the write. `r` still clears the cause, in memory
+    /// and on disk, shows the lock, and keeps the removed default removed.
+    #[test]
+    fn refresh_default_clears_a_removed_primary_repository_when_recording_fails() {
+        let fixture = admission_repo_cloned("refresh-removed-record-fails");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key, left) = removed_primary_with_a_reconcile_cause(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let lock = plant_stale_origin_head_lock(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        assert!(
+            matches!(left, Some(RepositoryHealth::Unavailable(_))),
+            "D left the reconcile cause behind: {left:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")),
+            "the refresh names the held lock: {message:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the held lock let nothing be recorded"
+        );
+    }
+
+    /// Review 23 WR-01, iteration 3, failed add: the user repaired the
+    /// remote, but a stale `HEAD.lock` fails recording the default it now
+    /// names. The repository was already refused, so the lock becomes its
+    /// saved cause, the message names the repair on the repository row,
+    /// and no default row is derived. Once the lock is gone, the next `r`
+    /// derives the default row.
+    #[test]
+    fn refresh_default_saves_a_recording_failure_on_a_failed_add() {
+        let fixture = admission_repo("refresh-failed-add-record-fails");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let lock = plant_stale_origin_head_lock(&repo);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_locked = repository_health(&app, key);
+        let saved_locked = saved_health_at(&state_root, key);
+        let primary_locked = primary_key_of(&app, &common_dir_of(&repo));
+        let recorded_locked = recorded_origin_head(&repo);
+
+        std::fs::remove_file(&lock).unwrap();
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let primary_after = primary_key_of(&app, &common_dir_of(&repo));
+        kill_all_and_reap(&mut app);
+
+        let names_lock = |health: &Option<RepositoryHealth>| {
+            matches!(
+                health,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(cause)))
+                    if cause.contains("refs/remotes/origin/HEAD.lock exists")
+            )
+        };
+        assert!(
+            names_lock(&health_locked),
+            "the lock is the repository's cause: {health_locked:?}; message: {message:?}"
+        );
+        assert!(names_lock(&saved_locked), "saved: {saved_locked:?}");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {message:?}"
+        );
+        assert_eq!(primary_locked, None, "no default row while the lock holds");
+        assert_eq!(recorded_locked, None, "nothing was recorded");
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {retry_message:?}"
+        );
+        assert!(
+            primary_after.is_some(),
+            "with the lock gone, r derives the default row; message: {retry_message:?}"
+        );
     }
 
     /// DEFR-04 through refresh: with nothing repaired, r refuses again with
