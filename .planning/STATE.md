@@ -5,16 +5,16 @@ milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
 status: executing
-stopped_at: v3.0 roadmap created (phases 23-26)
-last_updated: "2026-11-30T16:25:27.961Z"
+stopped_at: Completed 23-01-PLAN.md
+last_updated: "2026-11-30T18:20:18.544Z"
 last_activity: 2026-11-30
-last_activity_desc: v3.0 roadmap created, phases 23-26, 15/15 requirements mapped
-state_head: be3260ed2297dc18a9c029a5c0b4c8cf6556a7ab
+last_activity_desc: Phase 23 execution started
+state_head: 46c130f506c47c5158af36606dbcbcfb72ad2e21
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 0
+  completed_plans: 1
   percent: 0
 ---
 
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** You can see at a glance which of your many coding-agent sessions needs you next and act on it from the terminal or phone.
-**Current focus:** Phase 23, Remote-Authoritative Default Branch (v3.0 Default Branch Fidelity, phases 23-26)
+**Current focus:** Phase 23 — Remote-Authoritative Default Branch
 
 ## Current Position
 
-Phase: 23 (Remote-Authoritative Default Branch) — READY TO EXECUTE
-Plan: Not started
+Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
+Plan: 2 of 7
 Status: Ready to execute
-Last activity: 2026-11-30 — v3.0 roadmap created, phases 23-26, 15/15 requirements mapped
+Last activity: 2026-11-30 — Phase 23 execution started
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -133,6 +133,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 21 P08 | 96min | 3 tasks | 1 files |
 | Phase 21 P06 | 22h commit span, active time not measured | 3 tasks | 3 files |
 | Phase 21 P11 | 3h | 3 tasks | 1 files |
+| Phase 23 P01 | 24min | 3 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -327,6 +328,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 21]: 21-06: removal error text has key tokens replaced by row labels at draw time only; the stored error keeps the daemon's text
 - [Phase 21]: 21-11: node pass floor is 69, the sum of 29 from 21-07 and 40 from 21-05
 - [Phase 21]: 21-11: live checkpoint recorded as verified on the owner's sign-off alone, with no per-step results
+- [Phase 23]: Online default-branch resolve is propose then apply: the ls-remote answer never writes; apply rechecks repository identity (common dir plus device and inode), the immediate remote HEAD, the relied-on resolved target and the exact tracking ref
+- [Phase 23]: A direct refs/remotes/<remote>/HEAD is never written over on any git version; DirectRemoteHead names git remote set-head <remote> <branch>
+- [Phase 23]: git_probe is built on scoped_git, so every default-branch lookup, the ls-remote query and the HEAD write ignore inherited GIT_DIR and related overrides
 
 ### Pending Todos
 
@@ -432,8 +436,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T14:23:37.000Z
-Stopped at: v3.0 roadmap created (phases 23-26)
+Last session: 2026-11-30T18:20:18.491Z
+Stopped at: Completed 23-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

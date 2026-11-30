@@ -221,3 +221,9 @@ None. No external service configuration is required.
 ---
 *Phase: 23-remote-authoritative-default-branch*
 *Completed: 2026-11-30*
+
+## Self-Check: PASSED
+
+- Commits found on this branch: 967804d, 48642b3, ce49015, 2e5dd52, 72dbe71, 898743c, 46c130f
+- Files found: baude-core/src/git.rs, 23-01-SUMMARY.md
+- evaluation-scope resolved the plan commits on this branch
