@@ -795,6 +795,13 @@ pub struct DefaultBranch {
     pub source: DefaultBranchSource,
 }
 
+impl DefaultBranch {
+    /// One user-facing sentence saying where this default came from.
+    pub fn summary(&self) -> String {
+        String::new()
+    }
+}
+
 /// One online resolve's deadline, computed once at construction.
 // Plan 23-03 makes the online entry points `pub` once `query_remote_head`
 // enforces this deadline (review 23-01 suggestion).
@@ -889,6 +896,12 @@ pub enum DefaultBranchUnavailable {
     ProposalStale {
         reason: &'static str,
     },
+    /// The remote names a default branch with no exact local tracking ref that
+    /// peels to a commit, and no verified HEAD is recorded to keep instead.
+    UnfetchedRemoteDefault {
+        remote: String,
+        branch: String,
+    },
 }
 
 impl fmt::Display for DefaultBranchUnavailable {
@@ -931,6 +944,10 @@ impl fmt::Display for DefaultBranchUnavailable {
             Self::ProposalStale { reason } => write!(
                 f,
                 "repository metadata changed while the remote was being asked: {reason}; nothing was recorded"
+            ),
+            Self::UnfetchedRemoteDefault { remote, branch } => write!(
+                f,
+                "remote {remote} names {branch} as its default branch, but refs/remotes/{remote}/{branch} is not fetched or does not point at a commit; run `git fetch {remote}`, then refresh"
             ),
         }
     }
@@ -5080,6 +5097,335 @@ mod tests {
                 git_read(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
                 (Some(0), "refs/remotes/origin/main".to_owned())
             );
+        }
+
+        const BOUND: Duration = Duration::from_secs(8);
+
+        /// `git fetch <remote>` that never writes `refs/remotes/<remote>/HEAD`:
+        /// git 2.48 and later create it on a plain fetch when it is missing,
+        /// git 2.39 in the Linux gate does not, and the fixture must mean the
+        /// same on both.
+        fn fetch(repo: &Path, remote: &str) {
+            let follow = format!("remote.{remote}.followRemoteHEAD=never");
+            git_run(repo, &["-c", &follow, "fetch", "-q", remote]);
+        }
+
+        /// A pushed repo on main with `release` pushed too, so both are fetched.
+        fn pushed_with_release(fixture: &GitFixture, name: &str) -> (PathBuf, PathBuf) {
+            let (repo, origin) = fixture.pushed(name, "main");
+            git_run(&repo, &["switch", "-q", "-c", "release"]);
+            git_run(&repo, &["push", "-q", "-u", "origin", "release"]);
+            git_run(&repo, &["switch", "-q", "main"]);
+            (repo, origin)
+        }
+
+        /// A pushed repo whose bare origin's HEAD names `moved`, which the
+        /// repository under test has never fetched.
+        fn pushed_with_unfetched_origin_head(
+            fixture: &GitFixture,
+            name: &str,
+        ) -> (PathBuf, PathBuf) {
+            let (repo, origin) = fixture.pushed(name, "main");
+            git_run(&origin, &["branch", "moved", "main"]);
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+            (repo, origin)
+        }
+
+        fn record_origin_head(repo: &Path, branch: &str) {
+            let target = format!("refs/remotes/origin/{branch}");
+            git_run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD", &target]);
+        }
+
+        #[test]
+        fn online_resolve_corrects_a_recorded_head_the_remote_disagrees_with() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = pushed_with_release(&fixture, "correct");
+            record_origin_head(&repo, "main");
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            assert_eq!(proposal.default().local_branch, "release");
+            assert_eq!(
+                proposal.default().source,
+                DefaultBranchSource::Corrected {
+                    from: "refs/remotes/origin/main".into()
+                }
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned()),
+                "a proposal writes nothing"
+            );
+
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/release".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_corrects_a_dangling_recorded_head_from_the_remote_answer() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("dangling corrected", "main");
+            record_origin_head(&repo, "gone");
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::Corrected {
+                    from: "refs/remotes/origin/gone".into()
+                }
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_refuses_an_unfetched_remote_default_without_a_recorded_head() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = pushed_with_unfetched_origin_head(&fixture, "unfetched");
+
+            let error = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap_err();
+            assert_eq!(
+                error,
+                DefaultBranchUnavailable::UnfetchedRemoteDefault {
+                    remote: "origin".into(),
+                    branch: "moved".into(),
+                }
+            );
+            assert!(error.to_string().contains("git fetch origin"), "{error}");
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+        }
+
+        #[test]
+        fn online_resolve_keeps_a_recorded_head_when_the_remote_names_an_unfetched_branch() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = pushed_with_unfetched_origin_head(&fixture, "unfetched kept");
+            record_origin_head(&repo, "main");
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::RemoteMovedUnfetched {
+                    branch: "moved".into()
+                }
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_reads_only_the_head_line_of_a_non_bare_remote() {
+            let fixture = GitFixture::new();
+            let upstream = fixture.repo("non-bare upstream");
+            // The upstream itself records origin/HEAD -> trunk, so ls-remote
+            // prints a second `ref:` line for refs/remotes/origin/HEAD.
+            fixture.remote_head(&upstream, "origin", "trunk");
+            let local = fixture.repo("non-bare local");
+            git_run(
+                &local,
+                &["remote", "add", "origin", upstream.to_str().unwrap()],
+            );
+            fetch(&local, "origin");
+
+            let default = ask_and_apply(&discover_repository(&local).unwrap(), BOUND).unwrap();
+            assert_eq!(default.local_branch, "topic");
+            assert_eq!(
+                recorded_remote_head(&local, "origin"),
+                (Some(0), "refs/remotes/origin/topic".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_preserves_a_slash_branch_from_the_remote() {
+            let fixture = GitFixture::new();
+            let (repo, origin) = fixture.pushed("slash", "main");
+            git_run(&repo, &["switch", "-q", "-c", "team/default"]);
+            git_run(&repo, &["push", "-q", "-u", "origin", "team/default"]);
+            git_run(&repo, &["switch", "-q", "main"]);
+            git_run(&origin, &["symbolic-ref", "HEAD", "refs/heads/team/default"]);
+            fetch(&repo, "origin");
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.local_branch, "team/default");
+            assert_eq!(default.remote_ref, "refs/remotes/origin/team/default");
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/team/default".to_owned())
+            );
+        }
+
+        #[test]
+        fn online_resolve_asks_the_main_upstream_remote_before_origin() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("two remotes", "main");
+            let upstream = fixture.root.join("two remotes-upstream.git");
+            git_run(
+                &fixture.root,
+                &["init", "--bare", "-q", "-b", "trunk", upstream.to_str().unwrap()],
+            );
+            git_run(
+                &repo,
+                &["remote", "add", "upstream", upstream.to_str().unwrap()],
+            );
+            git_run(&repo, &["push", "-q", "upstream", "main:trunk"]);
+            fetch(&repo, "upstream");
+            fetch(&repo, "origin");
+            git_run(&repo, &["config", "branch.main.remote", "upstream"]);
+            git_run(&repo, &["config", "branch.main.merge", "refs/heads/trunk"]);
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.remote, "upstream");
+            assert_eq!(default.local_branch, "trunk");
+            assert_eq!(
+                recorded_remote_head(&repo, "upstream"),
+                (Some(0), "refs/remotes/upstream/trunk".to_owned())
+            );
+            assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+        }
+
+        #[test]
+        fn online_resolve_stops_at_the_first_remote_that_decides() {
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("first decides", "main");
+            // A verified recorded HEAD for a remote whose URL does not exist.
+            fixture.remote_head(&repo, "upstream", "trunk");
+            git_run(&repo, &["config", "branch.main.remote", "upstream"]);
+            git_run(&repo, &["config", "branch.main.merge", "refs/heads/trunk"]);
+
+            let default = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND).unwrap();
+            assert_eq!(default.remote, "upstream");
+            assert_eq!(default.local_branch, "trunk");
+            assert!(
+                matches!(
+                    default.source,
+                    DefaultBranchSource::KeptRecorded {
+                        silence: RemoteSilence::Unreachable { .. }
+                    }
+                ),
+                "{:?}",
+                default.source
+            );
+            assert_eq!(
+                recorded_remote_head(&repo, "origin").0,
+                Some(1),
+                "origin is never asked once upstream decides"
+            );
+        }
+
+        #[test]
+        fn default_branch_summary_names_each_source() {
+            let with = |source: DefaultBranchSource| DefaultBranch {
+                remote: "origin".into(),
+                remote_ref: "refs/remotes/origin/main".into(),
+                local_branch: "main".into(),
+                local_ref: "refs/heads/main".into(),
+                source,
+            };
+            let secret = || RemoteSilence::Unreachable {
+                detail: "fatal: secret-token".into(),
+            };
+            let sources = [
+                DefaultBranchSource::Recorded,
+                DefaultBranchSource::Remote,
+                DefaultBranchSource::Corrected {
+                    from: "refs/remotes/origin/release".into(),
+                },
+                DefaultBranchSource::KeptRecorded { silence: secret() },
+                DefaultBranchSource::RemoteMovedUnfetched {
+                    branch: "moved".into(),
+                },
+                DefaultBranchSource::NameFallback {
+                    silence: secret(),
+                    recorded: true,
+                },
+            ];
+            let summaries: Vec<String> = sources
+                .into_iter()
+                .map(|source| with(source).summary())
+                .collect();
+            for summary in &summaries {
+                assert!(!summary.is_empty());
+                assert!(summary.contains("origin"), "{summary}");
+                assert!(!summary.contains("secret-token"), "{summary}");
+            }
+            let distinct: std::collections::HashSet<&String> = summaries.iter().collect();
+            assert_eq!(distinct.len(), summaries.len(), "{summaries:#?}");
+            assert!(summaries[2].contains("release"), "{}", summaries[2]);
+            assert!(
+                summaries[4].contains("git fetch origin"),
+                "{}",
+                summaries[4]
+            );
+        }
+
+        #[test]
+        fn online_resolve_does_not_record_a_remote_default_whose_tracking_ref_is_not_a_commit() {
+            let fixture = GitFixture::new();
+            for (name, recorded) in [("tree ref", false), ("tree ref kept", true)] {
+                let (repo, _origin) = pushed_with_unfetched_origin_head(&fixture, name);
+                let tree = git_run(&repo, &["rev-parse", "main^{tree}"]);
+                git_run(&repo, &["update-ref", "refs/remotes/origin/moved", &tree]);
+                // The exact tracking ref exists but does not peel to a commit.
+                assert_eq!(
+                    git_read(
+                        &repo,
+                        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin/moved"]
+                    )
+                    .1,
+                    "refs/remotes/origin/moved"
+                );
+                assert_eq!(
+                    git_read(
+                        &repo,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            "refs/remotes/origin/moved^{commit}"
+                        ]
+                    )
+                    .0,
+                    Some(1)
+                );
+                if recorded {
+                    record_origin_head(&repo, "main");
+                }
+
+                let result = ask_and_apply(&discover_repository(&repo).unwrap(), BOUND);
+                if recorded {
+                    let default = result.unwrap();
+                    assert_eq!(default.local_branch, "main");
+                    assert_eq!(
+                        default.source,
+                        DefaultBranchSource::RemoteMovedUnfetched {
+                            branch: "moved".into()
+                        }
+                    );
+                    assert_eq!(
+                        recorded_remote_head(&repo, "origin"),
+                        (Some(0), "refs/remotes/origin/main".to_owned())
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        DefaultBranchUnavailable::UnfetchedRemoteDefault {
+                            remote: "origin".into(),
+                            branch: "moved".into(),
+                        }
+                    );
+                    assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
+                }
+            }
         }
     }
 
