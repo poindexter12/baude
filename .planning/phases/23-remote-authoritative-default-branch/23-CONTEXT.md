@@ -23,6 +23,13 @@ baude takes a repository's default branch from its remote, in a fixed order: a r
 ### Remote names a branch not fetched locally
 - Refuse with a fetch hint: when the remote's HEAD names a branch with no local `refs/remotes/<remote>/<branch>`, adding the repository fails with a message naming `git fetch <remote>`. baude does not guess and does not fetch. This keeps the v2.0 rule that opening never fetches.
 
+### Settled after research (2026-11-30)
+- Asking the remote (on add and on refresh) runs in the background, not on the UI thread: the row shows that it is resolving and updates when the answer arrives, so a pending 1Password approval or slow remote never freezes the TUI.
+- On refresh, when the remote names a branch that is not fetched locally while a verified recorded HEAD exists, keep the recorded HEAD unchanged and warn that the remote moved to that branch and to run `git fetch <remote>` then refresh. On add with no recorded HEAD, the CONTEXT refusal with the fetch hint still applies.
+- The offline resolver (startup restore, launch-directory admission, branch activation) uses recorded HEAD, then `<remote>/main`, then `<remote>/master`, and writes nothing; only the online add and refresh paths contact the remote and record.
+- "Add" means a repository not yet in state reached through the Open or CloneCompletion routes; launch-directory admission stays offline even for a new repository.
+- The refresh is `r` on a repository parent row (no new key); the daemon gets `POST /repositories/{key}/refresh-default`. The remote TUI client binding is deferred.
+
 ### Decided autonomously
 - [Remote query] Q: "Which remote is asked?" → Selected: "Keep today's order: the main branch's upstream remote, then origin" — unchanged existing logic in one function
 - [Remote query] Q: "How is the time bound enforced?" → Selected: "Standard library only: spawn git ls-remote, poll try_wait, kill after a fixed bound of about 8 seconds, with GIT_TERMINAL_PROMPT=0 and stdin null; no new dependency" — one private helper and a constant
