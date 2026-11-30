@@ -77,6 +77,12 @@ fn local_admission_route(_route: LocalAdmissionRoute, remote_configured: bool) -
     !remote_configured
 }
 
+/// The message for an admission refused because no default branch resolves.
+/// Plan 23-06 changes only the suffix, which names the repair.
+fn default_unavailable_message(error: &git::DefaultBranchUnavailable) -> String {
+    format!("default checkout unavailable: {error}; repair local remote HEAD metadata and reopen")
+}
+
 /// A repository's name as rows and messages show it: its main worktree's
 /// folder name.
 fn repository_display_name(main_worktree: &Path) -> String {
@@ -834,6 +840,10 @@ pub struct App {
     /// The bound one online resolve may spend asking remotes. Production
     /// keeps `git::REMOTE_QUERY_BOUND`; tests shorten it.
     pub(crate) remote_query_bound: std::time::Duration,
+    /// Repositories an add left in state this run, refused or derived. They
+    /// stay in the folder context for the rest of the run, so a childless
+    /// refused parent, the repair target, is never scoped out (T-23-33).
+    pinned_in_context: std::collections::HashSet<RepositoryKey>,
     /// macOS banner state machine (waiting/permission/finished/exited).
     desktop_notifier: DesktopNotifier,
     /// Resolved once at startup: BAUDE_NOTIFY env, then config
@@ -1143,6 +1153,7 @@ impl App {
             pending_clones: Vec::new(),
             pending_default_resolutions: Vec::new(),
             remote_query_bound: git::REMOTE_QUERY_BOUND,
+            pinned_in_context: std::collections::HashSet::new(),
             desktop_notifier: DesktopNotifier::default(),
             desktop_notify_enabled,
             repository_state: RepositoryState::default(),
@@ -1969,7 +1980,16 @@ impl App {
                 ids.insert(LocalRowId::Standalone(standalone.key));
             }
         }
-        (!ids.is_empty()).then_some(ids)
+        // Fail open exactly as before: pins never turn scoping on by
+        // themselves; they only keep added repositories inside a context
+        // that some breadcrumb already populated.
+        if ids.is_empty() {
+            return None;
+        }
+        for key in &self.pinned_in_context {
+            ids.insert(LocalRowId::Repository(*key));
+        }
+        Some(ids)
     }
 
     /// The context filter as the sidebar applies it: absent while `f` reveals
@@ -2588,6 +2608,56 @@ impl App {
         self.admit_with(snapshot, DefaultChoice::Offline)
     }
 
+    /// The repository row for `snapshot`'s common dir, pushed with health
+    /// Available when the repository is not yet in state. Returns its key and
+    /// whether it was added just now.
+    fn ensure_repository_row(
+        &mut self,
+        snapshot: &git::RepositorySnapshot,
+    ) -> Result<(RepositoryKey, bool)> {
+        let common = PersistedPath::from_path(&snapshot.common_dir);
+        if let Some(key) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.key)
+        {
+            return Ok((key, false));
+        }
+        let key = self.repository_state.allocate_repository_key()?;
+        let first_seen_order = self.repository_state.allocate_first_seen_order()?;
+        self.repository_state.repositories.push(SavedRepository {
+            key,
+            observed_common_dir: common,
+            observed_main_worktree: PersistedPath::from_path(&snapshot.main_worktree),
+            first_seen_order,
+            health: RepositoryHealth::Available,
+            physical_key: key.get().to_string(),
+        });
+        Ok((key, true))
+    }
+
+    /// Admission is the reconciliation seam: resolve origin once and retain
+    /// only its browser-addressable identity for gesture-time hints.
+    fn cache_repository_origin(&mut self, key: RepositoryKey, snapshot: &git::RepositorySnapshot) {
+        match git::origin_target(&snapshot.main_worktree) {
+            Some(target) => {
+                self.repository_origins.insert(
+                    key,
+                    RepositoryOrigin {
+                        host: target.host,
+                        owner: target.owner,
+                        repo: target.repo,
+                    },
+                );
+            }
+            None => {
+                self.repository_origins.remove(&key);
+            }
+        }
+    }
+
     /// Admit an already discovered, already validated `snapshot` and derive
     /// its default row from `default`. It never discovers again: the online
     /// add passes the snapshot that passed its identity check (review 23-04).
@@ -2598,41 +2668,9 @@ impl App {
         snapshot: git::RepositorySnapshot,
         default: DefaultChoice,
     ) -> Result<Option<u64>> {
-        // Admission is the reconciliation seam: resolve origin once here and
-        // retain only its browser-addressable identity for gesture-time hints.
-        let origin = git::origin_target(&snapshot.main_worktree).map(|target| RepositoryOrigin {
-            host: target.host,
-            owner: target.owner,
-            repo: target.repo,
-        });
         let common = PersistedPath::from_path(&snapshot.common_dir);
-        let repository_key = match self
-            .repository_state
-            .repositories
-            .iter()
-            .find(|repository| repository.observed_common_dir == common)
-            .map(|repository| repository.key)
-        {
-            Some(key) => key,
-            None => {
-                let key = self.repository_state.allocate_repository_key()?;
-                let first_seen_order = self.repository_state.allocate_first_seen_order()?;
-                self.repository_state.repositories.push(SavedRepository {
-                    key,
-                    observed_common_dir: common.clone(),
-                    observed_main_worktree: PersistedPath::from_path(&snapshot.main_worktree),
-                    first_seen_order,
-                    health: RepositoryHealth::Available,
-                    physical_key: key.get().to_string(),
-                });
-                key
-            }
-        };
-        if let Some(origin) = origin {
-            self.repository_origins.insert(repository_key, origin);
-        } else {
-            self.repository_origins.remove(&repository_key);
-        }
+        let (repository_key, _) = self.ensure_repository_row(&snapshot)?;
+        self.cache_repository_origin(repository_key, &snapshot);
         if let Some(repository) = self
             .repository_state
             .repositories
@@ -2661,9 +2699,7 @@ impl App {
                         RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
                 }
                 self.save_durable()?;
-                self.set_message(format!(
-                    "default checkout unavailable: {error}; repair local remote HEAD metadata and reopen"
-                ));
+                self.set_message(default_unavailable_message(&error));
                 return Ok(None);
             }
         };
@@ -6904,6 +6940,7 @@ impl App {
             ));
             return;
         }
+        let common = PersistedPath::from_path(&fresh.common_dir);
         let admitted = match result {
             Ok(proposal) => {
                 let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
@@ -6918,10 +6955,20 @@ impl App {
                 self.admit_with(fresh, DefaultChoice::Resolved(default))
             }
             Err(error) => {
-                self.set_message(format!("{name}: {error}; press n to add it again"));
+                self.refuse_add(&path, &fresh, &name, &error);
                 return;
             }
         };
+        // Pin the repository this add left into the folder context, so the
+        // sidebar keeps showing what the user just added (T-23-33).
+        if let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+        {
+            self.pinned_in_context.insert(repository.key);
+        }
         match admitted {
             Ok(Some(runtime)) => {
                 if prev_focus == Focus::Sidebar {
@@ -6936,6 +6983,57 @@ impl App {
             self.selected_id = prev_sel;
             self.focus = prev_focus;
         }
+    }
+
+    /// The error arm of an online add, after `complete_add`'s identity and
+    /// persistence prelude: the refused add is a complete durable state, an
+    /// unavailable repository parent the user repairs, saved with the checked
+    /// convention (clone before, roll back when the replacement was not
+    /// committed). The explicit add's lift runs first, as admission's own
+    /// refusal always lifted before it refused.
+    fn refuse_add(
+        &mut self,
+        path: &Path,
+        fresh: &git::RepositorySnapshot,
+        name: &str,
+        error: &git::DefaultBranchUnavailable,
+    ) {
+        self.lift_suppression(path);
+        let before = self.repository_state.clone();
+        let key = match self.ensure_repository_row(fresh) {
+            Ok((key, true)) => key,
+            Ok((_, false)) => {
+                // Unreachable while the add was pending (a second open says
+                // "still asking"), but never mark a repository admitted by
+                // another route unavailable on this answer.
+                self.set_message(format!("{name}: {error}"));
+                return;
+            }
+            Err(allocation) => {
+                self.set_message(format!("repository admission failed: {allocation}"));
+                return;
+            }
+        };
+        if let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|repository| repository.key == key)
+        {
+            repository.health =
+                RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+        }
+        if let Err(save) = self.save_durable_status() {
+            self.persistence_dirty = true;
+            if !save.replacement_committed() {
+                self.repository_state = before;
+            }
+            self.set_message(format!("state not saved: {save}"));
+            return;
+        }
+        self.cache_repository_origin(key, fresh);
+        self.pinned_in_context.insert(key);
+        self.set_message(default_unavailable_message(error));
     }
 
     /// Cancel every pending remote query, then join its worker. Each worker
@@ -9721,11 +9819,13 @@ mod tests {
         );
     }
 
-    // Both provisioning shapes are covered at admission level: `admission_repo` is the
-    // pushed shape, so every admission test exercises it, and `admit_repository_admits_
-    // cloned_shape` covers the cloned one. The resolve order, including the main/master
-    // name fallback and the refusal to take a checkout's or linked worktree's branch as
-    // the default, is pinned in baude-core::git::tests::default_branch.
+    // The pushed and cloned shapes are both covered at admission level: `admission_repo`
+    // is the pushed shape, so every admission test exercises it, and
+    // `admit_repository_admits_cloned_shape` covers the cloned one. The online add is
+    // pinned by the `online_add_*`, `pending_add_*`, `quitting_mid_add_*` and
+    // `stale_add_*` tests here. Resolution order and non-adoption, the refusal to take a
+    // checkout's or linked worktree's branch as the default, are pinned in
+    // baude-core::git::tests::default_branch and remote_query.
 
     /// The leading `AdmissionRepo` is the fixture's redirect owner. Destructure
     /// it into a NAMED binding (`_fixture` is fine, a bare `_` is not): binding
@@ -12948,21 +13048,30 @@ mod tests {
     /// T-23-09: the add returns at once with a silent remote, the sidebar
     /// shows a transient `resolving…` line, also with folder scoping on, and
     /// the answer lands through origin/main within one bound.
+    ///
+    /// "At once" is measured against the query's own bound, not a wall-clock
+    /// figure: the double never answers, so an open that waited for the
+    /// remote would take at least `BOUND`, while an open that only discovers
+    /// the repository and starts a worker takes local git time. On a loaded
+    /// host that local time alone exceeded 500 ms in the full suite, so a
+    /// fixed 500 ms limit measured the host, not the add.
     #[test]
     fn pending_add_shows_a_resolving_line_and_keeps_the_tui_responsive() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
         let fixture = admission_repo("pending-line");
         let repo = fixture.path().to_path_buf();
         let kept = pushed_sibling(&fixture, "kept-sibling");
         let hidden = pushed_sibling(&fixture, "hidden-sibling");
         let double = hang_double(&fixture, &repo);
         let (mut app, _state_root) = online_add_app(&fixture);
-        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        app.remote_query_bound = BOUND;
         scope_to(&mut app, &kept, &hidden);
         let common_dir = common_dir_of(&repo);
 
         let started = std::time::Instant::now();
         app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
         let open_took = started.elapsed();
+        let pending_after_open = app.default_add_pending(&common_dir);
         let frame = render_frame(&app, 60, 12);
         let resolving_line = frame
             .iter()
@@ -12984,8 +13093,9 @@ mod tests {
         kill_all_and_reap(&mut app);
 
         assert!(
-            open_took < std::time::Duration::from_millis(500),
-            "open returned in {open_took:?}, not at once"
+            open_took < BOUND && pending_after_open,
+            "open returned in {open_took:?} with the add pending: {pending_after_open}; \
+             waiting for the remote would take at least {BOUND:?}"
         );
         assert!(
             resolving_line,

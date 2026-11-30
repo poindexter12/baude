@@ -240,12 +240,14 @@ pub fn visible_rows(rows: &[LocalRow], show_archived: bool) -> Vec<LocalRow> {
 }
 
 /// [`visible_rows`] composed with the launch-folder context filter. `context`
-/// is the set of in-context checkout/standalone row ids (`None` disables
-/// scoping): a child row must be in the context to render, and a repository
-/// parent renders only while at least one of its checkouts is in the context
-/// — so a repository entirely outside the context disappears, while an
-/// in-context repository whose children are all archived still collapses to
-/// its parent row exactly as the archive filter alone would show it.
+/// is the set of in-context row ids (`None` disables scoping): a child row
+/// must be in the context to render, and a repository parent renders while at
+/// least one of its checkouts is in the context or while its own
+/// `LocalRowId::Repository` is (a repository added this run, pinned so a
+/// childless refused parent stays visible) — so a repository entirely
+/// outside the context disappears, while an in-context repository whose
+/// children are all archived still collapses to its parent row exactly as
+/// the archive filter alone would show it.
 pub fn scoped_rows(
     rows: &[LocalRow],
     show_archived: bool,
@@ -256,6 +258,11 @@ pub fn scoped_rows(
             .filter_map(|row| match row {
                 LocalRow::Checkout(child) if ids.contains(&LocalRowId::Checkout(child.key)) => {
                     Some(child.repository_key)
+                }
+                LocalRow::Repository(parent)
+                    if ids.contains(&LocalRowId::Repository(parent.key)) =>
+                {
+                    Some(parent.key)
                 }
                 _ => None,
             })
