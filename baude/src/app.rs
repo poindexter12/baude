@@ -9385,8 +9385,9 @@ mod tests {
 
     // Both provisioning shapes are covered at admission level: `admission_repo` is the
     // pushed shape, so every admission test exercises it, and `admit_repository_admits_
-    // cloned_shape` covers the cloned one. Resolve-level adoption — including the default
-    // branch living in a linked worktree — is pinned in baude-core::git::tests::default_branch.
+    // cloned_shape` covers the cloned one. The resolve order, including the main/master
+    // name fallback and the refusal to take a checkout's or linked worktree's branch as
+    // the default, is pinned in baude-core::git::tests::default_branch.
 
     /// The leading `AdmissionRepo` is the fixture's redirect owner. Destructure
     /// it into a NAMED binding (`_fixture` is fine, a bare `_` is not): binding

@@ -947,13 +947,6 @@ pub enum DefaultBranchUnavailable {
     NoCandidate {
         remotes: Vec<String>,
     },
-    /// Linked worktrees track more than one remote branch and nothing local
-    /// ranks them, so adopting either would be a guess written into the user's
-    /// Git metadata. Fails closed the way a missing candidate does.
-    AmbiguousTrackedDefault {
-        remote: String,
-        targets: Vec<String>,
-    },
     MalformedMainHead {
         detail: String,
     },
@@ -1000,17 +993,18 @@ impl fmt::Display for DefaultBranchUnavailable {
                 f,
                 "the main worktree branch {head_ref} is unborn; create its first commit before admission"
             ),
-            Self::NoCandidate { remotes } => write!(
-                f,
-                "no verified local remote HEAD was found (tried {}) and the main branch tracks no verified remote branch; run `git remote set-head {} -a`",
-                remotes.join(", "),
-                remotes.first().map_or("origin", String::as_str)
-            ),
-            Self::AmbiguousTrackedDefault { remote, targets } => write!(
-                f,
-                "no remote HEAD is recorded and the checked-out branches track more than one remote branch ({}); run `git remote set-head {remote} -a`",
-                targets.join(", ")
-            ),
+            Self::NoCandidate { remotes } => {
+                let first = remotes.first().map_or("origin", String::as_str);
+                write!(
+                    f,
+                    "no default branch found for {}: no verified remote HEAD is recorded, the remote did not name one, and neither {first}/main nor {first}/master exists; run `git remote set-head {first} -a`",
+                    if remotes.is_empty() {
+                        "origin".to_owned()
+                    } else {
+                        remotes.join(", ")
+                    }
+                )
+            }
             Self::MalformedMainHead { detail } => {
                 write!(f, "the main worktree HEAD is malformed: {detail}")
             }
@@ -1396,16 +1390,6 @@ fn resolve_with(
     if let Some(fallback) = name_fallback(&snapshot.main_worktree, contact, unanswered)? {
         return Ok(fallback);
     }
-    if matches!(contact, Contact::Offline) {
-        if let Some(adopted) = adopt_tracked_remote_head(snapshot, &main_head, &remotes)? {
-            return Ok(Resolution {
-                default: adopted,
-                remote_observed_head: None,
-                relied_target: None,
-                record_target: None,
-            });
-        }
-    }
     Err(DefaultBranchUnavailable::NoCandidate { remotes })
 }
 
@@ -1753,6 +1737,8 @@ enum TrackingRef {
 
 /// Whether `full_ref` exists as exactly that ref, and whether it is symbolic.
 /// A valid ref name is not necessarily a valid write target (review 23-01).
+/// Any full ref name works, not only tracking refs: activation uses it to tell
+/// a missing local default branch from one that exists but is unreadable.
 fn exact_tracking_ref(
     repo: &Path,
     full_ref: &str,
@@ -1992,155 +1978,10 @@ fn parse_symref_head(stdout: &str) -> Option<&str> {
     found
 }
 
-/// Adopt a remote branch this repository already tracks as that remote's HEAD.
-///
-/// `git init` + `remote add` + `push -u` (what `gh repo create` produces) never writes
-/// `refs/remotes/<remote>/HEAD`; only `git clone` does. When a checked-out branch tracks
-/// a verified remote branch, the default is unambiguous, so record it locally instead of
-/// refusing the repository.
-///
-/// The main worktree is asked first and wins outright. Only when it tracks nothing do the
-/// linked worktrees get a vote — the shape where the main worktree sits on a feature branch
-/// and the default branch lives in a linked worktree (#73). Linked worktrees that disagree
-/// are ambiguous and fail closed rather than guessing at the user's default.
-///
-/// Deliberately narrow: only a *missing* remote HEAD is adopted. A malformed or dangling
-/// one signals stale metadata that the caller should surface rather than silently rewrite.
-fn adopt_tracked_remote_head(
-    snapshot: &RepositorySnapshot,
-    main_head: &str,
-    remotes: &[String],
-) -> std::result::Result<Option<DefaultBranch>, DefaultBranchUnavailable> {
-    if let Some(tracked) = tracked_upstream(snapshot, main_head, remotes)? {
-        return adopt(snapshot, tracked).map(Some);
-    }
-
-    let mut candidates: Vec<TrackedUpstream> = Vec::new();
-    for record in snapshot.worktrees.iter().skip(1) {
-        // A prunable record points at a directory that is already gone, so its
-        // branch is not evidence of anything the user is working in.
-        if record.detached || record.prunable {
-            continue;
-        }
-        let Some(branch) = record
-            .branch
-            .as_deref()
-            .filter(|branch| *branch != main_head)
-        else {
-            continue;
-        };
-        let Some(tracked) = tracked_upstream(snapshot, branch, remotes)? else {
-            continue;
-        };
-        if !candidates
-            .iter()
-            .any(|known| known.remote_ref == tracked.remote_ref)
-        {
-            candidates.push(tracked);
-        }
-    }
-
-    if candidates.len() > 1 {
-        return Err(DefaultBranchUnavailable::AmbiguousTrackedDefault {
-            remote: candidates[0].remote.clone(),
-            targets: candidates
-                .into_iter()
-                .map(|candidate| candidate.remote_ref)
-                .collect(),
-        });
-    }
-    match candidates.pop() {
-        Some(tracked) => adopt(snapshot, tracked).map(Some),
-        None => Ok(None),
-    }
-}
-
-/// One branch's verified upstream, resolved into the remote it belongs to.
-struct TrackedUpstream {
-    remote: String,
-    remote_ref: String,
-    local_branch: String,
-}
-
-/// The verified remote-tracking branch `branch_ref` follows, if any. Branch refs
-/// and their upstream config live in the common dir, so the main worktree can
-/// answer for every branch in the repository, checked out or not.
-fn tracked_upstream(
-    snapshot: &RepositorySnapshot,
-    branch_ref: &str,
-    remotes: &[String],
-) -> std::result::Result<Option<TrackedUpstream>, DefaultBranchUnavailable> {
-    let target = upstream_field(
-        &snapshot.main_worktree,
-        "%(upstream)",
-        branch_ref,
-        "resolve tracked upstream ref",
-    )?;
-    if target.is_empty() {
-        return Ok(None);
-    }
-
-    let Some((remote, local_branch)) = remotes.iter().find_map(|remote| {
-        let prefix = format!("refs/remotes/{remote}/");
-        target
-            .strip_prefix(&prefix)
-            .filter(|name| !name.is_empty())
-            .map(|name| (remote.clone(), name.to_owned()))
-    }) else {
-        return Ok(None);
-    };
-
-    let verified = verify_commit(
-        &snapshot.main_worktree,
-        &target,
-        "verify tracked upstream commit",
-    )?;
-    if !verified.status.success() {
-        if verified.status.code() == Some(1) {
-            return Ok(None);
-        }
-        return Err(unsupported_from_output(
-            "verify tracked upstream commit",
-            &verified,
-        ));
-    }
-
-    Ok(Some(TrackedUpstream {
-        remote,
-        remote_ref: target,
-        local_branch,
-    }))
-}
-
-/// Record the adopted upstream as `refs/remotes/<remote>/HEAD` so later resolves
-/// take the ordinary verified path instead of adopting again. Plan 23-02
-/// deletes this path.
-fn adopt(
-    snapshot: &RepositorySnapshot,
-    tracked: TrackedUpstream,
-) -> std::result::Result<DefaultBranch, DefaultBranchUnavailable> {
-    let TrackedUpstream {
-        remote,
-        remote_ref,
-        local_branch,
-    } = tracked;
-    let observed = observe_head(&snapshot.main_worktree, &remote)?;
-    record_remote_head(snapshot, &remote, &local_branch, &observed)?;
-    Ok(default_branch(
-        &remote,
-        remote_ref,
-        local_branch,
-        DefaultBranchSource::NameFallback {
-            silence: RemoteSilence::NotAsked,
-            recorded: true,
-        },
-    ))
-}
-
 /// Write `refs/remotes/<remote>/HEAD` -> `refs/remotes/<remote>/<local_branch>`.
 ///
-/// Called only by [`apply_default_branch_proposal`] and the adoption path, both
-/// after the target has been verified. `expected` is the immediate HEAD state
+/// Called only by [`apply_default_branch_proposal`], after the target has been
+/// verified. `expected` is the immediate HEAD state
 /// the caller observed. A direct expected value is refused before any git
 /// command runs (see [`refuse_direct_head`]). On git 2.46 and later the write
 /// is one `update-ref --no-deref --stdin` transaction that sends only
@@ -2435,11 +2276,16 @@ pub enum BranchActivationError {
         refs: Vec<String>,
     },
     DefaultUnavailable(DefaultBranchUnavailable),
+    /// The verified default has no local branch, for example after an online
+    /// correction names a branch this repository never checked out.
     DefaultLocalRefMissing {
         local_ref: String,
         remote_ref: String,
         local_branch: String,
     },
+    /// The local default branch exists but does not point at a readable
+    /// commit (a missing object or a non-commit), so creating it is refused by
+    /// Git and only a forced reset repairs it.
     DefaultLocalRefUnverifiable {
         local_ref: String,
         remote_ref: String,
@@ -2491,10 +2337,21 @@ impl fmt::Display for BranchActivationError {
             ),
             Self::DefaultUnavailable(error) => write!(f, "resolve repository default: {error}"),
             Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
-            Self::DefaultLocalRefMissing { local_ref, .. }
-            | Self::DefaultLocalRefUnverifiable { local_ref, .. } => write!(
+            Self::DefaultLocalRefMissing {
+                remote_ref,
+                local_branch,
+                ..
+            } => write!(
                 f,
-                "verified default local ref {local_ref} is missing; reopen the repository primary first"
+                "verified default local branch {local_branch} is missing; create it with `git branch --track {local_branch} {remote_ref}`, or with `git branch --no-track {local_branch} {remote_ref}` if Git cannot set up tracking for that ref, then retry"
+            ),
+            Self::DefaultLocalRefUnverifiable {
+                remote_ref,
+                local_branch,
+                ..
+            } => write!(
+                f,
+                "default local branch {local_branch} exists but does not point at a readable commit; when no worktree has it checked out, reset it to the remote default with `git branch -f --track {local_branch} {remote_ref}`, or with `git branch -f --no-track {local_branch} {remote_ref}` if Git cannot set up tracking for that ref, then retry"
             ),
             Self::PathCollision(path) => {
                 write!(f, "managed branch path collision at {}", path.display())
@@ -2799,6 +2656,30 @@ pub fn classify_branch(
     })
 }
 
+/// Why the default's local branch failed the commit check: absent, or
+/// present (as for-each-ref lists it) without naming a readable commit. The
+/// two need different repairs, and Git refuses to create a branch that exists.
+fn unusable_default_local_ref(repo: &Path, default: &DefaultBranch) -> BranchActivationError {
+    let local_ref = default.local_ref.clone();
+    let remote_ref = default.remote_ref.clone();
+    let local_branch = default.local_branch.clone();
+    match exact_tracking_ref(repo, &default.local_ref) {
+        Ok(TrackingRef::Missing) => BranchActivationError::DefaultLocalRefMissing {
+            local_ref,
+            remote_ref,
+            local_branch,
+        },
+        Ok(TrackingRef::Present | TrackingRef::Symbolic) => {
+            BranchActivationError::DefaultLocalRefUnverifiable {
+                local_ref,
+                remote_ref,
+                local_branch,
+            }
+        }
+        Err(error) => BranchActivationError::DefaultUnavailable(error),
+    }
+}
+
 /// Rediscover, classify, and add or reuse one branch worktree without force or guessing.
 pub fn activate_branch(
     repository_child: &Path,
@@ -2859,11 +2740,7 @@ fn activate_branch_with_post_add_hook(
             .map_err(|error| match error {
                 BranchActivationError::GitCommand {
                     status: Some(1), ..
-                } => BranchActivationError::DefaultLocalRefMissing {
-                    local_ref: default.local_ref.clone(),
-                    remote_ref: default.remote_ref.clone(),
-                    local_branch: default.local_branch.clone(),
-                },
+                } => unusable_default_local_ref(&fresh.main_worktree, &default),
                 other => other,
             })?;
             // Use the already captured commit, not the mutable default ref, so
