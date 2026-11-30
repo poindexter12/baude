@@ -140,6 +140,7 @@ Progress: [░░░░░░░░░░] 0%
 
 Recent decisions affecting current work (full log in PROJECT.md):
 
+- 2026-11-30 Phase 23 plans accepted for execution after 3 Codex convergence cycles (18->14->11 unresolved) plus a targeted revision of all 11 cycle-3 findings, verified against git 2.54 and 2.39.5; Joe chose execution over a fourth review cycle, the Phase 13-15 precedent. Plan-checker scope warning, 4 plans estimated 1.15-1.3x context budget at low confidence, accepted as advisory.
 - [Phase 15 pre-planning, 2026-09-20]: PERF-05 locked to static status glyphs — the wall-clock spinner and ~1.4 Hz waiting flash in baude/src/ui.rs are replaced by a fixed busy/thinking icon and a fixed needs-input marker, so redraws happen only on input, PTY output, status transitions, and resize (user decision; no animation timer remains)
 - [Phase 15 pre-planning, 2026-09-20]: UX-02 added to Phase 15 — status glyphs become static single-character codes (`?` waiting for input, `B` busy, `✓` completed, `✗` exited, `-` closed, `A` archived, `!` unavailable) readable without a key, each in its existing per-state color (yellow/blue/green/gray), plus an in-app legend; shares the ui.rs sites PERF-05 touches, so it ships in the same phase (user decision; exact characters confirmed at Phase 15 discuss)
 - 2026-09-20 Phase 13: one shared `launch::start_workspace` resolver for TUI and daemon; held lock refuses startup (no binding written); derived bindings keyed by repo root; title shows `name (source)` or `(blank)`.
