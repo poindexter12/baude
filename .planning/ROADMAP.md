@@ -112,7 +112,7 @@ MILESTONES.md.
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
-**Plans:** 2/7 plans executed
+**Plans:** 3/7 plans executed
 
 Plans:
 **Wave 1**
@@ -122,7 +122,7 @@ Plans:
 - [x] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed, precedence table test on independent fixtures, accurate activation repair hint
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, waitid before reap, one bounded read per pipe per iteration, cancel and deadline before exit, no lazy fetch in local lookups, ssh double, Linux gate
+- [x] 23-03-PLAN.md — bounded non-interactive query: setsid, waitid before reap, one bounded read per pipe per iteration, cancel and deadline before exit, no lazy fetch in local lookups, ssh double, Linux gate
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 23-04-PLAN.md — TUI add proposes in the background, applies on the UI thread after identity and persistence checks; nothing durable, suppression included, until done; quit cancels
@@ -193,7 +193,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 23. Remote-Authoritative Default Branch | v3.0 | 2/7 | In Progress | - |
+| 23. Remote-Authoritative Default Branch | v3.0 | 3/7 | In Progress | - |
 | 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |

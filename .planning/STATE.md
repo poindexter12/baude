@@ -5,16 +5,16 @@ milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
 status: executing
-stopped_at: Completed 23-02-PLAN.md
-last_updated: "2026-11-30T18:44:44.680Z"
+stopped_at: Completed 23-03-PLAN.md
+last_updated: "2026-11-30T19:55:58.868Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 23 execution started
-state_head: 0ee1c28b17abbe4c4796cc0fd209574833655776
+state_head: 3f14ad48f933ed38cbefa65c24c3380d341f2d08
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
-Plan: 3 of 7
+Plan: 4 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 23 execution started
 
@@ -135,6 +135,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 21 P11 | 3h | 3 tasks | 1 files |
 | Phase 23 P01 | 24min | 3 tasks | 1 files |
 | Phase 23 P02 | 21min | 3 tasks | 2 files |
+| Phase 23 P03 | 65min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -335,6 +336,10 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: 23-02: the name fallback reuses each remote's HEAD observed in the loop as its write baseline; relied_target is None because it runs only when every recorded HEAD was missing or direct
 - [Phase 23]: 23-02: activation hints name both git branch --track and the --no-track form instead of re-implementing Git's refspec tracking rule; an existing but unreadable local default gives DefaultLocalRefUnverifiable naming git branch -f --track
 - [Phase 23]: 23-02: the #73 adoption rule is deleted; a checkout's or linked worktree's branch never chooses the default, and the main branch's upstream only chooses which remote is asked first
+- [Phase 23]: Remote query timing tests measure query_remote_head itself, the unit REMOTE_QUERY_BOUND bounds; end-to-end tests use a 1500 ms bound so local commands cannot eat it before ssh starts
+- [Phase 23]: No retry around a missed timing precondition, per ci.yml: whether ssh started is an explicit assertion
+- [Phase 23]: local_git gives every local resolver command an empty GIT_ALLOW_PROTOCOL; only ls-remote keeps a transport
+- [Phase 23]: Cancellation is a RemoteQueryCancel handle; a cancelled resolve is QueryCancelled and records nothing
 
 ### Pending Todos
 
@@ -440,8 +445,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T18:44:44.652Z
-Stopped at: Completed 23-02-PLAN.md
+Last session: 2026-11-30T19:55:58.832Z
+Stopped at: Completed 23-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
