@@ -9850,6 +9850,188 @@ mod tests {
                 Some("refs/remotes/origin/main")
             );
         }
+
+        /// The 200 body as JSON, pinned to 200 first.
+        fn ok_json(status: StatusCode, body: &str) -> serde_json::Value {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str(body).unwrap()
+        }
+
+        /// Record `refs/remotes/origin/HEAD` as `origin/main`, as
+        /// `git remote set-head origin main` does.
+        fn record_origin_main(repo: &Path) {
+            git(
+                repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+        }
+
+        /// Make the bare origin name `moved` as its default, a branch the
+        /// user's repository has never fetched.
+        fn move_origin_default_unfetched(origin: &Path) {
+            git(origin, &["branch", "moved", "main"]);
+            git(origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+        }
+
+        #[tokio::test]
+        async fn refresh_default_corrects_a_stale_recorded_head() {
+            let fixture = refresh_fixture("refresh-correct").await;
+            let repo = &fixture.repo_path;
+            record_origin_main(repo);
+            git(repo, &["switch", "-c", "release"]);
+            git(repo, &["push", "-u", "origin", "release"]);
+            git(repo, &["switch", "main"]);
+            git(
+                &fixture.origin,
+                &["symbolic-ref", "HEAD", "refs/heads/release"],
+            );
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            let json = ok_json(status, &body);
+            assert_eq!(json["outcome"], "corrected", "{body}");
+            assert_eq!(json["branch"], "release", "{body}");
+            assert_eq!(
+                recorded_origin_head(repo).as_deref(),
+                Some("refs/remotes/origin/release")
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_unknown_repository_is_not_found() {
+            let fixture = refresh_fixture("refresh-unknown").await;
+            let double = baude_core::testing::ssh_double(
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::Hang,
+            );
+            baude_core::testing::use_ssh_double(&fixture.repo_path, "origin", &double);
+
+            let (status, body) = refresh(&fixture.app, 999_999).await;
+
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body, "no repository 999999");
+            assert!(
+                baude_core::testing::SshDouble::recorded_pid(&double.pid_file).is_none(),
+                "an unknown key contacts no remote"
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_unfetched_without_recorded_head_conflicts() {
+            let fixture = refresh_fixture("refresh-unfetched").await;
+            move_origin_default_unfetched(&fixture.origin);
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains("git fetch origin"), "{body}");
+            assert_eq!(recorded_origin_head(&fixture.repo_path), None);
+        }
+
+        #[tokio::test]
+        async fn refresh_default_unfetched_with_recorded_head_keeps_it() {
+            let fixture = refresh_fixture("refresh-unfetched-kept").await;
+            record_origin_main(&fixture.repo_path);
+            move_origin_default_unfetched(&fixture.origin);
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            let json = ok_json(status, &body);
+            assert_eq!(json["outcome"], "remote_moved_unfetched", "{body}");
+            assert_eq!(json["branch"], "main", "{body}");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("git fetch origin"),
+                "{body}"
+            );
+            assert_eq!(
+                recorded_origin_head(&fixture.repo_path).as_deref(),
+                Some("refs/remotes/origin/main")
+            );
+        }
+
+        #[tokio::test]
+        async fn refresh_default_unreadable_repository_body_carries_no_git_output() {
+            let fixture = refresh_fixture("refresh-unreadable").await;
+            let repo = &fixture.repo_path;
+            std::fs::rename(repo.join(".git"), fixture.root.join("aside.git")).unwrap();
+            let git_says = Command::new("git")
+                .args(["rev-parse", "--git-common-dir"])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&git_says.stderr).contains("fatal"),
+                "Git's own error names fatal, so the body check below means something"
+            );
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                body,
+                format!("repository {} could not be read by Git", fixture.key)
+            );
+            assert!(!body.contains("fatal"), "{body}");
+            assert!(!body.contains(&repo.display().to_string()), "{body}");
+        }
+
+        #[tokio::test]
+        async fn refresh_default_fallback_body_carries_no_remote_stderr() {
+            let fixture = refresh_fixture("refresh-fallback-stderr").await;
+            let double = baude_core::testing::ssh_double(
+                &fixture.root.join("ssh-double"),
+                baude_core::testing::SshBehavior::FailWithStderr {
+                    marker: "secret-token".into(),
+                },
+            );
+            baude_core::testing::use_ssh_double(&fixture.repo_path, "origin", &double);
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+
+            assert!(
+                baude_core::testing::SshDouble::recorded_pid(&double.pid_file).is_some(),
+                "the remote was asked through the double"
+            );
+            assert!(!body.contains("secret-token"), "raw body: {body}");
+            let json = ok_json(status, &body);
+            assert_eq!(json["outcome"], "fallback", "{body}");
+            assert_eq!(json["branch"], "main", "{body}");
+        }
+
+        #[test]
+        fn public_refresh_refusal_never_formats_command_detail() {
+            let failure = crate::api::RefreshFailure::Resolve(
+                baude_core::git::DefaultBranchUnavailable::UnsupportedCommand {
+                    operation: "remote HEAD symbolic-ref",
+                    detail: "fatal: secret-token".into(),
+                },
+            );
+
+            let (status, body) = crate::api::public_refresh_refusal(7, &failure);
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains("remote HEAD symbolic-ref"), "{body}");
+            assert!(!body.contains("secret-token"), "{body}");
+        }
+
+        #[test]
+        fn public_refresh_refusal_answers_a_cancelled_query_unavailable() {
+            let failure = crate::api::RefreshFailure::Resolve(
+                baude_core::git::DefaultBranchUnavailable::QueryCancelled,
+            );
+
+            let (status, body) = crate::api::public_refresh_refusal(7, &failure);
+
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("nothing was recorded"), "{body}");
+        }
     }
 }
 
