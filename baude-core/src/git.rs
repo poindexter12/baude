@@ -5426,6 +5426,73 @@ mod tests {
             );
         }
 
+        /// The name fallback's tracer: a configured origin whose URL does not
+        /// exist (`git ls-remote` exits 128), no recorded HEAD, and
+        /// `refs/remotes/origin/main` present. The proposal names main by
+        /// name, writes nothing until apply, and apply records it.
+        #[test]
+        fn online_resolve_falls_back_to_main_and_records_it_when_the_remote_is_unreachable() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("unreachable");
+            fixture.remote_tracking(&repo, "origin", "main");
+
+            let snapshot = discover_repository(&repo).unwrap();
+            let proposal =
+                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap();
+            let default = proposal.default().clone();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(default.remote_ref, "refs/remotes/origin/main");
+            assert!(
+                matches!(
+                    &default.source,
+                    DefaultBranchSource::NameFallback {
+                        silence: RemoteSilence::Unreachable { .. },
+                        recorded: true,
+                    }
+                ),
+                "{:?}",
+                default.source
+            );
+            assert!(proposal.writes());
+            assert_eq!(
+                recorded_remote_head(&repo, "origin").0,
+                Some(1),
+                "a proposal writes nothing"
+            );
+
+            apply_default_branch_proposal(&snapshot, &proposal).unwrap();
+            assert_eq!(
+                recorded_remote_head(&repo, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+        }
+
+        /// The same shape offline: main by name, and nothing is written.
+        #[test]
+        fn offline_resolve_falls_back_to_main_without_writing() {
+            let fixture = GitFixture::new();
+            let repo = fixture.repo("offline fallback");
+            fixture.remote_tracking(&repo, "origin", "main");
+
+            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "main");
+            assert_eq!(default.remote_ref, "refs/remotes/origin/main");
+            assert_eq!(
+                default.source,
+                DefaultBranchSource::NameFallback {
+                    silence: RemoteSilence::NotAsked,
+                    recorded: false,
+                }
+            );
+            assert_eq!(
+                git_read(&repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).0,
+                Some(1),
+                "the offline fallback writes nothing"
+            );
+        }
+
         const BOUND: Duration = Duration::from_secs(8);
 
         /// `git fetch <remote>` that never writes `refs/remotes/<remote>/HEAD`:
