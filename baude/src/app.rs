@@ -7063,6 +7063,11 @@ impl App {
             })
     }
 
+    /// Whether a refresh of the repository `key` is waiting on its remote.
+    pub(crate) fn default_resolution_pending(&self, _key: RepositoryKey) -> bool {
+        false
+    }
+
     /// Display names of the repositories whose add is waiting on a remote,
     /// for the sidebar's transient `resolving…` lines.
     pub(crate) fn pending_add_names(&self) -> Vec<String> {
@@ -13698,6 +13703,150 @@ mod tests {
         assert!(
             message.as_deref().is_some_and(|m| m.contains("corrected")),
             "message: {message:?}"
+        );
+    }
+
+    /// The remote moves its default to a pushed `release` branch, and the
+    /// clone fetches it without following the remote's HEAD, so the clone
+    /// still records `origin/main` while `origin/release` exists: the stale
+    /// recorded HEAD of the live audit.
+    fn move_remote_default_to_fetched_release(fixture: &AdmissionRepo, clone: &Path) {
+        let pushed = fixture.root().join("repo");
+        let origin = fixture.root().join("origin.git");
+        git(&pushed, &["switch", "-q", "-c", "release"]);
+        git(&pushed, &["push", "-q", "-u", "origin", "release"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        git(
+            clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+    }
+
+    /// The key of the repository at `common_dir`.
+    fn repository_key_of(
+        app: &App,
+        common_dir: &Path,
+    ) -> Option<baude_core::repository::RepositoryKey> {
+        let common = PersistedPath::from_path(common_dir);
+        app.repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.key)
+    }
+
+    fn repository_health(
+        app: &App,
+        key: baude_core::repository::RepositoryKey,
+    ) -> Option<RepositoryHealth> {
+        app.repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health.clone())
+    }
+
+    /// Select the repository parent row and press `r` the way a user does:
+    /// sidebar focus, the key through `handle_key`, then the settle window.
+    fn press_on_repository(
+        app: &mut App,
+        key: baude_core::repository::RepositoryKey,
+        code: KeyCode,
+    ) {
+        app.selected_id = Some(SelId::Repository(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// An offline-admitted clone, the shape every refresh test starts from:
+    /// a default row on main and `origin/HEAD` recorded as `origin/main` by
+    /// the clone itself.
+    fn refresh_app(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, baude_core::repository::RepositoryKey) {
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(fixture);
+        app.admit_repository(&clone)
+            .unwrap()
+            .expect("offline admission opens the default row");
+        let key = repository_key_of(&app, &common_dir_of(&clone)).expect("repository row");
+        (app, state_root, key)
+    }
+
+    /// DEFR-05, ROADMAP success criterion 5 on refresh: `r` on a repository
+    /// parent asks the remote in the background, and the answer corrects a
+    /// stale recorded HEAD. Health comes from reconciling the checkout, and
+    /// the existing default row is not moved (Phase 24 moves rows).
+    #[test]
+    fn refresh_default_corrects_a_stale_recorded_head() {
+        let fixture = admission_repo_cloned("refresh-correct");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let primary_before = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let path_before = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary_before)
+            .map(|checkout| checkout.observed_path.clone());
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        let pending = app.default_resolution_pending(key);
+        let message_while_pending = last_message(&app).map(str::to_owned);
+        drain_default_resolutions(&mut app);
+        let recorded = recorded_origin_head(&clone);
+        let message = last_message(&app).map(str::to_owned);
+        let health = repository_health(&app, key);
+        let primary_after = primary_key_of(&app, &common_dir_of(&clone));
+        let row_after = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| Some(checkout.key) == primary_after)
+            .map(|checkout| {
+                (
+                    checkout.observed_path.clone(),
+                    checkout.observed_branch.clone(),
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            pending,
+            "r on the repository row starts a background query; message: {message_while_pending:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/release"),
+            "message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected from main to release")),
+            "message: {message:?}"
+        );
+        assert_eq!(health, Some(RepositoryHealth::Available));
+        assert_eq!(
+            primary_after,
+            Some(primary_before),
+            "the default row is kept"
+        );
+        assert_eq!(
+            row_after,
+            Some((
+                path_before.expect("primary path"),
+                Some("refs/heads/main".to_string())
+            )),
+            "the default row stays on main at the same path"
         );
     }
 
