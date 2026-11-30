@@ -2811,6 +2811,43 @@ impl App {
             });
             return Ok(None);
         }
+        // Review 23 WR-01: everything from here to the save can fail after
+        // memory changed (health set Available above, keys allocated, rows
+        // pushed) and after a managed worktree was created. On the save-only
+        // path nothing is saved yet, so a failure rolls all of it back.
+        let mut created = None;
+        let derived = self.derive_primary_row(
+            &snapshot,
+            repository_key,
+            existing_key,
+            default,
+            open,
+            &mut created,
+        );
+        match (open, derived) {
+            (PrimaryOpen::Reopen, derived) => self.ensure_primary(derived?),
+            (PrimaryOpen::SaveOnly, Ok(_)) => self.save_admission_only(state_before, created),
+            (PrimaryOpen::SaveOnly, Err(error)) => {
+                Err(self.abandon_save_only_derivation(state_before, created, error))
+            }
+        }
+    }
+
+    /// Derive the default row of `repository_key` from `default`: ensure
+    /// the default checkout exists, verify it against fresh Git topology,
+    /// and record it with the repository's other usable worktrees. Returns
+    /// the row's key. `created` is set as soon as this call has created a
+    /// managed default worktree, so a caller can remove it again when a
+    /// later step fails.
+    fn derive_primary_row(
+        &mut self,
+        snapshot: &git::RepositorySnapshot,
+        repository_key: RepositoryKey,
+        existing_key: Option<CheckoutKey>,
+        default: git::DefaultBranch,
+        open: PrimaryOpen,
+        created: &mut Option<(PathBuf, PathBuf)>,
+    ) -> Result<CheckoutKey> {
         let checkout_key = match existing_key {
             Some(key) => key,
             None => self.repository_state.allocate_checkout_key()?,
@@ -2821,7 +2858,7 @@ impl App {
             .ok_or_else(|| anyhow::anyhow!("Repository key not found in state"))?;
         let managed_path = git::managed_default_worktree_path(physical_key, checkout_key.get());
         let outcome = git::ensure_default_worktree(
-            &snapshot,
+            snapshot,
             &default,
             &managed_path,
             &git::ManagedScope::active(),
@@ -2832,8 +2869,7 @@ impl App {
             git::DefaultWorktreeOutcome::CreatedManaged(record) => (record, true),
         };
         // Only a worktree this admission created is compensated.
-        let created =
-            managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
+        *created = managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
         let fresh = git::discover_repository(&record.path)?;
         if fresh.common_dir != snapshot.common_dir
             || fresh.selected_worktree.path != record.path
@@ -2891,10 +2927,37 @@ impl App {
         }
         self.admit_existing_worktrees(repository_key, &fresh)?;
         self.repository_state.validate()?;
-        match open {
-            PrimaryOpen::Reopen => self.ensure_primary(checkout_key),
-            PrimaryOpen::SaveOnly => self.save_admission_only(state_before, created),
+        Ok(checkout_key)
+    }
+
+    /// A save-only derivation that failed before its save. Nothing reached
+    /// the state file, so memory rolls back to `before`, which still holds
+    /// the repository's saved health; otherwise the next unrelated save
+    /// would write the Available health and any half-made rows this
+    /// admission left (review 23 WR-01). A default worktree this admission
+    /// created is removed again first, as a failed save removes it, so a
+    /// retry creates it anew as baude-managed instead of finding it
+    /// registered and saving it `ExistingLinked`. When that removal fails
+    /// too, memory still rolls back, since the row may never have been
+    /// made, and the error names the worktree left behind.
+    fn abandon_save_only_derivation(
+        &mut self,
+        before: RepositoryState,
+        created: Option<(PathBuf, PathBuf)>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        self.repository_state = before;
+        if let Some((main_worktree, path)) = created {
+            if let Err(compensation) =
+                git::compensate_created_default_worktree(&main_worktree, &path)
+            {
+                return anyhow::anyhow!(
+                    "{error}; the default worktree {} it created could not be removed: {compensation}",
+                    path.display()
+                );
+            }
         }
+        error
     }
 
     /// The save-only end of `admit_with`: save with the checked convention
@@ -14977,6 +15040,75 @@ mod tests {
             "and Git lists it:\n{worktrees_after_retry}"
         );
         assert_eq!(retried.lifecycle(), &CheckoutLifecycle::Inactive);
+    }
+
+    /// Review 23 WR-01: the repair's derivation fails before its save, here
+    /// because a leftover folder sits at the managed default path. Memory
+    /// rolls back to the saved refusal, so the next unrelated save writes no
+    /// Available health and no half-made row, and the folder is untouched.
+    #[test]
+    fn refresh_default_repair_failure_before_its_save_rolls_memory_back() {
+        let fixture = admission_repo("refresh-repair-collision");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let physical = app
+            .repository_state
+            .physical_key(key)
+            .expect("the failed add has a physical key")
+            .to_owned();
+        let collision = baude_core::git::managed_default_worktree_path(
+            &physical,
+            app.repository_state.next_checkout_key,
+        );
+        std::fs::create_dir_all(&collision).unwrap();
+        std::fs::write(collision.join("left-over"), b"not baude's").unwrap();
+        let health_before = repository_health(&app, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let dirty = app.persistence_dirty;
+        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
+        // An unrelated save, a session closing for example.
+        app.save();
+        let saved_health = saved_health_at(&state_root, key);
+        let primary_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let left_over = std::fs::read(collision.join("left-over")).ok();
+        let worktrees = worktree_list(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("managed worktree path collision")),
+            "message: {message:?}"
+        );
+        assert!(
+            matches!(health_before, Some(RepositoryHealth::Unavailable(_))),
+            "the fixture starts from the failed add: {health_before:?}"
+        );
+        assert_eq!(
+            health_after, health_before,
+            "memory rolls back to the saved refusal"
+        );
+        assert!(!dirty, "nothing was left unsaved");
+        assert_eq!(primary_in_memory, None, "no default row in memory");
+        assert!(
+            matches!(saved_health, Some(RepositoryHealth::Unavailable(_))),
+            "the next save keeps the refusal: {saved_health:?}"
+        );
+        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(left_over.as_deref(), Some(&b"not baude's"[..]));
+        assert_eq!(
+            worktrees.matches("worktree ").count(),
+            1,
+            "only the main worktree is registered:\n{worktrees}"
+        );
     }
 
     /// Decided (review cycle 2, 23-06 MEDIUM): a refresh reconciles the
