@@ -328,6 +328,13 @@ enum RefreshFailure {
 }
 
 /// The status and body for a refresh that did not answer 200.
+///
+/// Every body is a fixed public message built only from the key, remote
+/// names and ref names. Discovery errors are never formatted, because their
+/// Git command text carries stderr, and neither is the `detail` of
+/// `UnsupportedCommand`, which is Git's stderr; either can carry a
+/// credential-bearing URL. The `Resolve` arm lists every variant so a new one
+/// has to be judged here before it can reach a client.
 fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, String) {
     match failure {
         RefreshFailure::UnknownRepository => {
@@ -335,23 +342,51 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
         }
         RefreshFailure::Removed => (
             StatusCode::NOT_FOUND,
-            format!("repository {key} was removed"),
+            format!(
+                "repository {key} was removed while the remote was asked; nothing was recorded"
+            ),
         ),
         RefreshFailure::AlreadyRunning => (
             StatusCode::CONFLICT,
-            format!("refresh running for repository {key}"),
+            format!("a default-branch refresh is already running for repository {key}"),
         ),
         RefreshFailure::AtCapacity => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "too many refreshes".to_owned(),
+            "too many default-branch refreshes are running; retry shortly".to_owned(),
         ),
-        RefreshFailure::Busy => (StatusCode::CONFLICT, format!("repository {key} is busy")),
+        RefreshFailure::Busy => (
+            StatusCode::CONFLICT,
+            format!("repository {key} is busy; retry the refresh"),
+        ),
         RefreshFailure::Unreadable => (
             StatusCode::CONFLICT,
-            format!("repository {key} is unreadable"),
+            format!("repository {key} could not be read by Git"),
         ),
-        RefreshFailure::Moved => (StatusCode::CONFLICT, format!("repository {key} moved")),
-        RefreshFailure::Resolve(error) => (StatusCode::CONFLICT, error.to_string()),
+        RefreshFailure::Moved => (
+            StatusCode::CONFLICT,
+            format!("repository {key} no longer lives at its saved path; open it again"),
+        ),
+        RefreshFailure::Resolve(error) => match error {
+            DefaultBranchUnavailable::UnsupportedCommand { operation, .. } => (
+                StatusCode::CONFLICT,
+                format!("installed Git cannot perform {operation}"),
+            ),
+            DefaultBranchUnavailable::QueryCancelled => {
+                (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+            }
+            // These Display texts name only remotes, refs and fixed reasons.
+            DefaultBranchUnavailable::DetachedMainHead
+            | DefaultBranchUnavailable::UnbornMainHead { .. }
+            | DefaultBranchUnavailable::NoCandidate { .. }
+            | DefaultBranchUnavailable::MalformedMainHead { .. }
+            | DefaultBranchUnavailable::MalformedTarget { .. }
+            | DefaultBranchUnavailable::DanglingTarget { .. }
+            | DefaultBranchUnavailable::ProposalStale { .. }
+            | DefaultBranchUnavailable::UnfetchedRemoteDefault { .. }
+            | DefaultBranchUnavailable::DirectRemoteHead { .. } => {
+                (StatusCode::CONFLICT, error.to_string())
+            }
+        },
     }
 }
 
