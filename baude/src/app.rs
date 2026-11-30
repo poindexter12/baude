@@ -5599,6 +5599,10 @@ impl App {
     }
 
     pub fn kill_all(&mut self) {
+        // Quit cancels and reaps every remote query first (review 23-04).
+        // A pending add is never in `repository_state`, so the `save()`
+        // main.rs runs before this has nothing half-made to write.
+        self.cancel_default_resolutions();
         for s in &mut self.sessions {
             s.kill();
         }
@@ -6701,6 +6705,16 @@ impl App {
                     return;
                 }
                 debug_assert!(local_admission_route(route, false));
+                // One query in flight per repository (T-23-10). This also
+                // keeps the offline path from deriving a default row while
+                // the remote's answer is pending.
+                if self.default_add_pending(&snapshot.common_dir) {
+                    let name = repository_display_name(&snapshot.main_worktree);
+                    self.set_message(format!(
+                        "still asking the remote for {name}'s default branch"
+                    ));
+                    return;
+                }
                 // CONTEXT "Settled after research": only an add, a repository
                 // not yet in state reached through Open or CloneCompletion,
                 // asks the remote. Launch-directory admission and a repository
@@ -6921,6 +6935,21 @@ impl App {
         if prev_focus != Focus::Sidebar {
             self.selected_id = prev_sel;
             self.focus = prev_focus;
+        }
+    }
+
+    /// Cancel every pending remote query, then join its worker. Each worker
+    /// returns within one 20 ms poll of the cancel, after plan 23-03's
+    /// cleanup has killed and reaped the query's process group, or after the
+    /// local git command it is running. Answers are dropped unapplied.
+    fn cancel_default_resolutions(&mut self) {
+        for pending in &self.pending_default_resolutions {
+            pending.cancel.cancel();
+        }
+        for mut pending in self.pending_default_resolutions.drain(..) {
+            if let Some(worker) = pending.worker.take() {
+                let _ = worker.join();
+            }
         }
     }
 

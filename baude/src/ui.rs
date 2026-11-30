@@ -428,7 +428,12 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
         .filter(|id| matches!(id, SelId::Remote(_)))
         .collect();
     let archived_count = app.archived_count();
-    if hierarchy.is_empty() && remote_ids.is_empty() && archived_count == 0 {
+    let pending_adds = app.pending_add_names();
+    if hierarchy.is_empty()
+        && remote_ids.is_empty()
+        && archived_count == 0
+        && pending_adds.is_empty()
+    {
         let dim = Style::default().fg(Color::DarkGray);
         frame.render_widget(
             Paragraph::new(vec![
@@ -505,6 +510,12 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                 }
             }
         }
+    }
+    // A repository being added is not in state yet, so it has no row: it is
+    // drawn here, outside the hierarchy and its folder scoping, and is never
+    // selectable.
+    for name in &pending_adds {
+        pending_add_row(&mut lines, name, focused, width);
     }
     if app.remote.is_some() {
         lines.push(remote_header(app, width));
@@ -633,6 +644,26 @@ fn repository_row(
     } else {
         line
     });
+}
+
+/// The transient line for a repository whose add is waiting on its remote:
+/// the name in the repository-row style and a right-aligned `resolving…`
+/// aggregate, with the same width reservation as [`repository_row`].
+fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, width: usize) {
+    const RESOLVING: &str = "resolving…";
+    let name_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    let reserve = cell_width(RESOLVING) + 1;
+    let name = truncate(name, width.saturating_sub(2 + reserve).max(1));
+    let mut spans = vec![gutter(false, focused), Span::styled(name, name_style)];
+    let used = Line::from(spans.clone()).width() + cell_width(RESOLVING);
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    spans.push(Span::styled(
+        RESOLVING,
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines.push(Line::from(spans));
 }
 
 #[allow(clippy::too_many_arguments)]
