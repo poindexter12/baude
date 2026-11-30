@@ -981,7 +981,14 @@ external assets.
 | `GET /rows` | the row hierarchy: repositories with their checkouts, then standalone folders, each with the key a removal names it by |
 | `POST /removals/preview` | `{checkout: <key>}`, `{repository: <key>}` or `{standalone: <key>}`: a dry run that returns the removal report and changes nothing |
 | `POST /removals` | the previewed report, sent back unchanged: perform the removal and return the committed report |
+| `POST /repositories/{key}/refresh-default` | ask the repository's remote for its default branch (bounded, non-interactive), record it as `refs/remotes/<remote>/HEAD` after verifying it locally, and return `{remote, branch, outcome, message}`. 404 for an unknown key or one removed while the remote was asked; 409 when no default can be resolved, the remote's default is not fetched, the repository moved or is busy, or a refresh of it is already running; 503 when too many refreshes are running |
 | `GET /events` | SSE: one `rows_removed` message per committed removal |
+
+The daemon's own `POST /sessions` admission, and so a repository first
+opened from the PWA, never asks the remote and does not resolve or
+assign a default checkout in this version: it creates the session's row only.
+`POST /repositories/{key}/refresh-default` is how a daemon client asks the
+remote, and it records the answer in Git without creating any rows.
 
 ### Removing rows over the API
 
