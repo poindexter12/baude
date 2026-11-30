@@ -4,17 +4,17 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
-status: executing
-stopped_at: Completed 23-06-PLAN.md
-last_updated: "2026-11-30T21:24:44.740Z"
+status: verifying
+stopped_at: Completed 23-07-PLAN.md
+last_updated: "2026-11-30T21:55:50.453Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 23 execution started
-state_head: 37edd760cb07c07247390c45be2dbcaaf8a917ef
+state_head: 8d34e3c919f9cf8d2bd422340be4dd0be7508f27
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 6
+  completed_plans: 7
   percent: 0
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
 Plan: 7 of 7
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-30 — Phase 23 execution started
 
 Progress: [░░░░░░░░░░] 0%
@@ -139,6 +139,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 23 P04 | 34min | 3 tasks | 3 files |
 | Phase 23 P05 | 15 min | 3 tasks | 3 files |
 | Phase 23 P06 | 26 min | 3 tasks | 4 files |
+| Phase 23 P07 | 13 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -353,6 +354,8 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: 23-06: a refresh observes an external branch switch of the default checkout exactly as startup and reopen do; Phase 24 pins default rows
 - [Phase 23]: 23-06: the failed-add repair derives the default row through admit_with PrimaryOpen::SaveOnly under one reservation, saved Inactive with no session; Enter opens it and a restart leaves it closed
 - [Phase 23]: 23-06: a failed save-only save removes a managed default worktree it created before rolling back, through git::compensate_created_default_worktree
+- [Phase 23]: An unavailable repository parent shows r refresh even when its kind carries a retry capability, because r there dispatches RefreshDefault
+- [Phase 23]: README names the detached and unborn main-checkout refusal as in this version, not by phase number
 
 ### Pending Todos
 
@@ -458,8 +461,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T21:24:44.706Z
-Stopped at: Completed 23-06-PLAN.md
+Last session: 2026-11-30T21:55:50.423Z
+Stopped at: Completed 23-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

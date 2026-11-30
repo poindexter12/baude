@@ -26,11 +26,11 @@
 
 ### Default-branch resolution
 
-- [ ] **DEFR-01**: A recorded, commit-verified `refs/remotes/<remote>/HEAD` is used as the default branch.
+- [x] **DEFR-01**: A recorded, commit-verified `refs/remotes/<remote>/HEAD` is used as the default branch.
 - [x] **DEFR-02**: When `refs/remotes/<remote>/HEAD` is missing, baude asks the remote with a bounded, non-interactive `git ls-remote --symref <remote> HEAD` and records a verified answer as `refs/remotes/<remote>/HEAD`.
 - [x] **DEFR-03**: When the remote cannot be reached in time, baude uses `refs/remotes/<remote>/main`, then `refs/remotes/<remote>/master`, if present, and records it.
-- [ ] **DEFR-04**: Otherwise adding the repository is refused with a message naming `git remote set-head <remote> -a`; baude never takes the branch any checkout or worktree happens to be on as the default, and the #73 adoption rule is removed.
-- [ ] **DEFR-05**: A recorded `refs/remotes/<remote>/HEAD` that no longer matches the remote's own default (for example nexia-fulfillment recording `Fulfillment-17.18-Release` while the remote defaults to `Fulfillment-17.20-Release`) is corrected when the repository is added or refreshed.
+- [x] **DEFR-04**: Otherwise adding the repository is refused with a message naming `git remote set-head <remote> -a`; baude never takes the branch any checkout or worktree happens to be on as the default, and the #73 adoption rule is removed.
+- [x] **DEFR-05**: A recorded `refs/remotes/<remote>/HEAD` that no longer matches the remote's own default (for example nexia-fulfillment recording `Fulfillment-17.18-Release` while the remote defaults to `Fulfillment-17.20-Release`) is corrected when the repository is added or refreshed.
 
 ### Release
 
@@ -61,11 +61,11 @@ None deferred; every proposed requirement was taken into v3.0.
 | MIGR-02 | Phase 25 | Pending |
 | MIGR-03 | Phase 25 | Pending |
 | MIGR-04 | Phase 25 | Pending |
-| DEFR-01 | Phase 23 | Pending |
+| DEFR-01 | Phase 23 | Complete |
 | DEFR-02 | Phase 23 | Complete |
 | DEFR-03 | Phase 23 | Complete |
-| DEFR-04 | Phase 23 | Pending |
-| DEFR-05 | Phase 23 | Pending |
+| DEFR-04 | Phase 23 | Complete |
+| DEFR-05 | Phase 23 | Complete |
 | REL-03 | Phase 26 | Pending |
 
 **Coverage:**
