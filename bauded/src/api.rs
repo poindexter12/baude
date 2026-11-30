@@ -383,7 +383,8 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
             | DefaultBranchUnavailable::DanglingTarget { .. }
             | DefaultBranchUnavailable::ProposalStale { .. }
             | DefaultBranchUnavailable::UnfetchedRemoteDefault { .. }
-            | DefaultBranchUnavailable::DirectRemoteHead { .. } => {
+            | DefaultBranchUnavailable::DirectRemoteHead { .. }
+            | DefaultBranchUnavailable::RecordFailed { .. } => {
                 (StatusCode::CONFLICT, error.public_message())
             }
         },
@@ -10054,6 +10055,30 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert!(body.contains("remote HEAD symbolic-ref"), "{body}");
             assert!(!body.contains("secret-token"), "{body}");
+        }
+
+        /// Review 23 WR-01: a failed remote HEAD write is a conflict whose
+        /// body names a held lock and carries no Git stderr.
+        #[test]
+        fn public_refresh_refusal_names_a_held_lock_without_git_stderr() {
+            let failure = crate::api::RefreshFailure::Resolve(
+                baude_core::git::DefaultBranchUnavailable::RecordFailed {
+                    remote: "origin".into(),
+                    lock_held: true,
+                    detail: "fatal: Unable to create '/srv/repo/.git/refs/remotes/origin/HEAD.lock': File exists".into(),
+                },
+            );
+
+            let (status, body) = crate::api::public_refresh_refusal(7, &failure);
+
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body.contains("refs/remotes/origin/HEAD.lock exists"),
+                "{body}"
+            );
+            assert!(!body.contains("File exists"), "{body}");
+            assert!(!body.contains("/srv/repo"), "{body}");
+            assert!(!body.contains("cannot perform"), "{body}");
         }
 
         #[test]

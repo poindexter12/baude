@@ -1045,6 +1045,17 @@ pub enum DefaultBranchUnavailable {
     },
     /// The remote query was cancelled, by quit, before it decided.
     QueryCancelled,
+    /// Git refused to write `refs/remotes/<remote>/HEAD` although the HEAD
+    /// still held the value the proposal expected, so no race happened. Git
+    /// can perform the write; something local stops it: a lock file a crashed
+    /// git left (`lock_held`), a permission error or a full disk. `detail` is
+    /// Git's stderr, kept for Display and debugging and never shown publicly
+    /// (review 23 WR-01).
+    RecordFailed {
+        remote: String,
+        lock_held: bool,
+        detail: String,
+    },
 }
 
 impl fmt::Display for DefaultBranchUnavailable {
@@ -1100,6 +1111,15 @@ impl fmt::Display for DefaultBranchUnavailable {
             Self::QueryCancelled => {
                 write!(f, "the remote query was cancelled; nothing was recorded")
             }
+            Self::RecordFailed {
+                remote,
+                lock_held,
+                detail,
+            } => write!(
+                f,
+                "{}: {detail}",
+                Self::record_failed_message(remote, *lock_held)
+            ),
         }
     }
 }
@@ -1118,6 +1138,9 @@ impl DefaultBranchUnavailable {
             Self::UnsupportedCommand { operation, .. } => {
                 format!("installed Git cannot perform {operation}")
             }
+            Self::RecordFailed {
+                remote, lock_held, ..
+            } => Self::record_failed_message(remote, *lock_held),
             // These Display texts name only remotes, refs and fixed reasons.
             Self::DetachedMainHead
             | Self::UnbornMainHead { .. }
@@ -1129,6 +1152,21 @@ impl DefaultBranchUnavailable {
             | Self::UnfetchedRemoteDefault { .. }
             | Self::DirectRemoteHead { .. }
             | Self::QueryCancelled => self.to_string(),
+        }
+    }
+
+    /// The fixed text of a [`Self::RecordFailed`], without Git's stderr. A
+    /// held lock is named, since it is local and carries no credential, and
+    /// is the cause that otherwise fails every retry the same way.
+    fn record_failed_message(remote: &str, lock_held: bool) -> String {
+        if lock_held {
+            format!(
+                "Git could not record refs/remotes/{remote}/HEAD because the lock file refs/remotes/{remote}/HEAD.lock exists in the repository's Git directory; if no git command is running, delete it, then refresh"
+            )
+        } else {
+            format!(
+                "Git could not record refs/remotes/{remote}/HEAD; check the repository's permissions and free disk space, then refresh"
+            )
         }
     }
 }
@@ -2599,7 +2637,7 @@ fn record_remote_head(
                 Ok(now) if now != *expected => DefaultBranchUnavailable::ProposalStale {
                     reason: "recorded remote HEAD changed while recording",
                 },
-                _ => unsupported_from_output(OPERATION, &output),
+                _ => record_failed(snapshot, remote, &output),
             });
         }
         return Ok(());
@@ -2616,9 +2654,37 @@ fn record_remote_head(
         OPERATION,
     )?;
     if !written.status.success() {
-        return Err(unsupported_from_output(OPERATION, &written));
+        return Err(record_failed(snapshot, remote, &written));
     }
     Ok(())
+}
+
+/// A failed write of `refs/remotes/<remote>/HEAD` that was not a race. The
+/// installed Git can perform it, so this is never `UnsupportedCommand`; the
+/// public text names a held lock, the one cause that fails every retry the
+/// same way until a person removes it (review 23 WR-01).
+fn record_failed(
+    snapshot: &RepositorySnapshot,
+    remote: &str,
+    output: &Output,
+) -> DefaultBranchUnavailable {
+    let lock = snapshot
+        .common_dir
+        .join("refs/remotes")
+        .join(remote)
+        .join("HEAD.lock");
+    DefaultBranchUnavailable::RecordFailed {
+        remote: remote.to_owned(),
+        lock_held: lock.exists(),
+        detail: format!(
+            "status {}: {}",
+            output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 /// Where an ensured default checkout came from.
@@ -7840,13 +7906,83 @@ mod tests {
             assert!(
                 matches!(
                     &result,
-                    Err(DefaultBranchUnavailable::UnsupportedCommand {
-                        operation: "record remote HEAD",
+                    Err(DefaultBranchUnavailable::RecordFailed {
+                        remote,
+                        lock_held: true,
                         detail,
-                    }) if detail.contains(".lock")
+                    }) if remote == "origin" && detail.contains(".lock")
                 ),
-                "a held lock is Git's failure, not a race: {result:?}"
+                "a held lock is a failed write, not a race and not a Git version gap: {result:?}"
             );
+            // Review 23 WR-01: the public text names the lock, so the user can
+            // clear the one cause that fails every retry, and says nothing of
+            // the installed Git lacking the feature.
+            let public = result.unwrap_err().public_message();
+            assert!(
+                public.contains("refs/remotes/origin/HEAD.lock exists"),
+                "{public}"
+            );
+            assert!(!public.contains("cannot perform"), "{public}");
+            assert!(
+                !public.contains(&*repo.to_string_lossy()),
+                "no Git stderr or local path: {public}"
+            );
+            assert_eq!(after, (Some(0), "refs/remotes/origin/main".to_owned()));
+        }
+
+        /// Review 23 WR-01: a write Git refuses with no lock held, here a
+        /// remote-tracking directory the user cannot write, is a failed write
+        /// whose public text points at permissions and space, never at the
+        /// lock and never at the installed Git.
+        #[test]
+        fn record_remote_head_reports_an_unwritable_ref_directory_without_a_lock() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("unwritable refs", "main");
+            git_run(
+                &repo,
+                &["update-ref", "refs/remotes/origin/release", "main"],
+            );
+            record_origin_head(&repo, "main");
+            let dir = repo.join(".git/refs/remotes/origin");
+            let original = std::fs::metadata(&dir).unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Root ignores directory modes, so the fixture would not model
+            // a refused write there; check it does before trusting it.
+            let probe = dir.join("probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                std::fs::remove_file(&probe).unwrap();
+                std::fs::set_permissions(&dir, original).unwrap();
+                eprintln!("skipped: directory modes do not bind this user");
+                return;
+            }
+            let snapshot = discover_repository(&repo).unwrap();
+            let expected = ObservedHead::Symbolic {
+                target: "refs/remotes/origin/main".into(),
+            };
+
+            let result = record_remote_head(&snapshot, "origin", "release", &expected);
+            std::fs::set_permissions(&dir, original).unwrap();
+            let after = git_read(
+                &repo,
+                &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"],
+            );
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(DefaultBranchUnavailable::RecordFailed {
+                        lock_held: false,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+            let public = result.unwrap_err().public_message();
+            assert!(public.contains("permissions"), "{public}");
+            assert!(!public.contains(".lock"), "{public}");
+            assert!(!public.contains("cannot perform"), "{public}");
             assert_eq!(after, (Some(0), "refs/remotes/origin/main".to_owned()));
         }
 
@@ -7870,6 +8006,14 @@ mod tests {
             );
             assert!(command.to_string().contains("secret-token"));
             assert_eq!(unfetched.public_message(), unfetched.to_string());
+            let record = DefaultBranchUnavailable::RecordFailed {
+                remote: "origin".into(),
+                lock_held: true,
+                detail: "fatal: Unable to create '/home/someone/repo/.git/refs/remotes/origin/HEAD.lock': File exists".into(),
+            };
+            assert!(record.to_string().contains("File exists"));
+            assert!(!record.public_message().contains("File exists"));
+            assert!(!record.public_message().contains("/home/someone"));
             assert_eq!(
                 DefaultBranchUnavailable::QueryCancelled.public_message(),
                 DefaultBranchUnavailable::QueryCancelled.to_string()

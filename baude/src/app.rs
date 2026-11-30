@@ -14286,9 +14286,9 @@ mod tests {
     }
 
     /// Review 23 WR-06: when Git fails a write during an add, here over a
-    /// stale `HEAD.lock` a crashed git left, the TUI names the operation and
-    /// never shows Git's stderr, the rule the daemon applies to the same
-    /// value.
+    /// stale `HEAD.lock` a crashed git left, the TUI never shows Git's
+    /// stderr, the rule the daemon applies to the same value. Review 23
+    /// WR-01: it names the lock to remove, not a Git version gap.
     #[test]
     fn online_add_shows_no_git_stderr_when_recording_fails() {
         let fixture = admission_repo_cloned("online-lock-held");
@@ -14306,10 +14306,14 @@ mod tests {
         kill_all_and_reap(&mut app);
         std::fs::remove_file(&lock).unwrap();
 
+        let lock_text = lock.to_string_lossy().into_owned();
         assert!(
-            message.as_deref().is_some_and(
-                |m| m.contains("cannot perform record remote HEAD") && !m.contains(".lock")
-            ),
+            message.as_deref().is_some_and(|m| {
+                m.contains("refs/remotes/origin/HEAD.lock exists")
+                    && !m.contains("cannot perform")
+                    && !m.contains("File exists")
+                    && !m.contains(&lock_text)
+            }),
             "message: {message:?}"
         );
         assert_eq!(recorded, None, "nothing was recorded");
