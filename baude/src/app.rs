@@ -7282,6 +7282,39 @@ impl App {
                     if let Some(removed) =
                         suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
                     {
+                        // With no default row there is no checkout to
+                        // reconcile, so the only health such a repository can
+                        // carry is a default-branch refusal, and this answer
+                        // just resolved one. Admission's own removed-primary
+                        // path saves it Available the same way. Clearing it
+                        // here repairs a refusal saved before review 23 CR-01
+                        // stopped writing it.
+                        let refused = self
+                            .repository_state
+                            .repositories
+                            .iter()
+                            .find(|saved| saved.key == repository)
+                            .is_some_and(|saved| {
+                                matches!(
+                                    saved.health,
+                                    RepositoryHealth::Unavailable(UnavailableCause::Other(_))
+                                )
+                            });
+                        if refused {
+                            let before = self.repository_state.clone();
+                            if let Some(saved) = self
+                                .repository_state
+                                .repositories
+                                .iter_mut()
+                                .find(|saved| saved.key == repository)
+                            {
+                                saved.health = RepositoryHealth::Available;
+                            }
+                            if let Err(save) = self.save_refresh_change(before) {
+                                self.set_message(format!("{summary}; {save}"));
+                                return;
+                            }
+                        }
                         self.set_message(if removed.is_dir() {
                             format!(
                                 "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
@@ -7347,6 +7380,26 @@ impl App {
             }
             Err(error) => {
                 if primary.is_some() {
+                    self.set_message(format!("{name}: {error}"));
+                    return;
+                }
+                // No default row is not always a failed add (review 23
+                // CR-01). A default checkout the user removed with `D` leaves
+                // the repository Available with its other rows, and a refusal
+                // there must not make it unavailable: `w` and Enter would be
+                // refused until the removed folder was reopened. Only a
+                // repository already refused, a failed add, takes the new
+                // refusal as its state.
+                let available = self
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .find(|saved| saved.key == repository)
+                    .is_some_and(|saved| saved.health == RepositoryHealth::Available);
+                if available
+                    || suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
+                        .is_some()
+                {
                     self.set_message(format!("{name}: {error}"));
                     return;
                 }
@@ -15122,6 +15175,185 @@ mod tests {
             fact_after_refresh, fact_after_removal,
             "the removed-primary entry stands"
         );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {message:?}"
+        );
+    }
+
+    /// Remove the default checkout the way a user does: select it, press
+    /// `D`, confirm. Returns whether the confirm modal opened, the message
+    /// after confirming, and the removed-primary fact the store then holds.
+    fn remove_default_with_d(
+        app: &mut App,
+        common_dir: &Path,
+    ) -> (bool, Option<String>, Option<PathBuf>) {
+        let Some(primary) = primary_key_of(app, common_dir) else {
+            return (false, None, None);
+        };
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(app);
+        let modal_opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let message = last_message(app).map(str::to_owned);
+        (modal_opened, message, removed_primary_fact(common_dir))
+    }
+
+    /// The repository's health as the state file under `state_root` holds it.
+    fn saved_health_at(
+        state_root: &Path,
+        key: baude_core::repository::RepositoryKey,
+    ) -> Option<RepositoryHealth> {
+        saved_state_at(state_root)
+            .repositories
+            .into_iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health)
+    }
+
+    /// Review 23 CR-01: after `D` removed the default checkout the
+    /// repository stays Available, and a refresh the remote refuses, here
+    /// a renamed default this clone has not fetched with nothing recorded,
+    /// must not make it unavailable, in memory or on disk. After the user
+    /// fetches, the next refresh succeeds and the repository is still
+    /// Available, so `w` and Enter on the parent were never refused.
+    #[test]
+    fn refresh_default_refusal_leaves_a_removed_primary_repository_available() {
+        let fixture = admission_repo_cloned("refresh-removed-refused");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let (modal_opened, removal_message, removed) = remove_default_with_d(&mut app, &common_dir);
+        let health_after_removal = repository_health(&app, key);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        git(&origin, &["branch", "renamed", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let refused_message = last_message(&app).map(str::to_owned);
+        let health_after_refusal = repository_health(&app, key);
+        let saved_after_refusal = saved_health_at(&state_root, key);
+        let kind_after_refusal = app.selected_action_view().map(|view| view.kind);
+
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let fetched_message = last_message(&app).map(str::to_owned);
+        let health_after_fetch = repository_health(&app, key);
+        let saved_after_fetch = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            removed.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert_eq!(health_after_removal, Some(RepositoryHealth::Available));
+        assert!(
+            refused_message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "the remote refused with the unfetched default: {refused_message:?}"
+        );
+        assert_eq!(
+            health_after_refusal,
+            Some(RepositoryHealth::Available),
+            "the refusal did not make the repository unavailable; message: {refused_message:?}"
+        );
+        assert_eq!(
+            saved_after_refusal,
+            Some(RepositoryHealth::Available),
+            "nor did it write Unavailable to the state file"
+        );
+        assert_eq!(
+            kind_after_refusal,
+            Some(crate::hierarchy::ActionKind::Repository),
+            "the parent keeps its available actions, w and Enter"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/renamed"));
+        assert_eq!(
+            health_after_fetch,
+            Some(RepositoryHealth::Available),
+            "message: {fetched_message:?}"
+        );
+        assert_eq!(saved_after_fetch, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert!(
+            fetched_message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {fetched_message:?}"
+        );
+    }
+
+    /// Review 23 CR-01, the repair half: a removed-primary repository whose
+    /// state file already holds a default-branch refusal, as a build before
+    /// the fix wrote it, is Available again, in memory and on disk, once a
+    /// refresh resolves the default.
+    #[test]
+    fn refresh_default_clears_a_saved_refusal_on_a_removed_primary_repository() {
+        let fixture = admission_repo_cloned("refresh-removed-repaired");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let (modal_opened, removal_message, removed) = remove_default_with_d(&mut app, &common_dir);
+        let refusal = baude_core::git::DefaultBranchUnavailable::UnfetchedRemoteDefault {
+            remote: "origin".into(),
+            branch: "renamed".into(),
+        };
+        if let Some(saved) = app
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|repository| repository.key == key)
+        {
+            saved.health =
+                RepositoryHealth::Unavailable(UnavailableCause::Other(refusal.to_string()));
+        }
+        app.save();
+        let saved_before = saved_health_at(&state_root, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            removed.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert!(
+            matches!(saved_before, Some(RepositoryHealth::Unavailable(_))),
+            "the fixture starts from a saved refusal: {saved_before:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
         assert!(
             message
                 .as_deref()
