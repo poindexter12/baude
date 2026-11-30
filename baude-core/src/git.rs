@@ -943,6 +943,14 @@ pub struct RepositoryIdentity {
     ino: u64,
 }
 
+impl RepositoryIdentity {
+    /// The canonical common dir this identity was read from, for matching a
+    /// saved repository row before the directory object is compared.
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+}
+
 /// The identity of `snapshot`'s repository, read from its common dir now.
 pub fn repository_identity(snapshot: &RepositorySnapshot) -> std::io::Result<RepositoryIdentity> {
     use std::os::unix::fs::MetadataExt;

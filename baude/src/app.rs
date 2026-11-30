@@ -346,6 +346,12 @@ enum SidebarAction {
     /// `D`: the Phase 18 kill-then-remove path over `removal::remove`, offered
     /// on every local row kind (D-01, D-02).
     RemoveProject,
+    /// `r` on a repository parent row, available or not: ask that
+    /// repository's remote for its default branch again, in the background.
+    /// CONTEXT "Settled after research": the refresh is `r` on a repository
+    /// parent row, no new key. The default child's retry stays on `r` on the
+    /// child row, and Enter on the parent still reopens.
+    RefreshDefault,
     Refuse(SidebarRefusal),
 }
 
@@ -423,6 +429,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('r') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteRestart,
+            _ if view.repository_parent => SidebarAction::RefreshDefault,
             _ => match view.capability {
                 Some(lifecycle::LifecycleCapability::RetryReopen) => SidebarAction::RetryReopen,
                 Some(lifecycle::LifecycleCapability::RetryRecovery) => SidebarAction::RetryRecovery,
@@ -491,6 +498,15 @@ enum PendingPurpose {
     Add {
         path: PathBuf,
         common_dir: PathBuf,
+        identity: git::RepositoryIdentity,
+    },
+    /// `r` on the parent row of a repository already in state. `identity`
+    /// is the repository the refresh started for, captured at dispatch: the
+    /// completion applies nothing unless the saved row still names its
+    /// common dir and the saved main worktree still holds that same
+    /// directory object (review cycle 2, 23-04 HIGH applies to refresh too).
+    Refresh {
+        repository: RepositoryKey,
         identity: git::RepositoryIdentity,
     },
 }
@@ -6249,6 +6265,7 @@ impl App {
                     SidebarAction::RetryRecovery => self.retry_selected_recovery(),
                     SidebarAction::Remove => self.prepare_selected_removal(),
                     SidebarAction::RemoveProject => self.open_remove_project_modal(),
+                    SidebarAction::RefreshDefault => self.refresh_selected_repository_default(),
                     SidebarAction::Shell => self.toggle_shell(true),
                     SidebarAction::Editor => self.open_editor_for_selection(),
                     SidebarAction::Info => self.modal = Modal::Info,
@@ -6883,6 +6900,10 @@ impl App {
                 PendingPurpose::Add { path, identity, .. } => {
                     self.complete_add(path, identity, pending.name, result)
                 }
+                PendingPurpose::Refresh {
+                    repository,
+                    identity,
+                } => self.complete_refresh(repository, identity, pending.name, result),
             }
         }
         // Keep a visible heartbeat while queries run (messages expire).
@@ -7036,6 +7057,201 @@ impl App {
         self.set_message(default_unavailable_message(error));
     }
 
+    /// `r` on a repository parent row: ask the selected repository's remote
+    /// for its default branch again, on a worker (CONTEXT "Settled after
+    /// research": background, the row shows resolving). Nothing is written
+    /// here; `complete_refresh` revalidates and applies on the UI thread.
+    fn refresh_selected_repository_default(&mut self) {
+        let Some(SelId::Repository(key)) = self.selected_id else {
+            return;
+        };
+        let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+        else {
+            return;
+        };
+        let main_worktree = repository.observed_main_worktree.to_path_buf();
+        let saved_common = repository.observed_common_dir.clone();
+        let name = repository_display_name(&main_worktree);
+        if self.default_resolution_pending(key) {
+            self.set_message(format!(
+                "still asking the remote for {name}'s default branch"
+            ));
+            return;
+        }
+        let moved = format!(
+            "cannot refresh {name}: the repository is no longer at its saved path; open it again"
+        );
+        let snapshot = match git::discover_repository(&main_worktree) {
+            Ok(snapshot) if PersistedPath::from_path(&snapshot.common_dir) == saved_common => {
+                snapshot
+            }
+            _ => {
+                self.set_message(moved);
+                return;
+            }
+        };
+        let identity = match git::repository_identity(&snapshot) {
+            Ok(identity) => identity,
+            Err(_) => {
+                self.set_message(moved);
+                return;
+            }
+        };
+        self.set_message(format!("asking the remote for {name}'s default branch…"));
+        self.spawn_default_resolution(
+            PendingPurpose::Refresh {
+                repository: key,
+                identity,
+            },
+            name,
+            snapshot,
+        );
+        if self.default_resolution_pending(key) {
+            // Folder scoping never hides the row being refreshed.
+            self.pinned_in_context.insert(key);
+        }
+    }
+
+    /// Finish a refresh on the UI thread. Each step that fails sets a
+    /// message and returns with nothing applied: the repository row must
+    /// still exist with the common dir the refresh started with, the
+    /// repository must be free to reserve, and its saved main worktree must
+    /// still hold the same directory object. Only then is the proposal
+    /// applied (review 23-04 and 23-06: revalidate identity and request
+    /// ownership, then apply).
+    ///
+    /// The one `reserve()` guard taken here is held to the end of the
+    /// function, and nothing called while it is held may request a second
+    /// reservation for the same repository: no `ensure_primary` and no
+    /// `reopen_checkout`, whose `reserve_reopen` would answer Busy (review
+    /// cycle 2, 23-06 HIGH).
+    fn complete_refresh(
+        &mut self,
+        repository: RepositoryKey,
+        identity: git::RepositoryIdentity,
+        name: String,
+        result: std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    ) {
+        let common = PersistedPath::from_path(identity.common_dir());
+        let Some(main_worktree) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository && saved.observed_common_dir == common)
+            .map(|saved| saved.observed_main_worktree.to_path_buf())
+        else {
+            self.set_message(format!(
+                "refresh of {name} discarded: the repository was removed"
+            ));
+            return;
+        };
+        let _reservation = match self.repository_reservations.reserve(repository) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                self.set_message(format!(
+                    "refresh of {name} discarded: the repository is busy; press r again"
+                ));
+                return;
+            }
+        };
+        let fresh = match git::discover_repository(&main_worktree) {
+            Ok(fresh)
+                if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
+            {
+                fresh
+            }
+            _ => {
+                self.set_message(format!(
+                    "refresh of {name} discarded: the repository is no longer at its saved path"
+                ));
+                return;
+            }
+        };
+        let primary = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == repository
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.key);
+        match result {
+            Ok(proposal) => {
+                let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
+                    Ok(default) => default,
+                    Err(error) => {
+                        self.set_message(format!("{name}: {error}; press r to ask again"));
+                        return;
+                    }
+                };
+                let summary = format!("{name}: {}", default.summary());
+                let Some(existing) = primary else {
+                    self.set_message(summary);
+                    return;
+                };
+                // Health comes only from reconciling the default checkout,
+                // never from the refresh (review 23-06 HIGH), and the row is
+                // never moved or rewritten here; moving it is Phase 24.
+                // Decided (review cycle 2, 23-06 MEDIUM): this is the
+                // reconciliation startup and reopen run, so a switch the user
+                // made in the primary checkout outside baude is recorded on
+                // the row as those paths record it, and the row keeps its
+                // path.
+                let before = self.repository_state.clone();
+                self.reconcile_primary(existing);
+                if let Err(save) = self.save_refresh_change(before) {
+                    self.set_message(format!("{summary}; {save}"));
+                    return;
+                }
+                let health = self
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .find(|saved| saved.key == repository)
+                    .map(|saved| saved.health.clone());
+                match health {
+                    Some(RepositoryHealth::Unavailable(cause)) => self.set_message(format!(
+                        "{summary}; the default checkout is still unavailable: {}",
+                        Self::unavailable_cause_text(&cause)
+                    )),
+                    _ => self.set_message(summary),
+                }
+            }
+            Err(error) => self.set_message(format!("{name}: {error}")),
+        }
+    }
+
+    /// Save a refresh's state change with the checked convention: on a
+    /// failed save persistence is marked dirty, and the state taken before
+    /// the change is restored unless the replacement was committed. Git
+    /// metadata the refresh already wrote stays: Git, not the state file,
+    /// owns it.
+    fn save_refresh_change(&mut self, before: RepositoryState) -> std::result::Result<(), String> {
+        if let Err(save) = self.save_durable_status() {
+            self.persistence_dirty = true;
+            if !save.replacement_committed() {
+                self.repository_state = before;
+            }
+            return Err(format!("state not saved: {save}"));
+        }
+        self.persistence_dirty = false;
+        Ok(())
+    }
+
+    /// An unavailable cause as a message names it: the text an `Other`
+    /// cause carries, else its label.
+    fn unavailable_cause_text(cause: &UnavailableCause) -> String {
+        match cause {
+            UnavailableCause::Other(text) => text.clone(),
+            cause => Self::unavailable_cause_label(Some(cause)).to_string(),
+        }
+    }
+
     /// Cancel every pending remote query, then join its worker. Each worker
     /// returns within one 20 ms poll of the cancel, after plan 23-03's
     /// cleanup has killed and reaped the query's process group, or after the
@@ -7060,12 +7276,18 @@ impl App {
                 PendingPurpose::Add {
                     common_dir: dir, ..
                 } => dir == common_dir,
+                PendingPurpose::Refresh { .. } => false,
             })
     }
 
     /// Whether a refresh of the repository `key` is waiting on its remote.
-    pub(crate) fn default_resolution_pending(&self, _key: RepositoryKey) -> bool {
-        false
+    pub(crate) fn default_resolution_pending(&self, key: RepositoryKey) -> bool {
+        self.pending_default_resolutions
+            .iter()
+            .any(|pending| match &pending.purpose {
+                PendingPurpose::Refresh { repository, .. } => *repository == key,
+                PendingPurpose::Add { .. } => false,
+            })
     }
 
     /// Display names of the repositories whose add is waiting on a remote,
@@ -10011,7 +10233,7 @@ mod tests {
                     SidebarAction::Open,
                     SidebarAction::Branch,
                     SidebarAction::Refuse(SidebarRefusal::RepositoryClose),
-                    SidebarAction::RetryReopen,
+                    SidebarAction::RefreshDefault,
                     SidebarAction::Refuse(SidebarRefusal::RepositoryRemove),
                     SidebarAction::Refuse(SidebarRefusal::RepositoryShell),
                     SidebarAction::Editor,
@@ -15271,6 +15493,7 @@ mod tests {
             can_activate_branch: false,
             can_close: false,
             can_remove,
+            repository_parent: kind == ActionKind::Repository,
         };
         let views = [
             view(ActionKind::Repository, false, None),

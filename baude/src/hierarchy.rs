@@ -78,6 +78,12 @@ pub struct ActionView {
     pub can_activate_branch: bool,
     pub can_close: bool,
     pub can_remove: bool,
+    /// The row is a repository parent, available or not. `r` there refreshes
+    /// the repository's default branch (CONTEXT "Settled after research":
+    /// `r` on a repository parent row, no new key), which an unavailable
+    /// parent needs most, so this is kept apart from `kind`, which folds an
+    /// unavailable parent into [`ActionKind::Unavailable`].
+    pub repository_parent: bool,
 }
 
 pub fn action_view(
@@ -121,6 +127,7 @@ pub fn action_view(
         can_activate_branch,
         can_close,
         can_remove,
+        repository_parent: matches!(selection, ActionSelection::Repository { .. }),
     }
 }
 
