@@ -5,16 +5,16 @@ milestone_name: Default Branch Fidelity
 current_phase: 23
 current_phase_name: Remote-Authoritative Default Branch
 status: executing
-stopped_at: Completed 23-03-PLAN.md
-last_updated: "2026-11-30T19:55:58.868Z"
+stopped_at: Completed 23-04-PLAN.md
+last_updated: "2026-11-30T20:35:36.879Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 23 execution started
-state_head: 3f14ad48f933ed38cbefa65c24c3380d341f2d08
+state_head: acf1f4fc1d0b6850596970ccc380d88948b1bbcf
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 7
-  completed_plans: 3
+  completed_plans: 4
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 23 (Remote-Authoritative Default Branch) — EXECUTING
-Plan: 4 of 7
+Plan: 5 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 23 execution started
 
@@ -136,6 +136,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 23 P01 | 24min | 3 tasks | 1 files |
 | Phase 23 P02 | 21min | 3 tasks | 2 files |
 | Phase 23 P03 | 65min | 3 tasks | 2 files |
+| Phase 23 P04 | 34min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -340,6 +341,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: No retry around a missed timing precondition, per ci.yml: whether ssh started is an explicit assertion
 - [Phase 23]: local_git gives every local resolver command an empty GIT_ALLOW_PROTOCOL; only ls-remote keeps a transport
 - [Phase 23]: Cancellation is a RemoteQueryCancel handle; a cancelled resolve is QueryCancelled and records nothing
+- [Phase 23]: 23-04: the online add runs propose on a worker and applies on the UI thread after an identity and persistence recheck; nothing durable exists while pending
+- [Phase 23]: 23-04: a refused online add is saved as an Unavailable parent and pinned into the folder context for the run
+- [Phase 23]: 23-04: the responsiveness test measures open against the query bound, not a fixed 500 ms, because local git time alone exceeded 500 ms under host load
 
 ### Pending Todos
 
@@ -445,8 +449,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T19:55:58.832Z
-Stopped at: Completed 23-03-PLAN.md
+Last session: 2026-11-30T20:35:36.803Z
+Stopped at: Completed 23-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
