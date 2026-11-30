@@ -6642,6 +6642,19 @@ impl App {
         }
     }
 
+    /// RED shape (23-04 Task 1): the online add poll, not yet implemented.
+    fn poll_default_resolutions(&mut self) {}
+
+    /// RED shape (23-04 Task 1): whether an add of `common_dir` is pending.
+    pub(crate) fn default_add_pending(&self, _common_dir: &Path) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_default_resolution_count(&self) -> usize {
+        0
+    }
+
     /// Poll background clones; open a session for each one that finished.
     /// A completion never steals focus from a pane the user is typing in —
     /// it only auto-selects the new session when the sidebar has focus.
@@ -12374,6 +12387,114 @@ mod tests {
             assert!(local_admission_route(route, false));
             assert!(!local_admission_route(route, true));
         }
+    }
+
+    /// Run the default-branch poll the way `tick` does, every 10 ms, until no
+    /// query is pending. The query runs on a worker thread, so a test that
+    /// added through `Open` or `CloneCompletion` must drain before it reads
+    /// the outcome. Draining with nothing pending returns at once.
+    fn drain_default_resolutions(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            app.poll_default_resolutions();
+            if app.pending_default_resolution_count() == 0 {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "a default branch query was still pending after 15 s; message: {:?}",
+                    last_message(app)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An `App` for the online add tests: local, the stand-in agent every
+    /// admission test uses, and the fixture's own state root.
+    fn online_add_app(fixture: &AdmissionRepo) -> (App, PathBuf) {
+        let state_root = fixture.root().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let mut app = App::new(fixture.path().to_path_buf());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.clone());
+        (app, state_root)
+    }
+
+    /// What `refs/remotes/origin/HEAD` names in `repo`, or `None` when it is
+    /// absent: `git symbolic-ref -q` exits 1 for a missing ref.
+    fn recorded_origin_head(repo: &Path) -> Option<String> {
+        let probe = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+            .output()
+            .unwrap();
+        probe
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&probe.stdout).trim().to_string())
+    }
+
+    fn has_repository(app: &App, common_dir: &Path) -> bool {
+        let common = PersistedPath::from_path(common_dir);
+        app.repository_state
+            .repositories
+            .iter()
+            .any(|repository| repository.observed_common_dir == common)
+    }
+
+    fn primary_default_branch(app: &App) -> Option<String> {
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
+            .and_then(|checkout| checkout.observed_branch.clone())
+    }
+
+    /// DEFR-02 on add: `n` on a repository new to state returns with nothing
+    /// in state while a worker asks the remote; the poll then records the
+    /// remote's answer and derives the default row from it.
+    #[test]
+    fn online_add_records_the_remote_default_before_deriving_the_primary() {
+        let fixture = admission_repo("online-add");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let row_while_pending = has_repository(&app, &common_dir);
+        let primary_while_pending = primary_default_branch(&app);
+
+        drain_default_resolutions(&mut app);
+        let row_after = has_repository(&app, &common_dir);
+        let primary_after = primary_default_branch(&app);
+        let recorded = recorded_origin_head(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            pending,
+            "the add is pending right after n; message: {message:?}"
+        );
+        assert!(
+            !row_while_pending,
+            "no SavedRepository exists while the remote is asked"
+        );
+        assert_eq!(primary_while_pending, None, "no default row while pending");
+        assert!(row_after, "the repository row exists once the answer lands");
+        assert_eq!(
+            primary_after.as_deref(),
+            Some("refs/heads/main"),
+            "the default row is on the remote's default; message: {message:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the remote's answer is recorded as origin/HEAD"
+        );
     }
 
     #[test]
