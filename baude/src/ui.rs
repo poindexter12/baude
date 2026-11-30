@@ -468,6 +468,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                     focused,
                     width,
                     app.show_archived,
+                    app.default_resolution_pending(parent.key),
                 )
             }
             LocalRow::Checkout(child) => {
@@ -583,6 +584,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list_area);
 }
 
+/// `resolving` is a refresh of this repository waiting on its remote: the
+/// aggregate then reads `resolving…`, ahead of every other aggregate, in the
+/// style and width reservation of the pending-add line.
+#[allow(clippy::too_many_arguments)]
 fn repository_row(
     lines: &mut Vec<Line<'static>>,
     row: &LocalRepositoryRow,
@@ -590,6 +595,7 @@ fn repository_row(
     focused: bool,
     width: usize,
     show_archived: bool,
+    resolving: bool,
 ) {
     // No textual "repo" label: the italic dim name plus the indented children
     // beneath it carry the repository-parent meaning.
@@ -604,7 +610,9 @@ fn repository_row(
     };
     let fully_archived =
         row.child_count > 0 && row.archived_count == row.child_count && !show_archived;
-    let aggregate = if !matches!(row.health, RepositoryHealth::Available) {
+    let aggregate = if resolving {
+        RESOLVING.to_string()
+    } else if !matches!(row.health, RepositoryHealth::Available) {
         "unavailable".to_string()
     } else if row.waiting_count == 1 {
         "1 waiting".to_string()
@@ -629,7 +637,7 @@ fn repository_row(
     let used = Line::from(spans.clone()).width() + cell_width(&aggregate);
     if !aggregate.is_empty() {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-        let aggregate_style = if matches!(row.health, RepositoryHealth::Available) {
+        let aggregate_style = if resolving || matches!(row.health, RepositoryHealth::Available) {
             Style::default().fg(Color::DarkGray)
         } else {
             Style::default().fg(Color::Yellow)
@@ -646,11 +654,13 @@ fn repository_row(
     });
 }
 
+/// The aggregate a repository row shows while its default branch is asked.
+const RESOLVING: &str = "resolving…";
+
 /// The transient line for a repository whose add is waiting on its remote:
 /// the name in the repository-row style and a right-aligned `resolving…`
 /// aggregate, with the same width reservation as [`repository_row`].
 fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, width: usize) {
-    const RESOLVING: &str = "resolving…";
     let name_style = Style::default()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::ITALIC);

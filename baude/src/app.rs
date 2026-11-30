@@ -2005,6 +2005,12 @@ impl App {
         for key in &self.pinned_in_context {
             ids.insert(LocalRowId::Repository(*key));
         }
+        // A repository being refreshed stays visible, pinned or not.
+        for pending in &self.pending_default_resolutions {
+            if let PendingPurpose::Refresh { repository, .. } = &pending.purpose {
+                ids.insert(LocalRowId::Repository(*repository));
+            }
+        }
         Some(ids)
     }
 
@@ -6250,6 +6256,8 @@ impl App {
                             | SidebarAction::Close
                             | SidebarAction::RetryReopen
                             | SidebarAction::Remove
+                            // A refresh can save state.
+                            | SidebarAction::RefreshDefault
                     )
                     && !standalone_close_retry
                 {
@@ -7149,6 +7157,17 @@ impl App {
             ));
             return;
         };
+        // The flags can change while the remote is asked (review 23-06
+        // MEDIUM): the dispatch gate alone does not cover the write.
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(format!(
+                "refresh of {name} discarded: {PERSISTENCE_ACTION_REFUSAL}"
+            ));
+            return;
+        }
         let _reservation = match self.repository_reservations.reserve(repository) {
             Ok(reservation) => reservation,
             Err(_) => {
@@ -14387,7 +14406,8 @@ mod tests {
         assert!(
             frame
                 .iter()
-                .any(|line| line.contains("hidden-sibling") && line.contains("resolving…")),
+                // The 24-cell sidebar truncates the name from the left.
+                .any(|line| line.contains("en-sibling") && line.contains("resolving…")),
             "the scoped-out repository row shows resolving:\n{}",
             frame.join("\n")
         );
