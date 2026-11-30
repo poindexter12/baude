@@ -2141,6 +2141,25 @@ fn first_observe_delay() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs once after the query's process group is set up, before
+    /// the loop first observes the leader, so a test can unwind from there.
+    static AFTER_QUERY_SPAWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A no-op outside tests; under test, runs the installed [`AFTER_QUERY_SPAWN`] hook once.
+fn after_query_spawn() {
+    #[cfg(test)]
+    {
+        let hook = AFTER_QUERY_SPAWN.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// A remote's answer to "what is your HEAD?".
 #[derive(Debug, PartialEq, Eq)]
 enum RemoteAnswer {
@@ -2161,31 +2180,51 @@ enum RemoteAnswer {
 fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAnswer {
     use std::os::unix::process::CommandExt;
 
-    /// [`cleanup_query_group`] for a spawned query: SIGKILL to the whole group,
-    /// then the leader's exit status.
-    fn end_query(
-        child: &mut std::process::Child,
+    /// The spawned query's process group. Every path ends it through
+    /// [`QueryGroup::end`]; dropping one that was never ended, when this
+    /// thread unwinds from a panic between spawn and an end, ends it the
+    /// same way, so the group never outlives its query on this thread
+    /// (review 23 WR-02).
+    struct QueryGroup {
+        child: std::process::Child,
         pgid: libc::pid_t,
-        leader: LeaderState,
-    ) -> Option<std::process::ExitStatus> {
-        let mut status = None;
-        cleanup_query_group(
-            leader,
-            || {
-                // SAFETY: the leader is unreaped, so -pgid can only name the group
-                // setsid created for this query. ESRCH, an empty group, is ignored.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            },
-            || {
-                status = match leader {
-                    LeaderState::Unobservable => child.try_wait().ok().flatten(),
-                    LeaderState::Running | LeaderState::Exited => child.wait().ok(),
-                };
-            },
-        );
-        status
+        ended: bool,
+    }
+
+    impl QueryGroup {
+        /// [`cleanup_query_group`] for a spawned query: SIGKILL to the whole
+        /// group, then the leader's exit status.
+        fn end(&mut self, leader: LeaderState) -> Option<std::process::ExitStatus> {
+            self.ended = true;
+            let (child, pgid) = (&mut self.child, self.pgid);
+            let mut status = None;
+            cleanup_query_group(
+                leader,
+                || {
+                    // SAFETY: the leader is unreaped, so -pgid can only name the group
+                    // setsid created for this query. ESRCH, an empty group, is ignored.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                },
+                || {
+                    status = match leader {
+                        LeaderState::Unobservable => child.try_wait().ok().flatten(),
+                        LeaderState::Running | LeaderState::Exited => child.wait().ok(),
+                    };
+                },
+            );
+            status
+        }
+    }
+
+    impl Drop for QueryGroup {
+        fn drop(&mut self) {
+            if !self.ended {
+                let leader = observe_leader(self.pgid);
+                self.end(leader);
+            }
+        }
     }
 
     if query.cancelled() {
@@ -2227,40 +2266,45 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
             Ok(())
         });
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let mut group = match command.spawn() {
+        Ok(child) => QueryGroup {
+            pgid: child.id() as libc::pid_t,
+            child,
+            ended: false,
+        },
         Err(error) => {
             return RemoteAnswer::Silent(RemoteSilence::Unreachable {
                 detail: error.to_string(),
             })
         }
     };
-    let pgid = child.id() as libc::pid_t;
-    let mut stdout = QueryPipe::new(child.stdout.take(), STDOUT_CAP);
-    let mut stderr = QueryPipe::new(child.stderr.take(), STDERR_CAP);
+    let pgid = group.pgid;
+    let mut stdout = QueryPipe::new(group.child.stdout.take(), STDOUT_CAP);
+    let mut stderr = QueryPipe::new(group.child.stderr.take(), STDERR_CAP);
     for fd in [stdout.fd(), stderr.fd()].into_iter().flatten() {
         if let Err(error) = set_nonblocking(fd) {
-            end_query(&mut child, pgid, observe_leader(pgid));
+            group.end(observe_leader(pgid));
             return RemoteAnswer::Silent(RemoteSilence::Unreachable {
                 detail: format!("could not read git ls-remote: {error}"),
             });
         }
     }
     first_observe_delay();
+    after_query_spawn();
 
     let status = loop {
         let leader = observe_leader(pgid);
         match settle_query(&leader, query.cancelled(), query.expired()) {
             QueryStep::Cancel => {
-                end_query(&mut child, pgid, leader);
+                group.end(leader);
                 return RemoteAnswer::Cancelled;
             }
             QueryStep::Expire => {
-                end_query(&mut child, pgid, leader);
+                group.end(leader);
                 return RemoteAnswer::Silent(RemoteSilence::TimedOut);
             }
             QueryStep::Abandon => {
-                end_query(&mut child, pgid, LeaderState::Unobservable);
+                group.end(LeaderState::Unobservable);
                 return RemoteAnswer::Silent(RemoteSilence::Unreachable {
                     detail: "could not observe git ls-remote".into(),
                 });
@@ -2269,7 +2313,7 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
                 let mut budget = FINAL_DRAIN_BUDGET;
                 stdout.drain(&mut budget);
                 stderr.drain(&mut budget);
-                break end_query(&mut child, pgid, leader);
+                break group.end(leader);
             }
             QueryStep::Wait => {
                 let (stdout_ready, stderr_ready) =
@@ -2281,7 +2325,7 @@ fn query_remote_head(repo: &Path, remote: &str, query: &RemoteQuery) -> RemoteAn
                     stderr.read_once();
                 }
                 if stdout.overflowed {
-                    end_query(&mut child, pgid, leader);
+                    group.end(leader);
                     return RemoteAnswer::Silent(RemoteSilence::NoSymref);
                 }
             }
@@ -8434,6 +8478,40 @@ mod tests {
                 recorded_remote_head(&repo, "origin").0,
                 Some(1),
                 "a cancelled query records nothing"
+            );
+        }
+
+        /// Review 23 WR-02: a thread that unwinds out of a running query, a
+        /// panic after spawn and before any end, still kills its process
+        /// group, ssh included, and reaps the leader.
+        #[test]
+        fn remote_query_unwinding_out_of_the_loop_kills_its_group() {
+            use crate::git::AFTER_QUERY_SPAWN;
+            let fixture = GitFixture::new();
+            let (repo, _origin) = fixture.pushed("unwind", "main");
+            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            use_ssh_double(&repo, "origin", &double);
+            let pid_file = double.pid_file.clone();
+            AFTER_QUERY_SPAWN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let pid = SshDouble::await_pid(&pid_file, Duration::from_secs(20));
+                    panic!("unwinding out of the query; ssh double {pid:?}");
+                }));
+            });
+
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                query_remote_head(
+                    &repo,
+                    "origin",
+                    &RemoteQuery::within(Duration::from_secs(60)),
+                )
+            }));
+            AFTER_QUERY_SPAWN.with(|hook| hook.borrow_mut().take());
+            let pid = started_ssh(&double);
+            assert!(unwound.is_err(), "the hook unwound out of the query");
+            assert!(
+                process_is_gone(pid, Duration::from_secs(5)),
+                "the ssh double {pid} outlived the unwound query"
             );
         }
 

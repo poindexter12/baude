@@ -526,11 +526,47 @@ struct PendingDefaultResolution {
     /// The repository's display name, for the sidebar line and messages.
     name: String,
     /// Quit cancels the query through this; see `cancel_default_resolutions`.
-    cancel: git::RemoteQueryCancel,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: QueryWorker,
     rx: std::sync::mpsc::Receiver<
         std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
     >,
+}
+
+/// The thread running one default-branch query, with the handle that
+/// cancels it. Dropping one whose worker was not joined cancels the query and
+/// joins the worker, which kills and reaps the query's process group within
+/// one poll. So every path that drops the App ends its queries: a quit, an
+/// error out of the run loop, and unwinding from a panic on the UI thread,
+/// which drops the App on its way out of `main` (review 23 WR-02). A signal
+/// that ends the process without unwinding, SIGHUP when the terminal closes
+/// or SIGTERM, runs no destructor: its query is ended by nothing until git
+/// and ssh exit on their own.
+struct QueryWorker {
+    cancel: git::RemoteQueryCancel,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QueryWorker {
+    /// Ask the query to end; the worker sees it within one poll.
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Wait for the worker to return, once.
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for QueryWorker {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.cancel();
+            self.join();
+        }
+    }
 }
 
 /// What `App::admit_with` does with the default row it admitted.
@@ -6969,8 +7005,10 @@ impl App {
                 .push(PendingDefaultResolution {
                     purpose,
                     name,
-                    cancel,
-                    worker: Some(worker),
+                    worker: QueryWorker {
+                        cancel,
+                        worker: Some(worker),
+                    },
                     rx,
                 }),
             Err(error) => self.set_message(format!(
@@ -7024,10 +7062,8 @@ impl App {
                 Err(TryRecvError::Disconnected) => None,
             };
             let mut pending = self.pending_default_resolutions.remove(i);
-            if let Some(worker) = pending.worker.take() {
-                // The worker has sent, or died; either way it is finishing.
-                let _ = worker.join();
-            }
+            // The worker has sent, or died; either way it is finishing.
+            pending.worker.join();
             let Some(result) = received else {
                 self.set_message(format!("{}: default branch worker died", pending.name));
                 continue;
@@ -7518,13 +7554,13 @@ impl App {
     /// cleanup has killed and reaped the query's process group, or after the
     /// local git command it is running. Answers are dropped unapplied.
     fn cancel_default_resolutions(&mut self) {
+        // Every query is cancelled before any is joined, so they end
+        // together rather than one poll after another.
         for pending in &self.pending_default_resolutions {
-            pending.cancel.cancel();
+            pending.worker.cancel();
         }
         for mut pending in self.pending_default_resolutions.drain(..) {
-            if let Some(worker) = pending.worker.take() {
-                let _ = worker.join();
-            }
+            pending.worker.join();
         }
     }
 
@@ -13742,6 +13778,37 @@ mod tests {
             "the query was cancelled and reaped"
         );
         assert_eq!(app.pending_default_resolution_count(), 0, "nothing pending");
+    }
+
+    /// Review 23 WR-02: a panic on the UI thread with an add pending unwinds
+    /// out of `main` without reaching `kill_all`, dropping the App on the
+    /// way. The drop cancels the query and reaps its process group, so the
+    /// ssh waiting on the remote does not outlive baude.
+    #[test]
+    fn unwinding_with_an_add_pending_reaps_the_query() {
+        let fixture = admission_repo("unwind-mid-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let double = hang_double(&fixture, &repo);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut app, _state_root) = online_add_app(&fixture);
+            app.remote_query_bound = std::time::Duration::from_secs(60);
+            app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+            let pid = baude_core::testing::SshDouble::await_pid(
+                &double.pid_file,
+                std::time::Duration::from_secs(20),
+            );
+            let pending = app.pending_default_resolution_count();
+            panic!("a UI-thread panic with {pending} query pending; ssh double {pid:?}");
+        }));
+        let pid = baude_core::testing::SshDouble::recorded_pid(&double.pid_file)
+            .expect("git ran the ssh double before the panic");
+
+        assert!(unwound.is_err(), "the closure unwound");
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the ssh double {pid} outlived the unwound App"
+        );
     }
 
     /// T-23-31, success arm: a byte-identical copy restored at the same path

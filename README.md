@@ -450,8 +450,11 @@ In the TUI, with `n`, `c` and `r`, the query runs in the background and the
 TUI keeps responding. The sidebar shows `resolving…`, on a temporary line for
 an add and on the repository row for a refresh. When the answer lands, an add
 creates the default checkout and saves its rows as before. Quitting cancels a
-query that is still running. Pressing `r` again while one is running says
-baude is still asking.
+query that is still running, and so does a crash that unwinds out of baude.
+Closing the terminal window or killing baude with a signal does not: the
+query's `git` and `ssh` run in their own session, so they keep running until
+they finish on their own. Pressing `r` again while one is running says baude
+is still asking.
 
 Through the daemon endpoint, the HTTP request waits for the answer, at most
 about 8 s, and shows no resolving indicator. The daemon keeps serving other
