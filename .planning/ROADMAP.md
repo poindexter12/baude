@@ -112,7 +112,15 @@ MILESTONES.md.
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
-**Plans**: TBD
+**Plans:** 6 plans
+
+Plans:
+- [ ] 23-01-PLAN.md — baude-core asks the remote: ls-remote symref parse, verify, record, correct a stale HEAD
+- [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed
+- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, one deadline, group kill, ssh double, Linux gate
+- [ ] 23-04-PLAN.md — TUI add asks the remote in the background; row shows resolving; offline routes stay offline
+- [ ] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default without holding the manager lock
+- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default; hints, help, README; full and Linux gates
 
 ### Phase 24: Pinned Default Rows
 
@@ -173,7 +181,7 @@ MILESTONES.md.
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 23. Remote-Authoritative Default Branch | v3.0 | 0/? | Not started | - |
+| 23. Remote-Authoritative Default Branch | v3.0 | 0/6 | Planned | - |
 | 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
