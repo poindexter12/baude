@@ -6,7 +6,7 @@
 <domain>
 ## Phase Boundary
 
-baude takes a repository's default branch from its remote, in a fixed order: a recorded and commit-verified `refs/remotes/<remote>/HEAD`, then the remote itself via a bounded non-interactive `git ls-remote --symref <remote> HEAD`, then `<remote>/main`, then `<remote>/master`. It refuses when none resolves and never adopts the branch a checkout or worktree is on (the #73 rule in `adopt_tracked_remote_head` is removed). A recorded HEAD that disagrees with the remote is corrected when the repository is added or explicitly refreshed. Covers DEFR-01 to DEFR-05. Default-row pinning (Phase 24) and state migration (Phase 25) are out of this phase.
+baude takes a repository's default branch from its remote, in a fixed two-tier order (ratified 2026-11-30 in plan 23-01, the same order as the ROADMAP Phase 23 goal): remotes are consulted one at a time, the main branch's upstream remote before `origin`, and the first remote with evidence decides, that evidence being the remote's own answer from a bounded non-interactive `git ls-remote --symref <remote> HEAD` when the repository is added or refreshed, else its recorded and commit-verified `refs/remotes/<remote>/HEAD`; only when no remote has evidence does baude fall back to `<remote>/main`, then `<remote>/master`, remote by remote. It refuses when none resolves and never adopts the branch a checkout or worktree is on (the #73 rule in `adopt_tracked_remote_head` is removed). A recorded HEAD that disagrees with the remote is corrected when the repository is added or explicitly refreshed. Covers DEFR-01 to DEFR-05. Default-row pinning (Phase 24) and state migration (Phase 25) are out of this phase.
 
 </domain>
 
