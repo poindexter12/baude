@@ -1272,7 +1272,9 @@ pub(crate) fn apply_default_branch_proposal(
 /// explicit Phase 23 exceptions, and Phase 24 decides the detached case
 /// (STATE.md Blockers, PIN-02). Remotes are then consulted one at a
 /// time, the main branch's upstream remote before origin, and the first remote
-/// that decides ends the loop (the precedence contract in plan 23-01).
+/// that decides ends the loop (the precedence contract in plan 23-01). Only when
+/// no remote has evidence, and none remembered a dangling HEAD, does the name
+/// fallback try `<remote>/main` then `<remote>/master`, remote by remote.
 fn resolve_with(
     snapshot: &RepositorySnapshot,
     contact: Contact<'_>,
@@ -1355,32 +1357,44 @@ fn resolve_with(
     }
 
     let mut dangling = None;
+    let mut unanswered = Vec::with_capacity(remotes.len());
     for remote in &remotes {
         let recorded = recorded_head(snapshot, remote)?;
-        let decided = match contact {
-            Contact::Offline => decide_recorded(
+        let outcome = match contact {
+            Contact::Offline => match decide_recorded(
                 remote,
                 recorded,
                 DefaultBranchSource::Recorded,
                 &mut dangling,
-            )?
-            .map(|default| Resolution {
-                default,
-                remote_observed_head: None,
-                relied_target: None,
-                record_target: None,
-            }),
+            )? {
+                Some(default) => RemoteOutcome::Decided(Resolution {
+                    default,
+                    remote_observed_head: None,
+                    relied_target: None,
+                    record_target: None,
+                }),
+                None => RemoteOutcome::NoEvidence {
+                    silence: RemoteSilence::NotAsked,
+                    observed: None,
+                },
+            },
             Contact::Online(query) => {
                 decide_online(snapshot, remote, recorded, query, &mut dangling)?
             }
         };
-        if let Some(resolution) = decided {
-            return Ok(resolution);
+        match outcome {
+            RemoteOutcome::Decided(resolution) => return Ok(resolution),
+            RemoteOutcome::NoEvidence { silence, observed } => {
+                unanswered.push((remote.as_str(), silence, observed));
+            }
         }
     }
 
     if let Some((remote, target)) = dangling {
         return Err(DefaultBranchUnavailable::DanglingTarget { remote, target });
+    }
+    if let Some(fallback) = name_fallback(&snapshot.main_worktree, contact, unanswered)? {
+        return Ok(fallback);
     }
     if matches!(contact, Contact::Offline) {
         if let Some(adopted) = adopt_tracked_remote_head(snapshot, &main_head, &remotes)? {
@@ -1421,6 +1435,80 @@ fn decide_recorded(
     }
 }
 
+/// What one remote contributed to a resolve.
+enum RemoteOutcome {
+    /// The remote's answer or its verified recorded HEAD decided the default.
+    Decided(Resolution),
+    /// No evidence: why the remote was silent (`NotAsked` offline) and, online,
+    /// the immediate HEAD state observed before asking, which a name-fallback
+    /// write must compare against.
+    NoEvidence {
+        silence: RemoteSilence,
+        observed: Option<ObservedHead>,
+    },
+}
+
+/// The last tier of the precedence contract, reached only when no remote had
+/// evidence: `<remote>/main`, then `<remote>/master`, remote by remote in list
+/// order. Each must be an exact, non-symbolic tracking ref that peels to a
+/// commit. Offline it is returned and nothing is recorded. Online it is
+/// proposed for recording as that remote's HEAD, against the HEAD state the
+/// loop observed for that remote; a direct HEAD is never written over.
+fn name_fallback(
+    repo: &Path,
+    contact: Contact<'_>,
+    unanswered: Vec<(&str, RemoteSilence, Option<ObservedHead>)>,
+) -> std::result::Result<Option<Resolution>, DefaultBranchUnavailable> {
+    for (remote, silence, observed) in unanswered {
+        for name in ["main", "master"] {
+            let remote_ref = format!("refs/remotes/{remote}/{name}");
+            if !tracking_commit(repo, &remote_ref)? {
+                continue;
+            }
+            let Contact::Online(_) = contact else {
+                return Ok(Some(Resolution {
+                    default: default_branch(
+                        remote,
+                        remote_ref,
+                        name.to_owned(),
+                        DefaultBranchSource::NameFallback {
+                            silence: RemoteSilence::NotAsked,
+                            recorded: false,
+                        },
+                    ),
+                    remote_observed_head: None,
+                    relied_target: None,
+                    record_target: None,
+                }));
+            };
+            let Some(observed) = observed else {
+                return Err(DefaultBranchUnavailable::UnsupportedCommand {
+                    operation: "propose default branch",
+                    detail: "the fallback remote's HEAD was not observed".into(),
+                });
+            };
+            refuse_direct_head(&observed, remote, name)?;
+            return Ok(Some(Resolution {
+                default: default_branch(
+                    remote,
+                    remote_ref.clone(),
+                    name.to_owned(),
+                    DefaultBranchSource::NameFallback {
+                        silence,
+                        recorded: true,
+                    },
+                ),
+                remote_observed_head: Some(observed),
+                // Its recorded HEAD was missing or direct: apply rechecks that
+                // it still resolves to nothing.
+                relied_target: None,
+                record_target: Some(remote_ref),
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Steps 1 and 2 of the precedence contract for one remote, online: the
 /// remote's own answer first, then its recorded HEAD when it gave none.
 fn decide_online(
@@ -1429,7 +1517,7 @@ fn decide_online(
     recorded: RecordedHead,
     query: &RemoteQuery,
     dangling: &mut Option<(String, String)>,
-) -> std::result::Result<Option<Resolution>, DefaultBranchUnavailable> {
+) -> std::result::Result<RemoteOutcome, DefaultBranchUnavailable> {
     let repo = &snapshot.main_worktree;
     between_head_reads();
     let observed = observe_head(repo, remote)?;
@@ -1462,7 +1550,7 @@ fn decide_online(
                         branch,
                     });
                 };
-                return Ok(Some(Resolution {
+                return Ok(RemoteOutcome::Decided(Resolution {
                     default: default_branch(
                         remote,
                         target,
@@ -1489,7 +1577,7 @@ fn decide_online(
             if record_target.is_some() {
                 refuse_direct_head(&observed, remote, &branch)?;
             }
-            return Ok(Some(Resolution {
+            return Ok(RemoteOutcome::Decided(Resolution {
                 default: default_branch(remote, remote_ref, branch, source),
                 remote_observed_head: Some(observed),
                 relied_target,
@@ -1498,15 +1586,21 @@ fn decide_online(
         }
         RemoteAnswer::Silent(silence) => silence,
     };
-    let source = DefaultBranchSource::KeptRecorded { silence };
-    Ok(
-        decide_recorded(remote, recorded, source, dangling)?.map(|default| Resolution {
+    let source = DefaultBranchSource::KeptRecorded {
+        silence: silence.clone(),
+    };
+    Ok(match decide_recorded(remote, recorded, source, dangling)? {
+        Some(default) => RemoteOutcome::Decided(Resolution {
             default,
             remote_observed_head: Some(observed),
             relied_target,
             record_target: None,
         }),
-    )
+        None => RemoteOutcome::NoEvidence {
+            silence,
+            observed: Some(observed),
+        },
+    })
 }
 
 /// What `refs/remotes/<remote>/HEAD` resolves to, read the way decisions have
