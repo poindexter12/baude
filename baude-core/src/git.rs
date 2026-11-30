@@ -796,9 +796,51 @@ pub struct DefaultBranch {
 }
 
 impl DefaultBranch {
-    /// One user-facing sentence saying where this default came from.
+    /// One user-facing sentence saying where this default came from. Silence
+    /// is phrased from its variant only: `Unreachable.detail` is git stderr,
+    /// which can carry a credential-bearing URL, and is never shown.
     pub fn summary(&self) -> String {
-        String::new()
+        let remote = &self.remote;
+        let branch = &self.local_branch;
+        match &self.source {
+            DefaultBranchSource::Recorded => {
+                format!("{remote} default branch is {branch}, from the recorded remote HEAD")
+            }
+            DefaultBranchSource::Remote => format!("{remote} default branch is {branch}"),
+            DefaultBranchSource::Corrected { from } => {
+                let prefix = format!("refs/remotes/{remote}/");
+                let from = from.strip_prefix(&prefix).unwrap_or(from);
+                format!("{remote}/HEAD corrected from {from} to {branch}")
+            }
+            DefaultBranchSource::KeptRecorded { silence } => format!(
+                "{}; kept recorded default {branch}",
+                silence_phrase(remote, silence)
+            ),
+            DefaultBranchSource::RemoteMovedUnfetched { branch: moved } => format!(
+                "{remote} now names {moved} as its default branch, which is not fetched; kept {branch}. Run `git fetch {remote}`, then refresh"
+            ),
+            DefaultBranchSource::NameFallback { silence, recorded } => {
+                let recorded = if *recorded {
+                    format!(", recorded as {remote}/HEAD")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}; using {remote}/{branch}{recorded}",
+                    silence_phrase(remote, silence)
+                )
+            }
+        }
+    }
+}
+
+/// Why `remote` gave no answer, phrased without any git output.
+fn silence_phrase(remote: &str, silence: &RemoteSilence) -> String {
+    match silence {
+        RemoteSilence::NotAsked => format!("{remote} is not a configured remote"),
+        RemoteSilence::NoSymref => format!("{remote} did not name a default branch"),
+        RemoteSilence::Unreachable { .. } => format!("{remote} could not be reached"),
+        RemoteSilence::TimedOut => format!("{remote} did not answer in time"),
     }
 }
 
@@ -1318,7 +1360,30 @@ fn decide_online(
         RemoteAnswer::Branch(branch) => {
             let remote_ref = format!("refs/remotes/{remote}/{branch}");
             if !tracking_commit(repo, &remote_ref)? {
-                return Ok(None);
+                // The remote decided, on a branch this repository has not
+                // fetched (or whose ref is no commit). Never fetch, never
+                // record, never fall through to the next remote.
+                let RecordedHead::Verified {
+                    target,
+                    local_branch,
+                } = recorded
+                else {
+                    return Err(DefaultBranchUnavailable::UnfetchedRemoteDefault {
+                        remote: remote.to_owned(),
+                        branch,
+                    });
+                };
+                return Ok(Some(Resolution {
+                    default: default_branch(
+                        remote,
+                        target,
+                        local_branch,
+                        DefaultBranchSource::RemoteMovedUnfetched { branch },
+                    ),
+                    remote_observed_head: Some(observed),
+                    relied_target,
+                    record_target: None,
+                }));
             }
             let (source, record_target) = match &recorded {
                 RecordedHead::Verified { target, .. } if *target == remote_ref => {
