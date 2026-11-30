@@ -98,7 +98,7 @@ MILESTONES.md.
 
 ### Phase 23: Remote-Authoritative Default Branch
 
-**Goal**: baude takes a repository's default branch from its remote, in a fixed order (a recorded remote HEAD, then the remote itself, then `<remote>/main`, then `<remote>/master`), refuses when none resolves, and never adopts the branch a checkout or worktree is on.
+**Goal**: baude takes a repository's default branch from its remote, in a fixed order, refuses when none resolves, and never adopts the branch a checkout or worktree is on. Remotes are consulted one at a time, the main branch's upstream remote before `origin`, and the first remote with evidence decides: when the repository is added or refreshed, that remote's own answer (`git ls-remote --symref <remote> HEAD`), else its recorded, commit-verified `refs/remotes/<remote>/HEAD`; offline, the recorded HEAD alone. Only when no remote has such evidence does baude fall back to `<remote>/main`, then `<remote>/master`, remote by remote. (Order ratified 2026-11-30 in plan 23-01 against DEFR-01 and DEFR-03.)
 
 **Depends on**: Nothing (first phase of this milestone)
 
@@ -106,9 +106,9 @@ MILESTONES.md.
 
 **Success Criteria** (what must be TRUE):
 
-  1. Adding a repository whose recorded `refs/remotes/<remote>/HEAD` points at a real commit puts its default row on that branch, whatever branch the main checkout or any worktree is on at the time
+  1. Adding a repository whose recorded `refs/remotes/<remote>/HEAD` points at a real commit puts its default row on that branch, whatever branch the main checkout or any worktree is on at the time, unless the remote itself names a different default (criterion 5)
   2. Adding a repository with no recorded remote HEAD asks the remote with `git ls-remote --symref <remote> HEAD`, never shows a credential or host-key prompt, gives up within a fixed time bound, and on a verified answer leaves `refs/remotes/<remote>/HEAD` recorded in the repository
-  3. When the remote cannot be reached in time, the default branch is `<remote>/main`, else `<remote>/master`, and that choice is recorded; when neither exists, adding the repository is refused with a message naming `git remote set-head <remote> -a`
+  3. When the remote cannot be reached in time, a verified recorded remote HEAD is kept and never replaced by a name guess; when none is recorded, the default branch is `<remote>/main`, else `<remote>/master`, remote by remote, and that choice is recorded; when neither exists on any remote, adding the repository is refused with a message naming `git remote set-head <remote> -a`
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
@@ -116,20 +116,20 @@ MILESTONES.md.
 
 Plans:
 **Wave 1**
-- [ ] 23-01-PLAN.md — baude-core asks the remote: read-only proposal, guarded apply, scoped git builder, exact tracking refs, precedence contract
+- [ ] 23-01-PLAN.md — baude-core asks the remote: read-only proposal, apply guarded by repository identity and the immediate ref state with an expected-old-value write, scoped git builder, exact tracking refs, ratified precedence contract
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed, precedence table test
+- [ ] 23-02-PLAN.md — baude-core name fallback to main then master, set-head refusal, #73 adoption removed, precedence table test on independent fixtures, accurate activation repair hint
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, waitid before reap, threadless bounded pipes, cancel, ssh double, Linux gate
+- [ ] 23-03-PLAN.md — bounded non-interactive query: setsid, waitid before reap, one bounded read per pipe per iteration, cancel and deadline before exit, no lazy fetch in local lookups, ssh double, Linux gate
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 23-04-PLAN.md — TUI add proposes in the background, applies on the UI thread; nothing durable until done; quit cancels
+- [ ] 23-04-PLAN.md — TUI add proposes in the background, applies on the UI thread after identity and persistence checks; nothing durable, suppression included, until done; quit cancels
 - [ ] 23-05-PLAN.md — daemon POST /repositories/{key}/refresh-default: outside the lock, commit under reservation, safe error bodies
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default with guarded completion and checkout-derived health
+- [ ] 23-06-PLAN.md — TUI r on a repository row refreshes the default with guarded completion, checkout-derived health and a save-only repair under one reservation
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 23-07-PLAN.md — hints, help and README Default branch section; full and Linux gates
