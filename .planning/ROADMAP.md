@@ -7,10 +7,11 @@
 - ✅ **v2.2 Reliability and Terminal Usability** — Phases 8-12 (shipped 2026-09-19 as v2.2.0) ([archive](milestones/v2.2-ROADMAP.md))
 - ✅ **v2.3 Launch Defaults and Startup Speed** — Phases 13-17 (shipped 2026-09-22 as v2.3.0) ([archive](milestones/v2.3-ROADMAP.md))
 - ✅ **v2.8 Project Removal** — Phases 18-22.1 (shipped 2026-11-15 as v2.8.0, cleanup as v2.8.1 on 2026-11-16) ([archive](milestones/v2.8-ROADMAP.md))
+- 🚧 **v3.0 Default Branch Fidelity** — Phases 23-26 (in progress, started 2026-11-29)
 
 v2.1.0 through v2.1.5 were release-please point releases between v2.0 and v2.2 and do not add roadmap phases. The same holds after v2.3: v2.3.1 through v2.7.3 shipped from the backlog and from sidequest tickets rather than from GSD phases, so no roadmap phase covers them.
 
-**Current milestone:** none. Start the next one with `/gsd-new-milestone`; phase numbering continues at 23.
+**Current milestone:** v3.0 Default Branch Fidelity — Phases 23-26. Requirements in `.planning/REQUIREMENTS.md`.
 
 ## Phases
 
@@ -84,6 +85,99 @@ MILESTONES.md.
 
 </details>
 
+### 🚧 v3.0 Default Branch Fidelity (Phases 23-26) — IN PROGRESS
+
+**Goal:** A repository's default row always sits on the remote's default branch (main in nearly every repo), and existing state is moved there automatically on first load. Breaking change, released as v3.0.0 and merged by hand.
+
+**Naming:** "v3" in the requirements means baude 3.0. The state file baude 3.0 writes is schema 4; today's state is schema 3 (`SCHEMA_VERSION` in `baude-core/src/persist.rs`).
+
+- [ ] **Phase 23: Remote-Authoritative Default Branch** - The default branch comes from the remote's own HEAD, then `<remote>/main` or `<remote>/master`, never from the branch a checkout happens to be on
+- [ ] **Phase 24: Pinned Default Rows** - A `git switch` no longer drags the default row off the default branch, and TUI, daemon and PWA agree on it
+- [ ] **Phase 25: v3 State Migration** - Drifted default rows in existing state move to the default branch on first load, crash-safe and with a v2 backup
+- [ ] **Phase 26: Validation and v3.0.0 Release** - Proven on realistic fixtures and on live state, documented as breaking, shipped as v3.0.0
+
+### Phase 23: Remote-Authoritative Default Branch
+
+**Goal**: baude takes a repository's default branch from its remote, in a fixed order (a recorded remote HEAD, then the remote itself, then `<remote>/main`, then `<remote>/master`), refuses when none resolves, and never adopts the branch a checkout or worktree is on.
+
+**Depends on**: Nothing (first phase of this milestone)
+
+**Requirements**: DEFR-01, DEFR-02, DEFR-03, DEFR-04, DEFR-05
+
+**Success Criteria** (what must be TRUE):
+
+  1. Adding a repository whose recorded `refs/remotes/<remote>/HEAD` points at a real commit puts its default row on that branch, whatever branch the main checkout or any worktree is on at the time
+  2. Adding a repository with no recorded remote HEAD asks the remote with `git ls-remote --symref <remote> HEAD`, never shows a credential or host-key prompt, gives up within a fixed time bound, and on a verified answer leaves `refs/remotes/<remote>/HEAD` recorded in the repository
+  3. When the remote cannot be reached in time, the default branch is `<remote>/main`, else `<remote>/master`, and that choice is recorded; when neither exists, adding the repository is refused with a message naming `git remote set-head <remote> -a`
+  4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
+  5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
+
+**Plans**: TBD
+
+### Phase 24: Pinned Default Rows
+
+**Goal**: A repository's default row stays on the default branch through any `git switch` in any checkout or worktree, without baude ever moving the user's branches, and the TUI, the daemon and the PWA show the same default row because the rule lives in shared `baude-core` lifecycle code.
+
+**Depends on**: Phase 23
+
+**Requirements**: PIN-01, PIN-02, PIN-03, PIN-04, PIN-05
+
+**Success Criteria** (what must be TRUE):
+
+  1. While the user's main checkout is on the default branch, it is the repository's default row and baude creates no extra worktree
+  2. After the user runs `git switch feature` in the main checkout, that row stays, with any running session, as the main-checkout row on `feature`, and the default row appears on the default branch in an existing worktree for it if one exists, or in a new baude-managed worktree otherwise
+  3. After `git switch other` inside a baude-made default worktree, that row becomes an ordinary managed branch row on `other` that `D` can remove, a default row is re-established on the default branch by the same rules, and a visible notice says what happened
+  4. No transition switches, resets or deletes anything in any checkout or worktree; when the default branch is checked out where baude cannot use it (for example another workspace's managed worktree, per #149), the default row shows that reason instead of a guessed branch
+  5. For every repository and after each of the switches above, the TUI sidebar, the daemon `GET /rows` response and the PWA name the same default row on the same branch
+
+**Plans**: TBD
+**UI hint**: yes
+
+### Phase 25: v3 State Migration
+
+**Goal**: The first load under baude 3.0 moves every drifted default row in existing TUI and daemon state onto the default branch without user action, survives a crash part-way, keeps the v2 file as a backup, and leaves older binaries refusing the new state rather than misreading it.
+
+**Depends on**: Phase 24
+
+**Requirements**: MIGR-01, MIGR-02, MIGR-03, MIGR-04
+
+**Success Criteria** (what must be TRUE):
+
+  1. Loading a schema 3 state file, TUI `state-<ws>.json` or daemon `daemon-state-<ws>.json`, that holds default rows on feature branches transitions each one by the Phase 24 rules with no user action and saves the file at schema 4
+  2. A copy of the original schema 3 file is kept beside the migrated one, and killing baude at any point during migration then relaunching ends in the same state as an uninterrupted run, with no duplicate rows or worktrees
+  3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
+  4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
+
+**Plans**: TBD
+
+### Phase 26: Validation and v3.0.0 Release
+
+**Goal**: Default-branch fidelity is proven end to end on realistic fixtures and on the owner's live state, documented as a breaking change, and shipped as v3.0.0 through release-please with the major merged by hand.
+
+**Depends on**: Phase 25
+
+**Requirements**: REL-03
+
+**Success Criteria** (what must be TRUE):
+
+  1. End-to-end tests on cloned repositories and on `git init` repositories with an added remote cover each resolution step, every pinning transition and a schema 3 migration, asserting on what the fixture's Git metadata and state files show
+  2. On the owner's machine, the first launch of the 3.0 build migrates live state: each default row the 2026-11-29 audit found on a feature branch now sits on its default branch or shows why it cannot, and the v2 backup is present
+  3. README and the v3.0.0 release notes state the three breaking changes: the state schema (older binaries refuse it, and where the v2 backup is kept), default-row behavior, and default-branch resolution with the `git remote set-head` hint
+  4. `scripts/gate.sh` and `scripts/gate.sh --linux` pass on the final commit, release-please proposes 3.0.0, and the owner merges that release PR by hand
+
+**Plans**: TBD
+
+## Progress
+
+**Execution Order:** 23 → 24 → 25 → 26
+
+| Phase | Milestone | Plans Complete | Status | Completed |
+|-------|-----------|----------------|--------|-----------|
+| 23. Remote-Authoritative Default Branch | v3.0 | 0/? | Not started | - |
+| 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
+| 25. v3 State Migration | v3.0 | 0/? | Not started | - |
+| 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
+
 ## Backlog
 
 See `.planning/BACKLOG.md`:
@@ -94,4 +188,4 @@ See `.planning/BACKLOG.md`:
 - **BL-12** to **BL-15** — v2.8 follow-ups: production job-control leak, remote TUI 503 handling and load-sensitive tests, missing-checkout reopen message, Linux gate bind-mount race
 
 ---
-*Last updated: 2026-11-16 after v2.8 milestone close.*
+*Last updated: 2026-11-30 after v3.0 roadmap creation.*

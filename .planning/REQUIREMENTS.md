@@ -52,27 +52,27 @@ None deferred; every proposed requirement was taken into v3.0.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PIN-01 | TBD | Pending |
-| PIN-02 | TBD | Pending |
-| PIN-03 | TBD | Pending |
-| PIN-04 | TBD | Pending |
-| PIN-05 | TBD | Pending |
-| MIGR-01 | TBD | Pending |
-| MIGR-02 | TBD | Pending |
-| MIGR-03 | TBD | Pending |
-| MIGR-04 | TBD | Pending |
-| DEFR-01 | TBD | Pending |
-| DEFR-02 | TBD | Pending |
-| DEFR-03 | TBD | Pending |
-| DEFR-04 | TBD | Pending |
-| DEFR-05 | TBD | Pending |
-| REL-03 | TBD | Pending |
+| PIN-01 | Phase 24 | Pending |
+| PIN-02 | Phase 24 | Pending |
+| PIN-03 | Phase 24 | Pending |
+| PIN-04 | Phase 24 | Pending |
+| PIN-05 | Phase 24 | Pending |
+| MIGR-01 | Phase 25 | Pending |
+| MIGR-02 | Phase 25 | Pending |
+| MIGR-03 | Phase 25 | Pending |
+| MIGR-04 | Phase 25 | Pending |
+| DEFR-01 | Phase 23 | Pending |
+| DEFR-02 | Phase 23 | Pending |
+| DEFR-03 | Phase 23 | Pending |
+| DEFR-04 | Phase 23 | Pending |
+| DEFR-05 | Phase 23 | Pending |
+| REL-03 | Phase 26 | Pending |
 
 **Coverage:**
 - v1 requirements: 15 total
-- Mapped to phases: 0 (roadmap pending)
-- Unmapped: 15
+- Mapped to phases: 15
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-11-30*
-*Last updated: 2026-11-30 after definition*
+*Last updated: 2026-11-30 after v3.0 roadmap creation (phases 23-26)*

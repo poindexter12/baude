@@ -3,10 +3,10 @@ gsd_state_version: "1.0"
 milestone: v3.0
 milestone_name: Default Branch Fidelity
 status: planning
-last_updated: "2026-11-30T00:12:51.901Z"
-last_activity: 2026-11-29
+last_updated: "2026-11-30T14:23:37.000Z"
+last_activity: 2026-11-30
 progress:
-  total_phases: 0
+  total_phases: 4
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -17,17 +17,19 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-16)
+See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** You can see at a glance which of your many coding-agent sessions needs you next and act on it from the terminal or phone.
-**Current focus:** Planning next milestone
+**Current focus:** Phase 23, Remote-Authoritative Default Branch (v3.0 Default Branch Fidelity, phases 23-26)
 
 ## Current Position
 
-Phase: Not started (defining requirements)
-Plan: —
-Status: Defining requirements
-Last activity: 2026-11-29 — Milestone v3.0 started
+Phase: 23 of 26 (Remote-Authoritative Default Branch)
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-11-30 — v3.0 roadmap created, phases 23-26, 15/15 requirements mapped
+
+Progress: [░░░░░░░░░░] 0%
 
 
 ## Performance Metrics
@@ -328,6 +330,16 @@ Recent decisions affecting current work (full log in PROJECT.md):
 
 ### Blockers/Concerns
 
+Open questions for v3.0, settle in discuss-phase before planning:
+
+- [Phase 23] DEFR-05 corrects a stale remote HEAD "when the repository is added or refreshed", which means asking the remote even when a HEAD is recorded. "Refreshed" is undefined. If it means every startup, each repository adds a network call to a first frame already measured at 5,537 ms, and an SSH agent that raises a GUI approval prompt (1Password) is not stopped by `BatchMode` or `GIT_TERMINAL_PROMPT=0`. Decide whether refresh is startup, an explicit action, or admission only.
+- [Phase 23] DEFR-02 records only a verified answer. When the remote names a branch with no local remote-tracking ref (never fetched), verification fails; decide whether that falls through to DEFR-03 or refuses. baude does not fetch.
+- [Phase 24] `resolve_default_branch` (`baude-core/src/git.rs`) still refuses a detached main checkout up front with `DetachedMainHead`, which ties resolution to the main checkout's state. Decide whether a detached main checkout counts as "off the default branch" under PIN-02.
+- [Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.
+- [Phase 25] MIGR-04 needs no change to old binaries: the v2.x loader already returns `LoadError::UnsupportedVersion` for an unknown schema (`baude-core/src/persist.rs`, pinned by the schema 99 test). Confirm v2.8.1 stops on that error rather than starting with blank state and saving over the migrated file.
+
+Carried from earlier milestones:
+
 - ⚠️ [Phase 18] `scripts/gate.sh --linux` is unrunnable verbatim on this host: the container's CARGO_TARGET_DIR sits on the Docker Desktop bind mount and hits a file-visibility race. Proof at HEAD used the same docker run with CARGO_TARGET_DIR=/tmp/linux-gate/target. One-line fix deferred (deferred-items.md, WINDOWS.md 13/14); blocks `/gsd-ship` until landed.
 - ⚠️ [Phase 18] 18-VALIDATION.md still `draft` and no 18-SECURITY.md; `/gsd-validate-phase 18` and `/gsd-secure-phase 18` have not run.
 - ⚠️ [Phase 18] Reviewer lanes OpenCode, Antigravity, Ollama and Qwen stubbed every convergence cycle (Antigravity needs a read_file allow rule; Qwen's Copilot rejects model claude-sonnet-4.6); only Codex and Cursor grounded.
@@ -351,6 +363,7 @@ Recent decisions affecting current work (full log in PROJECT.md):
 ### Roadmap Evolution
 
 - Phase 22.1 inserted after Phase 22: v2.8 Cleanup: suppression sync, test hygiene, PWA polish, WR-06, from the v2.8 milestone audit
+- 2026-11-30: v3.0 Default Branch Fidelity roadmap created as phases 23-26: resolution (DEFR) first as the authority, then pinning (PIN), then migration (MIGR), then validation and the v3.0.0 release (REL-03)
 
 ## Deferred Items
 
@@ -413,10 +426,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-14T17:30:07.794Z
-Stopped at: Milestone v2.8 completed and archived
+Last session: 2026-11-30T14:23:37.000Z
+Stopped at: v3.0 roadmap created (phases 23-26)
 Resume file: None
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone
+- Discuss Phase 23 with /gsd-discuss-phase 23, settling the open questions under Blockers/Concerns, then /gsd-plan-phase 23
