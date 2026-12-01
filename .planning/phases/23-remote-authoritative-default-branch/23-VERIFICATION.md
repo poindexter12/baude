@@ -1,7 +1,7 @@
 ---
 phase: 23-remote-authoritative-default-branch
 verified: 2026-12-01T00:08:16Z
-status: human_needed
+status: passed
 score: 5/5 ROADMAP success criteria verified; 120/120 plan-level must-haves (artifacts + key-links) passed mechanical verification; 20 targeted behavioral tests run and passed
 covered_files: [".planning/phases/23-remote-authoritative-default-branch/23-01-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-01-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-02-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-02-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-03-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-03-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-04-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-04-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-05-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-05-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-06-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-06-SUMMARY.md", ".planning/phases/23-remote-authoritative-default-branch/23-07-PLAN.md", ".planning/phases/23-remote-authoritative-default-branch/23-07-SUMMARY.md", "README.md", "baude-core/src/git.rs", "baude-core/src/testing.rs", "baude/src/app.rs", "baude/src/hierarchy.rs", "baude/src/ui.rs", "bauded/src/api.rs", "bauded/src/manager.rs"]
 covered_digest: "v4:sha256:a472b7747ae8fbab0ab3f142756b1ef1b0bf37469214d93aa4ad25ab0f051669"
@@ -22,7 +22,7 @@ human_verification:
 **Phase Goal:** baude takes a repository's default branch from its remote, in a fixed order, refuses when none resolves, and never adopts the branch a checkout or worktree is on. Remotes are consulted one at a time, the main branch's upstream remote before `origin`, and the first remote with evidence decides: when the repository is added or refreshed, that remote's own answer (`git ls-remote --symref <remote> HEAD`), else its recorded, commit-verified `refs/remotes/<remote>/HEAD`; offline, the recorded HEAD alone. Only when no remote has such evidence does baude fall back to `<remote>/main`, then `<remote>/master`, remote by remote.
 
 **Verified:** 2026-12-01T00:08:16Z
-**Status:** human_needed
+**Status:** passed (both human checks passed in UAT 2026-12-01)
 **Re-verification:** No — initial verification
 
 ## Goal Achievement

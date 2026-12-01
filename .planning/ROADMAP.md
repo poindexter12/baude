@@ -91,7 +91,7 @@ MILESTONES.md.
 
 **Naming:** "v3" in the requirements means baude 3.0. The state file baude 3.0 writes is schema 4; today's state is schema 3 (`SCHEMA_VERSION` in `baude-core/src/persist.rs`).
 
-- [ ] **Phase 23: Remote-Authoritative Default Branch** - The default branch comes from the remote's own HEAD, then `<remote>/main` or `<remote>/master`, never from the branch a checkout happens to be on
+- [x] **Phase 23: Remote-Authoritative Default Branch** - The default branch comes from the remote's own HEAD, then `<remote>/main` or `<remote>/master`, never from the branch a checkout happens to be on (completed 2026-12-01)
 - [ ] **Phase 24: Pinned Default Rows** - A `git switch` no longer drags the default row off the default branch, and TUI, daemon and PWA agree on it
 - [ ] **Phase 25: v3 State Migration** - Drifted default rows in existing state move to the default branch on first load, crash-safe and with a v2 backup
 - [ ] **Phase 26: Validation and v3.0.0 Release** - Proven on realistic fixtures and on live state, documented as breaking, shipped as v3.0.0
@@ -112,7 +112,7 @@ MILESTONES.md.
   4. A repository with no remote HEAD whose main checkout tracks a feature branch is never given that feature branch as its default (the #73 adoption rule is gone)
   5. A recorded remote HEAD that disagrees with the remote's own default (the nexia-fulfillment `Fulfillment-17.18-Release` versus `Fulfillment-17.20-Release` case) is rewritten to the remote's answer when the repository is added or refreshed
 
-**Plans:** 7/7 plans executed
+**Plans:** 7/7 plans complete
 
 Plans:
 **Wave 1**
@@ -193,7 +193,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | In Progress | - |
+| 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 0/? | Not started | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
