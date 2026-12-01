@@ -1,38 +1,41 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.8
-status: Awaiting next milestone
-stopped_at: Milestone v2.8 completed and archived; next is /gsd-new-milestone
-last_updated: "2026-11-18T02:16:40.361Z"
-last_activity: 2026-11-17
-last_activity_desc: Milestone v2.8 completed and archived
-state_head: 3d112618ddfd8035b09be2313dc4c0fa8b5688ce
+milestone: v3.0
+milestone_name: Default Branch Fidelity
+current_phase: 24
+current_phase_name: Pinned Default Rows
+status: planning
+stopped_at: Phase 23 complete, ready to plan Phase 24
+last_updated: "2026-12-01T21:10:17.515Z"
+last_activity: 2026-12-01
+last_activity_desc: Phase 23 complete, transitioned to Phase 24
+state_head: c0ab98ded66d9945def6c421706e36cdb63ed5b8
 progress:
-  total_phases: 6
-  completed_phases: 6
-  total_plans: 49
-  completed_plans: 49
-  percent: 100
-milestone_name: Project Removal
-current_phase: "22.1"
-current_phase_name: v2.8 Cleanup
+  total_phases: 4
+  completed_phases: 1
+  total_plans: 7
+  completed_plans: 7
+  percent: 25
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-16)
+See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** You can see at a glance which of your many coding-agent sessions needs you next and act on it from the terminal or phone.
-**Current focus:** Planning next milestone
+**Current focus:** Phase 23 — Remote-Authoritative Default Branch
 
 ## Current Position
 
-Phase: Milestone v2.8 complete
-Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-17 - Completed quick task 261117-mep: Cut test suite git spawns via template fixture repos
+Phase: 24 — Pinned Default Rows
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-12-01 — Phase 23 complete, transitioned to Phase 24
+
+Progress: [███░░░░░░░] 25%
+
 
 ## Performance Metrics
 
@@ -61,6 +64,7 @@ Last activity: 2026-11-17 - Completed quick task 261117-mep: Cut test suite git 
 | 21 | 11 | - | - |
 | 22.1 | 11 | - | - |
 | 22 | 8 | - | - |
+| 23 | 7 | - | - |
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
@@ -130,6 +134,13 @@ Last activity: 2026-11-17 - Completed quick task 261117-mep: Cut test suite git 
 | Phase 21 P08 | 96min | 3 tasks | 1 files |
 | Phase 21 P06 | 22h commit span, active time not measured | 3 tasks | 3 files |
 | Phase 21 P11 | 3h | 3 tasks | 1 files |
+| Phase 23 P01 | 24min | 3 tasks | 1 files |
+| Phase 23 P02 | 21min | 3 tasks | 2 files |
+| Phase 23 P03 | 65min | 3 tasks | 2 files |
+| Phase 23 P04 | 34min | 3 tasks | 3 files |
+| Phase 23 P05 | 15 min | 3 tasks | 3 files |
+| Phase 23 P06 | 26 min | 3 tasks | 4 files |
+| Phase 23 P07 | 13 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -137,6 +148,7 @@ Last activity: 2026-11-17 - Completed quick task 261117-mep: Cut test suite git 
 
 Recent decisions affecting current work (full log in PROJECT.md):
 
+- 2026-11-30 Phase 23 plans accepted for execution after 3 Codex convergence cycles (18->14->11 unresolved) plus a targeted revision of all 11 cycle-3 findings, verified against git 2.54 and 2.39.5; Joe chose execution over a fourth review cycle, the Phase 13-15 precedent. Plan-checker scope warning, 4 plans estimated 1.15-1.3x context budget at low confidence, accepted as advisory.
 - [Phase 15 pre-planning, 2026-09-20]: PERF-05 locked to static status glyphs — the wall-clock spinner and ~1.4 Hz waiting flash in baude/src/ui.rs are replaced by a fixed busy/thinking icon and a fixed needs-input marker, so redraws happen only on input, PTY output, status transitions, and resize (user decision; no animation timer remains)
 - [Phase 15 pre-planning, 2026-09-20]: UX-02 added to Phase 15 — status glyphs become static single-character codes (`?` waiting for input, `B` busy, `✓` completed, `✗` exited, `-` closed, `A` archived, `!` unavailable) readable without a key, each in its existing per-state color (yellow/blue/green/gray), plus an in-app legend; shares the ui.rs sites PERF-05 touches, so it ships in the same phase (user decision; exact characters confirmed at Phase 15 discuss)
 - 2026-09-20 Phase 13: one shared `launch::start_workspace` resolver for TUI and daemon; held lock refuses startup (no binding written); derived bindings keyed by repo root; title shows `name (source)` or `(blank)`.
@@ -323,6 +335,28 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 21]: 21-06: removal error text has key tokens replaced by row labels at draw time only; the stored error keeps the daemon's text
 - [Phase 21]: 21-11: node pass floor is 69, the sum of 29 from 21-07 and 40 from 21-05
 - [Phase 21]: 21-11: live checkpoint recorded as verified on the owner's sign-off alone, with no per-step results
+- [Phase 23]: Online default-branch resolve is propose then apply: the ls-remote answer never writes; apply rechecks repository identity (common dir plus device and inode), the immediate remote HEAD, the relied-on resolved target and the exact tracking ref
+- [Phase 23]: A direct refs/remotes/<remote>/HEAD is never written over on any git version; DirectRemoteHead names git remote set-head <remote> <branch>
+- [Phase 23]: git_probe is built on scoped_git, so every default-branch lookup, the ls-remote query and the HEAD write ignore inherited GIT_DIR and related overrides
+- [Phase 23]: 23-02: the name fallback reuses each remote's HEAD observed in the loop as its write baseline; relied_target is None because it runs only when every recorded HEAD was missing or direct
+- [Phase 23]: 23-02: activation hints name both git branch --track and the --no-track form instead of re-implementing Git's refspec tracking rule; an existing but unreadable local default gives DefaultLocalRefUnverifiable naming git branch -f --track
+- [Phase 23]: 23-02: the #73 adoption rule is deleted; a checkout's or linked worktree's branch never chooses the default, and the main branch's upstream only chooses which remote is asked first
+- [Phase 23]: Remote query timing tests measure query_remote_head itself, the unit REMOTE_QUERY_BOUND bounds; end-to-end tests use a 1500 ms bound so local commands cannot eat it before ssh starts
+- [Phase 23]: No retry around a missed timing precondition, per ci.yml: whether ssh started is an explicit assertion
+- [Phase 23]: local_git gives every local resolver command an empty GIT_ALLOW_PROTOCOL; only ls-remote keeps a transport
+- [Phase 23]: Cancellation is a RemoteQueryCancel handle; a cancelled resolve is QueryCancelled and records nothing
+- [Phase 23]: 23-04: the online add runs propose on a worker and applies on the UI thread after an identity and persistence recheck; nothing durable exists while pending
+- [Phase 23]: 23-04: a refused online add is saved as an Unavailable parent and pinned into the folder context for the run
+- [Phase 23]: 23-04: the responsiveness test measures open against the query bound, not a fixed 500 ms, because local git time alone exceeded 500 ms under host load
+- [Phase 23]: 23-05: the daemon refresh takes its target and slot in the async handler before spawn_blocking, asks the remote with no lock and no reservation, and applies only after reserving and rechecking the row and common dir; removal outranks every resolution failure
+- [Phase 23]: 23-05: every refresh refusal body is a fixed public text from public_refresh_refusal; UnsupportedCommand detail and discovery errors are never formatted; QueryCancelled answers 503
+- [Phase 23]: 23-05: MAX_CONCURRENT_DEFAULT_REFRESHES is 4; a duplicate refresh answers 409 and an excess one 503 before any work is scheduled
+- [Phase 23]: 23-06: r on a repository parent row, available or not, is RefreshDefault; r on a checkout child keeps its retry and Enter on the parent still reopens
+- [Phase 23]: 23-06: a refresh observes an external branch switch of the default checkout exactly as startup and reopen do; Phase 24 pins default rows
+- [Phase 23]: 23-06: the failed-add repair derives the default row through admit_with PrimaryOpen::SaveOnly under one reservation, saved Inactive with no session; Enter opens it and a restart leaves it closed
+- [Phase 23]: 23-06: a failed save-only save removes a managed default worktree it created before rolling back, through git::compensate_created_default_worktree
+- [Phase 23]: An unavailable repository parent shows r refresh even when its kind carries a retry capability, because r there dispatches RefreshDefault
+- [Phase 23]: README names the detached and unborn main-checkout refusal as in this version, not by phase number
 
 ### Pending Todos
 
@@ -331,6 +365,16 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - Live-dogfood schema-v3 standalone non-Git admission, canonical deduplication, close/reopen, missing-folder recovery, and Git-action refusals.
 
 ### Blockers/Concerns
+
+Open questions for v3.0, settle in discuss-phase before planning:
+
+- [Phase 23] DEFR-05 corrects a stale remote HEAD "when the repository is added or refreshed", which means asking the remote even when a HEAD is recorded. "Refreshed" is undefined. If it means every startup, each repository adds a network call to a first frame already measured at 5,537 ms, and an SSH agent that raises a GUI approval prompt (1Password) is not stopped by `BatchMode` or `GIT_TERMINAL_PROMPT=0`. Decide whether refresh is startup, an explicit action, or admission only.
+- [Phase 23] DEFR-02 records only a verified answer. When the remote names a branch with no local remote-tracking ref (never fetched), verification fails; decide whether that falls through to DEFR-03 or refuses. baude does not fetch.
+- [Phase 24] `resolve_default_branch` (`baude-core/src/git.rs`) still refuses a detached main checkout up front with `DetachedMainHead`, which ties resolution to the main checkout's state. Decide whether a detached main checkout counts as "off the default branch" under PIN-02.
+- [Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.
+- [Phase 25] MIGR-04 needs no change to old binaries: the v2.x loader already returns `LoadError::UnsupportedVersion` for an unknown schema (`baude-core/src/persist.rs`, pinned by the schema 99 test). Confirm v2.8.1 stops on that error rather than starting with blank state and saving over the migrated file.
+
+Carried from earlier milestones:
 
 - ⚠️ [Phase 18] `scripts/gate.sh --linux` is unrunnable verbatim on this host: the container's CARGO_TARGET_DIR sits on the Docker Desktop bind mount and hits a file-visibility race. Proof at HEAD used the same docker run with CARGO_TARGET_DIR=/tmp/linux-gate/target. One-line fix deferred (deferred-items.md, WINDOWS.md 13/14); blocks `/gsd-ship` until landed.
 - ⚠️ [Phase 18] 18-VALIDATION.md still `draft` and no 18-SECURITY.md; `/gsd-validate-phase 18` and `/gsd-secure-phase 18` have not run.
@@ -355,6 +399,7 @@ Recent decisions affecting current work (full log in PROJECT.md):
 ### Roadmap Evolution
 
 - Phase 22.1 inserted after Phase 22: v2.8 Cleanup: suppression sync, test hygiene, PWA polish, WR-06, from the v2.8 milestone audit
+- 2026-11-30: v3.0 Default Branch Fidelity roadmap created as phases 23-26: resolution (DEFR) first as the authority, then pinning (PIN), then migration (MIGR), then validation and the v3.0.0 release (REL-03)
 
 ## Deferred Items
 
@@ -417,10 +462,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-14T17:30:07.794Z
-Stopped at: Milestone v2.8 completed and archived
+Last session: 2026-11-30T21:55:50.423Z
+Stopped at: Phase 23 complete, ready to plan Phase 24
 Resume file: None
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone
+- Discuss Phase 23 with /gsd-discuss-phase 23, settling the open questions under Blockers/Concerns, then /gsd-plan-phase 23

@@ -428,7 +428,12 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
         .filter(|id| matches!(id, SelId::Remote(_)))
         .collect();
     let archived_count = app.archived_count();
-    if hierarchy.is_empty() && remote_ids.is_empty() && archived_count == 0 {
+    let pending_adds = app.pending_add_names();
+    if hierarchy.is_empty()
+        && remote_ids.is_empty()
+        && archived_count == 0
+        && pending_adds.is_empty()
+    {
         let dim = Style::default().fg(Color::DarkGray);
         frame.render_widget(
             Paragraph::new(vec![
@@ -463,6 +468,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                     focused,
                     width,
                     app.show_archived,
+                    app.default_resolution_pending(parent.key),
                 )
             }
             LocalRow::Checkout(child) => {
@@ -505,6 +511,12 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                 }
             }
         }
+    }
+    // A repository being added is not in state yet, so it has no row: it is
+    // drawn here, outside the hierarchy and its folder scoping, and is never
+    // selectable.
+    for name in &pending_adds {
+        pending_add_row(&mut lines, name, focused, width);
     }
     if app.remote.is_some() {
         lines.push(remote_header(app, width));
@@ -572,6 +584,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list_area);
 }
 
+/// `resolving` is a refresh of this repository waiting on its remote: the
+/// aggregate then reads `resolving…`, ahead of every other aggregate, in the
+/// style and width reservation of the pending-add line.
+#[allow(clippy::too_many_arguments)]
 fn repository_row(
     lines: &mut Vec<Line<'static>>,
     row: &LocalRepositoryRow,
@@ -579,6 +595,7 @@ fn repository_row(
     focused: bool,
     width: usize,
     show_archived: bool,
+    resolving: bool,
 ) {
     // No textual "repo" label: the italic dim name plus the indented children
     // beneath it carry the repository-parent meaning.
@@ -593,7 +610,9 @@ fn repository_row(
     };
     let fully_archived =
         row.child_count > 0 && row.archived_count == row.child_count && !show_archived;
-    let aggregate = if !matches!(row.health, RepositoryHealth::Available) {
+    let aggregate = if resolving {
+        RESOLVING.to_string()
+    } else if !matches!(row.health, RepositoryHealth::Available) {
         "unavailable".to_string()
     } else if row.waiting_count == 1 {
         "1 waiting".to_string()
@@ -618,7 +637,7 @@ fn repository_row(
     let used = Line::from(spans.clone()).width() + cell_width(&aggregate);
     if !aggregate.is_empty() {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-        let aggregate_style = if matches!(row.health, RepositoryHealth::Available) {
+        let aggregate_style = if resolving || matches!(row.health, RepositoryHealth::Available) {
             Style::default().fg(Color::DarkGray)
         } else {
             Style::default().fg(Color::Yellow)
@@ -633,6 +652,28 @@ fn repository_row(
     } else {
         line
     });
+}
+
+/// The aggregate a repository row shows while its default branch is asked.
+const RESOLVING: &str = "resolving…";
+
+/// The transient line for a repository whose add is waiting on its remote:
+/// the name in the repository-row style and a right-aligned `resolving…`
+/// aggregate, with the same width reservation as [`repository_row`].
+fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, width: usize) {
+    let name_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    let reserve = cell_width(RESOLVING) + 1;
+    let name = truncate(name, width.saturating_sub(2 + reserve).max(1));
+    let mut spans = vec![gutter(false, focused), Span::styled(name, name_style)];
+    let used = Line::from(spans.clone()).width() + cell_width(RESOLVING);
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    spans.push(Span::styled(
+        RESOLVING,
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines.push(Line::from(spans));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,6 +1572,20 @@ fn action_status_hint(focus: Focus, view: Option<ActionView>, width: usize) -> &
             };
             if view.kind == ActionKind::Remote {
                 return "enter attach · r restart · x close · D remove* · ? help";
+            }
+            // `r` on a repository parent, available or not, refreshes the
+            // default branch (plan 23-06), ahead of any retry capability an
+            // unavailable parent's kind carries.
+            if view.repository_parent {
+                let available = view.kind == ActionKind::Repository;
+                return match (available, width < 80) {
+                    (true, true) => "enter open · w branch · r refresh · D rm · ? more",
+                    (true, false) => {
+                        "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help"
+                    }
+                    (false, true) => "i details · r refresh · D rm · ? more",
+                    (false, false) => "i details · r refresh default · D remove* · ? help",
+                };
             }
             if width < 80 {
                 return match view.kind {
@@ -2494,7 +2549,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 Line::raw("  n           new session (repo path; clones if missing)"),
                 Line::raw("  c           clone a repo (github url) into a new session"),
                 Line::raw("  w           new worktree session for selected repo"),
-                Line::raw("  r           restart exited claude"),
+                Line::raw("  r           restart/retry; repo: refresh default branch"),
                 Line::raw("  a           archive/unarchive (auto after idle timeout)"),
                 Line::raw("  z           show/hide archived sessions"),
                 Line::raw("  f           show all sessions / scope to this folder"),
@@ -3228,6 +3283,120 @@ mod tests {
         assert!(rendered.contains("press any key to close"), "{rendered}");
     }
 
+    /// Plan 23-07: the help modal names `r` on repository rows. The r line is
+    /// rewritten in place, so the modal keeps its 45 rows; rendering at the
+    /// modal's own height catches a vertical clip through the closing line,
+    /// and asserting the whole r line catches a horizontal one.
+    #[test]
+    fn help_modal_names_r_on_repository_rows() {
+        let (_fixture, mut app, _) = hierarchy_fixture();
+        app.focus = Focus::Sidebar;
+        app.modal = Modal::Help;
+        let (rendered, _) = render(&app, 80, 45);
+        assert!(
+            rendered.contains("r           restart/retry; repo: refresh default branch"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("press any key to close"), "{rendered}");
+    }
+
+    /// Plan 23-07: a repository parent, available or not, names `r refresh`
+    /// at both widths, ahead of whatever retry capability its kind carries,
+    /// because `r` there refreshes the default branch (plan 23-06). Checkout
+    /// and remote rows keep their hints byte for byte.
+    #[test]
+    fn repository_parent_status_hint_names_r_refresh() {
+        use crate::hierarchy::{action_view, ActionSelection};
+        use baude_core::lifecycle::LifecycleCapability;
+
+        let available = action_view(ActionSelection::Repository { available: true }, false, None);
+        let unavailable = action_view(
+            ActionSelection::Repository { available: false },
+            false,
+            None,
+        );
+        let unavailable_with_capability = action_view(
+            ActionSelection::Repository { available: false },
+            false,
+            Some(LifecycleCapability::RetryReopen),
+        );
+        for (view, wide, narrow) in [
+            (
+                available,
+                "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help",
+                "enter open · w branch · r refresh · D rm · ? more",
+            ),
+            (
+                unavailable,
+                "i details · r refresh default · D remove* · ? help",
+                "i details · r refresh · D rm · ? more",
+            ),
+            (
+                unavailable_with_capability,
+                "i details · r refresh default · D remove* · ? help",
+                "i details · r refresh · D rm · ? more",
+            ),
+        ] {
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 160),
+                wide
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 80),
+                wide
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 79),
+                narrow
+            );
+            assert_eq!(
+                super::action_status_hint(Focus::Sidebar, Some(view), 59),
+                narrow
+            );
+        }
+
+        // An unavailable checkout is not a repository parent: no refresh.
+        let unavailable_checkout = action_view(
+            ActionSelection::Checkout {
+                role: CheckoutRole::Main,
+                managed_by_baude: false,
+                available: false,
+            },
+            false,
+            None,
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(unavailable_checkout), 160),
+            "i details · D remove* · ? help"
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(unavailable_checkout), 59),
+            "i details · D remove* · ? help"
+        );
+        let retry_checkout = action_view(
+            ActionSelection::Checkout {
+                role: CheckoutRole::ManagedBranch,
+                managed_by_baude: true,
+                available: false,
+            },
+            false,
+            Some(LifecycleCapability::RetryReopen),
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(retry_checkout), 160),
+            "i details · r recheck and reopen · D remove* · ? help"
+        );
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(retry_checkout), 59),
+            "i details · r reopen · D rm · ? more"
+        );
+        let remote = action_view(ActionSelection::Remote, true, None);
+        assert_eq!(
+            super::action_status_hint(Focus::Sidebar, Some(remote), 59),
+            "enter attach · r restart · x close · D remove* · ? help"
+        );
+    }
+
     #[test]
     fn archived_rows_hide_behind_z_and_fully_archived_repository_collapses() {
         // Mixed repository: the archived child hides, the footer counts it,
@@ -3412,7 +3581,11 @@ mod tests {
         app.selected_id = Some(SelId::Repository(repository));
         assert_eq!(
             super::status_hint(&app, 160),
-            "enter open default · w branch · e edit · i info · D remove* · ? help"
+            "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help"
+        );
+        assert_eq!(
+            super::status_hint(&app, 59),
+            "enter open · w branch · r refresh · D rm · ? more"
         );
         app.selected_id = app.hierarchy_rows().into_iter().find_map(|row| match row {
             crate::hierarchy::LocalRow::Checkout(child) if child.managed_by_baude => {
@@ -3514,7 +3687,7 @@ mod tests {
             (
                 Focus::Sidebar,
                 Some(repository),
-                "enter open default · w branch · e edit · i info · D remove* · ? help",
+                "enter open default · w branch · r refresh · e edit · i info · D remove* · ? help",
             ),
             (
                 Focus::Sidebar,

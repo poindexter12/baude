@@ -77,6 +77,25 @@ fn local_admission_route(_route: LocalAdmissionRoute, remote_configured: bool) -
     !remote_configured
 }
 
+/// The message for an admission refused because no default branch resolves.
+/// The suffix names the repair path: `r` on the repository row asks the
+/// remote again and derives the default row once a default resolves (DEFR-04).
+fn default_unavailable_message(error: &git::DefaultBranchUnavailable) -> String {
+    format!(
+        "default checkout unavailable: {}; fix it, then press r on the repository row",
+        error.public_message()
+    )
+}
+
+/// A repository's name as rows and messages show it: its main worktree's
+/// folder name.
+fn repository_display_name(main_worktree: &Path) -> String {
+    main_worktree
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| main_worktree.display().to_string())
+}
+
 fn active_restore_checkouts(state: &RepositoryState) -> Vec<CheckoutKey> {
     state
         .checkouts
@@ -331,6 +350,16 @@ enum SidebarAction {
     /// `D`: the Phase 18 kill-then-remove path over `removal::remove`, offered
     /// on every local row kind (D-01, D-02).
     RemoveProject,
+    /// `r` on a repository parent row, available or not: ask that
+    /// repository's remote for its default branch again, in the background,
+    /// then check the default checkout again whatever the remote answered.
+    /// CONTEXT "Settled after research": the refresh is `r` on a repository
+    /// parent row, no new key. Enter on an available parent opens the
+    /// default checkout. Enter on an unavailable one is refused, and this
+    /// re-check is its retry: repair the checkout, press `r`, then Enter
+    /// (review 23 WR-04). The default child's own retry stays on `r` on the
+    /// child row.
+    RefreshDefault,
     Refuse(SidebarRefusal),
 }
 
@@ -408,6 +437,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('r') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteRestart,
+            _ if view.repository_parent => SidebarAction::RefreshDefault,
             _ => match view.capability {
                 Some(lifecycle::LifecycleCapability::RetryReopen) => SidebarAction::RetryReopen,
                 Some(lifecycle::LifecycleCapability::RetryRecovery) => SidebarAction::RetryRecovery,
@@ -463,6 +493,110 @@ struct PendingClone {
     name: String,
     dest: PathBuf,
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
+/// What a pending default-branch query is for.
+enum PendingPurpose {
+    /// A repository not yet in state, reached by `n` or a finished clone.
+    /// `identity` is the repository the query was started for: the
+    /// completion refuses unless the path still holds that same directory
+    /// object, which a byte-identical copy at the same path does not.
+    /// `common_dir` is kept beside it for the one-query-per-repository
+    /// lookup, because the identity's own fields are private to baude-core.
+    Add {
+        path: PathBuf,
+        common_dir: PathBuf,
+        identity: git::RepositoryIdentity,
+    },
+    /// `r` on the parent row of a repository already in state. `identity`
+    /// is the repository the refresh started for, captured at dispatch: the
+    /// completion applies nothing unless the saved row still names its
+    /// common dir and the saved main worktree still holds that same
+    /// directory object (review cycle 2, 23-04 HIGH applies to refresh too).
+    Refresh {
+        repository: RepositoryKey,
+        identity: git::RepositoryIdentity,
+    },
+}
+
+/// A remote default-branch query running on a background thread; polled
+/// from `tick`, like [`PendingClone`].
+///
+/// CONTEXT "Settled after research": asking the remote runs in the
+/// background, so a pending 1Password approval or a slow remote never
+/// freezes the TUI. Commit ownership (review 23-04): the worker only
+/// proposes, through the read-only `git::propose_remote_default_branch`;
+/// the UI thread revalidates, applies and records in the poll. Nothing
+/// reaches Git or durable state while the query runs.
+struct PendingDefaultResolution {
+    purpose: PendingPurpose,
+    /// The repository's display name, for the sidebar line and messages.
+    name: String,
+    /// Quit cancels the query through this; see `cancel_default_resolutions`.
+    worker: QueryWorker,
+    rx: std::sync::mpsc::Receiver<
+        std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    >,
+}
+
+/// The thread running one default-branch query, with the handle that
+/// cancels it. Dropping one whose worker was not joined cancels the query and
+/// joins the worker, which kills and reaps the query's process group within
+/// one poll. So every path that drops the App ends its queries: a quit, an
+/// error out of the run loop, and unwinding from a panic on the UI thread,
+/// which drops the App on its way out of `main` (review 23 WR-02). A signal
+/// that ends the process without unwinding, SIGHUP when the terminal closes
+/// or SIGTERM, runs no destructor: its query is ended by nothing until git
+/// and ssh exit on their own.
+struct QueryWorker {
+    cancel: git::RemoteQueryCancel,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QueryWorker {
+    /// Ask the query to end; the worker sees it within one poll.
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Wait for the worker to return, once.
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for QueryWorker {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.cancel();
+            self.join();
+        }
+    }
+}
+
+/// What `App::admit_with` does with the default row it admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrimaryOpen {
+    /// Reopen it through `ensure_primary`, starting its session: `n`, a
+    /// finished clone and launch-directory admission.
+    Reopen,
+    /// Save it with the checked convention and start nothing. A new row is
+    /// saved `Inactive`, so Enter is authorized to open it and a restart
+    /// does not launch it. The refresh's failed-add repair uses this while
+    /// it holds its one reservation, so no second reservation is requested
+    /// (review cycle 2 and 3, 23-06).
+    SaveOnly,
+}
+
+/// Which default branch `App::admit_with` derives the default row from.
+enum DefaultChoice {
+    /// Resolve offline: recorded HEAD, then main, then master; writes nothing.
+    Offline,
+    /// The default an online add just applied; admission takes it as is and
+    /// never resolves a second time.
+    Resolved(git::DefaultBranch),
 }
 
 pub enum Modal {
@@ -775,6 +909,15 @@ pub struct App {
     folder_context_enabled_for_test: bool,
     /// Clones in flight (`c` key); sessions open as each one lands.
     pending_clones: Vec<PendingClone>,
+    /// Remote default-branch queries in flight, at most one per repository.
+    pending_default_resolutions: Vec<PendingDefaultResolution>,
+    /// The bound one online resolve may spend asking remotes. Production
+    /// keeps `git::REMOTE_QUERY_BOUND`; tests shorten it.
+    pub(crate) remote_query_bound: std::time::Duration,
+    /// Repositories an add left in state this run, refused or derived. They
+    /// stay in the folder context for the rest of the run, so a childless
+    /// refused parent, the repair target, is never scoped out (T-23-33).
+    pinned_in_context: std::collections::HashSet<RepositoryKey>,
     /// macOS banner state machine (waiting/permission/finished/exited).
     desktop_notifier: DesktopNotifier,
     /// Resolved once at startup: BAUDE_NOTIFY env, then config
@@ -1082,6 +1225,9 @@ impl App {
             #[cfg(test)]
             folder_context_enabled_for_test: false,
             pending_clones: Vec::new(),
+            pending_default_resolutions: Vec::new(),
+            remote_query_bound: git::REMOTE_QUERY_BOUND,
+            pinned_in_context: std::collections::HashSet::new(),
             desktop_notifier: DesktopNotifier::default(),
             desktop_notify_enabled,
             repository_state: RepositoryState::default(),
@@ -1372,6 +1518,16 @@ impl App {
             .map(|saved| saved.observed_path.to_path_buf())
             .unwrap_or_default();
         let cause = Self::unavailable_cause_label(self.selected_unavailable_cause());
+        // A selected repository parent's own cause, when it is unavailable.
+        let parent_health = match self.selected_id {
+            Some(SelId::Repository(_)) => match self.selected_repository().map(|r| &r.health) {
+                Some(RepositoryHealth::Unavailable(cause)) => {
+                    Some(Self::unavailable_cause_text(cause))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let recovery = self.selected_recovery_kind();
         let message = match refusal {
             SidebarRefusal::RepositoryClose => format!(
@@ -1420,6 +1576,12 @@ impl App {
             ),
             SidebarRefusal::UnavailableReopen if recovery == Some(RecoveryKind::Removal) => format!(
                 "Cannot reopen “{target}”: protected removal recovery may represent already-committed Git topology. Open details with i; baude will not recreate or launch it."
+            ),
+            // A repository parent's retry is `r` on that row, which checks
+            // the default checkout again (review 23 WR-04).
+            SidebarRefusal::UnavailableReopen if parent_health.is_some() => format!(
+                "Cannot open “{repository}”: its default checkout is unavailable ({}). Repair it, then press r on this row to check it again; no runtime was started.",
+                parent_health.as_deref().unwrap_or_default()
             ),
             SidebarRefusal::UnavailableReopen => format!(
                 "Cannot reopen “{target}”: Git topology is unavailable ({cause}) and this state is not retryable from the TUI. Open details with i and repair the checkout; no runtime was started."
@@ -1908,7 +2070,22 @@ impl App {
                 ids.insert(LocalRowId::Standalone(standalone.key));
             }
         }
-        (!ids.is_empty()).then_some(ids)
+        // Fail open exactly as before: pins never turn scoping on by
+        // themselves; they only keep added repositories inside a context
+        // that some breadcrumb already populated.
+        if ids.is_empty() {
+            return None;
+        }
+        for key in &self.pinned_in_context {
+            ids.insert(LocalRowId::Repository(*key));
+        }
+        // A repository being refreshed stays visible, pinned or not.
+        for pending in &self.pending_default_resolutions {
+            if let PendingPurpose::Refresh { repository, .. } = &pending.purpose {
+                ids.insert(LocalRowId::Repository(*repository));
+            }
+        }
+        Some(ids)
     }
 
     /// The context filter as the sidebar applies it: absent while `f` reveals
@@ -2512,48 +2689,87 @@ impl App {
         }
     }
 
+    /// Offline admission: discover `path`, lift its suppression entry, and
+    /// derive the default row from the offline resolver. Every route except
+    /// the online add (a repository new to state reached by `n` or a finished
+    /// clone) comes through here and never contacts a remote.
     pub fn admit_repository(&mut self, path: &Path) -> Result<Option<u64>> {
         let snapshot = git::discover_repository(path)?;
-        // Lift before either sweep site below so an explicit admission of a
-        // removed checkout brings it back in this same pass. The lift also
-        // comes before the removed-primary consult ahead of derivation, so
-        // naming a removed primary's own folder derives it again here.
+        // Lift before either sweep site in `admit_with` so an explicit
+        // admission of a removed checkout brings it back in this same pass.
+        // The lift also comes before the removed-primary consult ahead of
+        // derivation, so naming a removed primary's own folder derives it
+        // again here.
         self.lift_suppression(path);
-        // Admission is the reconciliation seam: resolve origin once here and
-        // retain only its browser-addressable identity for gesture-time hints.
-        let origin = git::origin_target(&snapshot.main_worktree).map(|target| RepositoryOrigin {
-            host: target.host,
-            owner: target.owner,
-            repo: target.repo,
-        });
+        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen)
+    }
+
+    /// The repository row for `snapshot`'s common dir, pushed with health
+    /// Available when the repository is not yet in state. Returns its key and
+    /// whether it was added just now.
+    fn ensure_repository_row(
+        &mut self,
+        snapshot: &git::RepositorySnapshot,
+    ) -> Result<(RepositoryKey, bool)> {
         let common = PersistedPath::from_path(&snapshot.common_dir);
-        let repository_key = match self
+        if let Some(key) = self
             .repository_state
             .repositories
             .iter()
             .find(|repository| repository.observed_common_dir == common)
             .map(|repository| repository.key)
         {
-            Some(key) => key,
-            None => {
-                let key = self.repository_state.allocate_repository_key()?;
-                let first_seen_order = self.repository_state.allocate_first_seen_order()?;
-                self.repository_state.repositories.push(SavedRepository {
-                    key,
-                    observed_common_dir: common.clone(),
-                    observed_main_worktree: PersistedPath::from_path(&snapshot.main_worktree),
-                    first_seen_order,
-                    health: RepositoryHealth::Available,
-                    physical_key: key.get().to_string(),
-                });
-                key
-            }
-        };
-        if let Some(origin) = origin {
-            self.repository_origins.insert(repository_key, origin);
-        } else {
-            self.repository_origins.remove(&repository_key);
+            return Ok((key, false));
         }
+        let key = self.repository_state.allocate_repository_key()?;
+        let first_seen_order = self.repository_state.allocate_first_seen_order()?;
+        self.repository_state.repositories.push(SavedRepository {
+            key,
+            observed_common_dir: common,
+            observed_main_worktree: PersistedPath::from_path(&snapshot.main_worktree),
+            first_seen_order,
+            health: RepositoryHealth::Available,
+            physical_key: key.get().to_string(),
+        });
+        Ok((key, true))
+    }
+
+    /// Admission is the reconciliation seam: resolve origin once and retain
+    /// only its browser-addressable identity for gesture-time hints.
+    fn cache_repository_origin(&mut self, key: RepositoryKey, snapshot: &git::RepositorySnapshot) {
+        match git::origin_target(&snapshot.main_worktree) {
+            Some(target) => {
+                self.repository_origins.insert(
+                    key,
+                    RepositoryOrigin {
+                        host: target.host,
+                        owner: target.owner,
+                        repo: target.repo,
+                    },
+                );
+            }
+            None => {
+                self.repository_origins.remove(&key);
+            }
+        }
+    }
+
+    /// Admit an already discovered, already validated `snapshot` and derive
+    /// its default row from `default`. It never discovers again: the online
+    /// add passes the snapshot that passed its identity check (review 23-04).
+    /// Callers lift suppression first, so the lift still precedes the
+    /// removed-primary consult below.
+    fn admit_with(
+        &mut self,
+        snapshot: git::RepositorySnapshot,
+        default: DefaultChoice,
+        open: PrimaryOpen,
+    ) -> Result<Option<u64>> {
+        // What a failed save-only save rolls back to.
+        let state_before = self.repository_state.clone();
+        let common = PersistedPath::from_path(&snapshot.common_dir);
+        let (repository_key, _) = self.ensure_repository_row(&snapshot)?;
+        self.cache_repository_origin(repository_key, &snapshot);
         if let Some(repository) = self
             .repository_state
             .repositories
@@ -2565,7 +2781,11 @@ impl App {
             repository.health = RepositoryHealth::Available;
         }
 
-        let default = match git::resolve_default_branch(&snapshot) {
+        let resolved = match default {
+            DefaultChoice::Resolved(default) => Ok(default),
+            DefaultChoice::Offline => git::resolve_default_branch(&snapshot),
+        };
+        let default = match resolved {
             Ok(default) => default,
             Err(error) => {
                 if let Some(repository) = self
@@ -2574,13 +2794,12 @@ impl App {
                     .iter_mut()
                     .find(|repository| repository.key == repository_key)
                 {
-                    repository.health =
-                        RepositoryHealth::Unavailable(UnavailableCause::Other(error.to_string()));
+                    repository.health = RepositoryHealth::Unavailable(UnavailableCause::Other(
+                        error.public_message(),
+                    ));
                 }
                 self.save_durable()?;
-                self.set_message(format!(
-                    "default checkout unavailable: {error}; repair local remote HEAD metadata and reopen"
-                ));
+                self.set_message(default_unavailable_message(&error));
                 return Ok(None);
             }
         };
@@ -2620,7 +2839,10 @@ impl App {
                 {
                     self.admit_existing_worktrees(repository_key, &snapshot)?;
                     self.repository_state.validate()?;
-                    return self.ensure_primary(existing_key);
+                    return match open {
+                        PrimaryOpen::Reopen => self.ensure_primary(existing_key),
+                        PrimaryOpen::SaveOnly => self.save_admission_only(state_before, None),
+                    };
                 }
             }
         }
@@ -2649,6 +2871,43 @@ impl App {
             });
             return Ok(None);
         }
+        // Review 23 WR-01: everything from here to the save can fail after
+        // memory changed (health set Available above, keys allocated, rows
+        // pushed) and after a managed worktree was created. On the save-only
+        // path nothing is saved yet, so a failure rolls all of it back.
+        let mut created = None;
+        let derived = self.derive_primary_row(
+            &snapshot,
+            repository_key,
+            existing_key,
+            default,
+            open,
+            &mut created,
+        );
+        match (open, derived) {
+            (PrimaryOpen::Reopen, derived) => self.ensure_primary(derived?),
+            (PrimaryOpen::SaveOnly, Ok(_)) => self.save_admission_only(state_before, created),
+            (PrimaryOpen::SaveOnly, Err(error)) => {
+                Err(self.abandon_save_only_derivation(state_before, created, error))
+            }
+        }
+    }
+
+    /// Derive the default row of `repository_key` from `default`: ensure
+    /// the default checkout exists, verify it against fresh Git topology,
+    /// and record it with the repository's other usable worktrees. Returns
+    /// the row's key. `created` is set as soon as this call has created a
+    /// managed default worktree, so a caller can remove it again when a
+    /// later step fails.
+    fn derive_primary_row(
+        &mut self,
+        snapshot: &git::RepositorySnapshot,
+        repository_key: RepositoryKey,
+        existing_key: Option<CheckoutKey>,
+        default: git::DefaultBranch,
+        open: PrimaryOpen,
+        created: &mut Option<(PathBuf, PathBuf)>,
+    ) -> Result<CheckoutKey> {
         let checkout_key = match existing_key {
             Some(key) => key,
             None => self.repository_state.allocate_checkout_key()?,
@@ -2659,7 +2918,7 @@ impl App {
             .ok_or_else(|| anyhow::anyhow!("Repository key not found in state"))?;
         let managed_path = git::managed_default_worktree_path(physical_key, checkout_key.get());
         let outcome = git::ensure_default_worktree(
-            &snapshot,
+            snapshot,
             &default,
             &managed_path,
             &git::ManagedScope::active(),
@@ -2669,6 +2928,8 @@ impl App {
             | git::DefaultWorktreeOutcome::ExistingLinked(record) => (record, false),
             git::DefaultWorktreeOutcome::CreatedManaged(record) => (record, true),
         };
+        // Only a worktree this admission created is compensated.
+        *created = managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
         let fresh = git::discover_repository(&record.path)?;
         if fresh.common_dir != snapshot.common_dir
             || fresh.selected_worktree.path != record.path
@@ -2705,7 +2966,12 @@ impl App {
                 PersistedPath::from_path(&record.path),
                 Some(default.local_ref.clone()),
                 first_seen_order,
-                CheckoutLifecycle::Active,
+                // Save-only rows are closed: only Inactive grants RetryReopen,
+                // which Enter needs, and restore launches Active rows.
+                match open {
+                    PrimaryOpen::Reopen => CheckoutLifecycle::Active,
+                    PrimaryOpen::SaveOnly => CheckoutLifecycle::Inactive,
+                },
                 RetainedSessionState {
                     name,
                     cwd: PersistedPath::from_path(&record.path),
@@ -2721,7 +2987,70 @@ impl App {
         }
         self.admit_existing_worktrees(repository_key, &fresh)?;
         self.repository_state.validate()?;
-        self.ensure_primary(checkout_key)
+        Ok(checkout_key)
+    }
+
+    /// A save-only derivation that failed before its save. Nothing reached
+    /// the state file, so memory rolls back to `before`, which still holds
+    /// the repository's saved health; otherwise the next unrelated save
+    /// would write the Available health and any half-made rows this
+    /// admission left (review 23 WR-01). A default worktree this admission
+    /// created is removed again first, as a failed save removes it, so a
+    /// retry creates it anew as baude-managed instead of finding it
+    /// registered and saving it `ExistingLinked`. When that removal fails
+    /// too, memory still rolls back, since the row may never have been
+    /// made, and the error names the worktree left behind.
+    fn abandon_save_only_derivation(
+        &mut self,
+        before: RepositoryState,
+        created: Option<(PathBuf, PathBuf)>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        self.repository_state = before;
+        if let Some((main_worktree, path)) = created {
+            if let Err(compensation) =
+                git::compensate_created_default_worktree(&main_worktree, &path)
+            {
+                return anyhow::anyhow!(
+                    "{error}; the default worktree {} it created could not be removed: {compensation}",
+                    path.display()
+                );
+            }
+        }
+        error
+    }
+
+    /// The save-only end of `admit_with`: save with the checked convention
+    /// and start nothing. On a save that failed before the replacement, a
+    /// default worktree this admission created (`created`: main worktree and
+    /// path) is removed again first, so a retry creates it anew and saves it
+    /// baude-managed; then memory rolls back to `before`. If that removal
+    /// fails, the derived row stays in memory so its ownership is not lost,
+    /// as activation does (review cycle 3, 23-06 MEDIUM).
+    fn save_admission_only(
+        &mut self,
+        before: RepositoryState,
+        created: Option<(PathBuf, PathBuf)>,
+    ) -> Result<Option<u64>> {
+        let Err(save) = self.save_durable_status() else {
+            self.persistence_dirty = false;
+            return Ok(None);
+        };
+        self.persistence_dirty = true;
+        if save.replacement_committed() {
+            anyhow::bail!("state not saved: {save}");
+        }
+        if let Some((main_worktree, path)) = created {
+            if let Err(compensation) =
+                git::compensate_created_default_worktree(&main_worktree, &path)
+            {
+                anyhow::bail!(
+                    "state not saved: {save}; worktree compensation failed: {compensation}"
+                );
+            }
+        }
+        self.repository_state = before;
+        anyhow::bail!("state not saved: {save}")
     }
 
     /// Admit every usable existing worktree from the discovered inventory as a
@@ -5321,6 +5650,7 @@ impl App {
             }
         }
         self.poll_pending_clones();
+        self.poll_default_resolutions();
         // The first tick always polls so the first frame is followed by fresh
         // metadata immediately; afterwards polls are spaced by META_POLL_MS.
         if !self.polled_meta_once || now_ms().saturating_sub(self.last_meta_poll) >= META_POLL_MS {
@@ -5515,6 +5845,10 @@ impl App {
     }
 
     pub fn kill_all(&mut self) {
+        // Quit cancels and reaps every remote query first (review 23-04).
+        // A pending add is never in `repository_state`, so the `save()`
+        // main.rs runs before this has nothing half-made to write.
+        self.cancel_default_resolutions();
         for s in &mut self.sessions {
             s.kill();
         }
@@ -6110,6 +6444,8 @@ impl App {
                             | SidebarAction::Close
                             | SidebarAction::RetryReopen
                             | SidebarAction::Remove
+                            // A refresh can save state.
+                            | SidebarAction::RefreshDefault
                     )
                     && !standalone_close_retry
                 {
@@ -6125,6 +6461,7 @@ impl App {
                     SidebarAction::RetryRecovery => self.retry_selected_recovery(),
                     SidebarAction::Remove => self.prepare_selected_removal(),
                     SidebarAction::RemoveProject => self.open_remove_project_modal(),
+                    SidebarAction::RefreshDefault => self.refresh_selected_repository_default(),
                     SidebarAction::Shell => self.toggle_shell(true),
                     SidebarAction::Editor => self.open_editor_for_selection(),
                     SidebarAction::Info => self.modal = Modal::Info,
@@ -6608,7 +6945,7 @@ impl App {
             }
         }
         match git::discover_repository(&path) {
-            Ok(_) => {
+            Ok(snapshot) => {
                 if let Some(remote) = &self.remote {
                     match remote.create(&path.to_string_lossy(), None, None) {
                         Ok(()) => self.set_message("session queued on daemon".into()),
@@ -6617,6 +6954,34 @@ impl App {
                     return;
                 }
                 debug_assert!(local_admission_route(route, false));
+                // One query in flight per repository (T-23-10). This also
+                // keeps the offline path from deriving a default row while
+                // the remote's answer is pending.
+                if self.default_add_pending(&snapshot.common_dir) {
+                    let name = repository_display_name(&snapshot.main_worktree);
+                    self.set_message(format!(
+                        "still asking the remote for {name}'s default branch"
+                    ));
+                    return;
+                }
+                // CONTEXT "Settled after research": only an add, a repository
+                // not yet in state reached through Open or CloneCompletion,
+                // asks the remote. Launch-directory admission and a repository
+                // already in state stay offline.
+                let common = PersistedPath::from_path(&snapshot.common_dir);
+                let known = self
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .any(|repository| repository.observed_common_dir == common);
+                if matches!(
+                    route,
+                    LocalAdmissionRoute::Open | LocalAdmissionRoute::CloneCompletion
+                ) && !known
+                {
+                    self.begin_online_add(path, snapshot);
+                    return;
+                }
                 match self.admit_repository(&path) {
                     Ok(Some(runtime)) => {
                         self.focus = Focus::Claude;
@@ -6640,6 +7005,694 @@ impl App {
                 self.set_message(format!("repository discovery failed: {error}"));
             }
         }
+    }
+
+    /// Start a remote default-branch query for `snapshot` on a worker thread.
+    /// The worker only proposes; the poll applies on the UI thread.
+    fn spawn_default_resolution(
+        &mut self,
+        purpose: PendingPurpose,
+        name: String,
+        snapshot: git::RepositorySnapshot,
+    ) {
+        let query = git::RemoteQuery::within(self.remote_query_bound);
+        let cancel = query.cancel_handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("baude-default-branch".into())
+            .spawn(move || {
+                let _ = tx.send(git::propose_remote_default_branch(&snapshot, &query));
+            });
+        match spawned {
+            Ok(worker) => self
+                .pending_default_resolutions
+                .push(PendingDefaultResolution {
+                    purpose,
+                    name,
+                    worker: QueryWorker {
+                        cancel,
+                        worker: Some(worker),
+                    },
+                    rx,
+                }),
+            Err(error) => self.set_message(format!(
+                "{name}: could not start the default branch query: {error}"
+            )),
+        }
+    }
+
+    /// Begin adding a repository new to state: ask its remote in the
+    /// background. Nothing durable changes here, no `SavedRepository`, no Git
+    /// ref and no suppression lift, until a validated completion (review
+    /// 23-04, rounds 1 and 2). The add writes Git metadata and state when it
+    /// completes, so it is refused while persistence is unsafe, like the
+    /// other lifecycle actions.
+    fn begin_online_add(&mut self, path: PathBuf, snapshot: git::RepositorySnapshot) {
+        if self.persistence_blocked || self.persistence_dirty {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
+            return;
+        }
+        let identity = match git::repository_identity(&snapshot) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.set_message(format!("repository discovery failed: {error}"));
+                return;
+            }
+        };
+        let name = repository_display_name(&snapshot.main_worktree);
+        self.set_message(format!("asking the remote for {name}'s default branch…"));
+        self.spawn_default_resolution(
+            PendingPurpose::Add {
+                path,
+                common_dir: snapshot.common_dir.clone(),
+                identity,
+            },
+            name,
+            snapshot,
+        );
+    }
+
+    /// Poll the default-branch workers; complete each one that answered.
+    fn poll_default_resolutions(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let mut i = 0;
+        while i < self.pending_default_resolutions.len() {
+            let received = match self.pending_default_resolutions[i].rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let mut pending = self.pending_default_resolutions.remove(i);
+            // The worker has sent, or died; either way it is finishing.
+            pending.worker.join();
+            let Some(result) = received else {
+                self.set_message(format!("{}: default branch worker died", pending.name));
+                continue;
+            };
+            match pending.purpose {
+                PendingPurpose::Add { path, identity, .. } => {
+                    self.complete_add(path, identity, pending.name, result)
+                }
+                PendingPurpose::Refresh {
+                    repository,
+                    identity,
+                } => self.complete_refresh(repository, identity, pending.name, result),
+            }
+        }
+        // Keep a visible heartbeat while queries run (messages expire).
+        if !self.pending_default_resolutions.is_empty() && self.message.is_none() {
+            let names: Vec<&str> = self
+                .pending_default_resolutions
+                .iter()
+                .map(|pending| pending.name.as_str())
+                .collect();
+            self.set_message(format!(
+                "asking the remote for {}'s default branch…",
+                names.join(", ")
+            ));
+        }
+    }
+
+    /// Finish an online add on the UI thread. A shared prelude runs for every
+    /// result, and each failing step returns with nothing applied, saved or
+    /// lifted: the path must still hold the repository the add started with
+    /// (identity, not path), and persistence must still be safe. Only then is
+    /// the proposal applied, the suppression lifted (the explicit add's lift,
+    /// at the validated completion) and the default row derived from the
+    /// applied default and the validated snapshot, never from a second
+    /// resolution or discovery (review 23-04).
+    fn complete_add(
+        &mut self,
+        path: PathBuf,
+        identity: git::RepositoryIdentity,
+        name: String,
+        result: std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    ) {
+        // Review cycle 3: `admit_with` ends in `ensure_primary`, whose reopen
+        // selects the new checkout and restores pane focus before it returns,
+        // so selection and focus are captured before anything can move them.
+        let (prev_sel, prev_focus) = (self.selected_id, self.focus);
+        let fresh = match git::discover_repository(&path) {
+            Ok(fresh)
+                if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
+            {
+                fresh
+            }
+            _ => {
+                self.set_message(format!(
+                    "{name}: the folder changed while the remote was asked; nothing was recorded. Press n to add it again"
+                ));
+                return;
+            }
+        };
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(format!(
+                "{name} was not added: {PERSISTENCE_ACTION_REFUSAL}"
+            ));
+            return;
+        }
+        let common = PersistedPath::from_path(&fresh.common_dir);
+        let admitted = match result {
+            Ok(proposal) => {
+                let default = match git::apply_default_branch_proposal(&fresh, &proposal) {
+                    Ok(default) => default,
+                    Err(error) => {
+                        self.set_message(format!(
+                            "{name}: {}; press n to add it again",
+                            error.public_message()
+                        ));
+                        return;
+                    }
+                };
+                self.lift_suppression(&path);
+                self.set_message(format!("{name}: {}", default.summary()));
+                self.admit_with(fresh, DefaultChoice::Resolved(default), PrimaryOpen::Reopen)
+            }
+            Err(error) => {
+                self.refuse_add(&path, &fresh, &name, &error);
+                return;
+            }
+        };
+        // Pin the repository this add left into the folder context, so the
+        // sidebar keeps showing what the user just added (T-23-33).
+        if let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+        {
+            self.pinned_in_context.insert(repository.key);
+        }
+        match admitted {
+            Ok(Some(runtime)) => {
+                if prev_focus == Focus::Sidebar {
+                    self.focus = Focus::Claude;
+                }
+                self.record_context_use_for_runtime(runtime);
+            }
+            Ok(None) => {}
+            Err(error) => self.set_message(format!("repository admission failed: {error}")),
+        }
+        if prev_focus != Focus::Sidebar {
+            self.selected_id = prev_sel;
+            self.focus = prev_focus;
+        }
+    }
+
+    /// The error arm of an online add, after `complete_add`'s identity and
+    /// persistence prelude: the refused add is a complete durable state, an
+    /// unavailable repository parent the user repairs, saved with the checked
+    /// convention (clone before, roll back when the replacement was not
+    /// committed). The explicit add's lift runs first, as admission's own
+    /// refusal always lifted before it refused.
+    fn refuse_add(
+        &mut self,
+        path: &Path,
+        fresh: &git::RepositorySnapshot,
+        name: &str,
+        error: &git::DefaultBranchUnavailable,
+    ) {
+        self.lift_suppression(path);
+        let before = self.repository_state.clone();
+        let key = match self.ensure_repository_row(fresh) {
+            Ok((key, true)) => key,
+            Ok((_, false)) => {
+                // Unreachable while the add was pending (a second open says
+                // "still asking"), but never mark a repository admitted by
+                // another route unavailable on this answer.
+                self.set_message(format!("{name}: {}", error.public_message()));
+                return;
+            }
+            Err(allocation) => {
+                self.set_message(format!("repository admission failed: {allocation}"));
+                return;
+            }
+        };
+        if let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|repository| repository.key == key)
+        {
+            repository.health =
+                RepositoryHealth::Unavailable(UnavailableCause::Other(error.public_message()));
+        }
+        if let Err(save) = self.save_durable_status() {
+            self.persistence_dirty = true;
+            if !save.replacement_committed() {
+                self.repository_state = before;
+            }
+            self.set_message(format!("state not saved: {save}"));
+            return;
+        }
+        self.cache_repository_origin(key, fresh);
+        self.pinned_in_context.insert(key);
+        self.set_message(default_unavailable_message(error));
+    }
+
+    /// `r` on a repository parent row: ask the selected repository's remote
+    /// for its default branch again, on a worker (CONTEXT "Settled after
+    /// research": background, the row shows resolving). Nothing is written
+    /// here; `complete_refresh` revalidates and applies on the UI thread.
+    fn refresh_selected_repository_default(&mut self) {
+        let Some(SelId::Repository(key)) = self.selected_id else {
+            return;
+        };
+        let Some(repository) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+        else {
+            return;
+        };
+        let main_worktree = repository.observed_main_worktree.to_path_buf();
+        let saved_common = repository.observed_common_dir.clone();
+        let name = repository_display_name(&main_worktree);
+        if self.default_resolution_pending(key) {
+            self.set_message(format!(
+                "still asking the remote for {name}'s default branch"
+            ));
+            return;
+        }
+        let moved = format!(
+            "cannot refresh {name}: the repository is no longer at its saved path; open it again"
+        );
+        let snapshot = match git::discover_repository(&main_worktree) {
+            Ok(snapshot) if PersistedPath::from_path(&snapshot.common_dir) == saved_common => {
+                snapshot
+            }
+            _ => {
+                self.set_message(moved);
+                return;
+            }
+        };
+        let identity = match git::repository_identity(&snapshot) {
+            Ok(identity) => identity,
+            Err(_) => {
+                self.set_message(moved);
+                return;
+            }
+        };
+        self.set_message(format!("asking the remote for {name}'s default branch…"));
+        self.spawn_default_resolution(
+            PendingPurpose::Refresh {
+                repository: key,
+                identity,
+            },
+            name,
+            snapshot,
+        );
+        if self.default_resolution_pending(key) {
+            // Folder scoping never hides the row being refreshed.
+            self.pinned_in_context.insert(key);
+        }
+    }
+
+    /// Finish a refresh on the UI thread. Each step that fails sets a
+    /// message and returns with nothing applied: the repository row must
+    /// still exist with the common dir the refresh started with, the
+    /// repository must be free to reserve, and its saved main worktree must
+    /// still hold the same directory object. Only then is the proposal
+    /// applied (review 23-04 and 23-06: revalidate identity and request
+    /// ownership, then apply). A proposal Git then refuses to apply is
+    /// handled as a refusal the remote gave, so the default checkout is
+    /// still checked again (review 23 WR-01, iteration 3).
+    ///
+    /// The one `reserve()` guard taken here is held to the end of the
+    /// function, and nothing called while it is held may request a second
+    /// reservation for the same repository: no `ensure_primary` and no
+    /// `reopen_checkout`, whose `reserve_reopen` would answer Busy (review
+    /// cycle 2, 23-06 HIGH).
+    fn complete_refresh(
+        &mut self,
+        repository: RepositoryKey,
+        identity: git::RepositoryIdentity,
+        name: String,
+        result: std::result::Result<git::DefaultBranchProposal, git::DefaultBranchUnavailable>,
+    ) {
+        let common = PersistedPath::from_path(identity.common_dir());
+        let Some(main_worktree) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository && saved.observed_common_dir == common)
+            .map(|saved| saved.observed_main_worktree.to_path_buf())
+        else {
+            self.set_message(format!(
+                "refresh of {name} discarded: the repository was removed"
+            ));
+            return;
+        };
+        // The flags can change while the remote is asked (review 23-06
+        // MEDIUM): the dispatch gate alone does not cover the write.
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(format!(
+                "refresh of {name} discarded: {PERSISTENCE_ACTION_REFUSAL}"
+            ));
+            return;
+        }
+        let _reservation = match self.repository_reservations.reserve(repository) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                self.set_message(format!(
+                    "refresh of {name} discarded: the repository is busy; press r again"
+                ));
+                return;
+            }
+        };
+        let fresh = match git::discover_repository(&main_worktree) {
+            Ok(fresh)
+                if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
+            {
+                fresh
+            }
+            _ => {
+                self.set_message(format!(
+                    "refresh of {name} discarded: the repository is no longer at its saved path"
+                ));
+                return;
+            }
+        };
+        let primary = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == repository
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.key);
+        // A proposal Git refuses to apply, for example over a stale
+        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
+        // the same arm: the default checkout is checked again and a
+        // removed-primary repository is cleared whatever the remote or the
+        // local write answered (review 23 WR-01, iteration 3).
+        let result =
+            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
+        match result {
+            Ok(default) => {
+                let summary = format!("{name}: {}", default.summary());
+                let Some(existing) = primary else {
+                    // No default row. A default checkout the user removed
+                    // stays removed: `r` refreshes metadata and is not an
+                    // admission of a path, so it lifts no suppression
+                    // (review 23-06 MEDIUM).
+                    if let Some(removed) =
+                        suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
+                    {
+                        // With no default row, a refresh resets the
+                        // repository's health to Available, as admission
+                        // does (review 23 IN-09).
+                        if let Err(save) = self.clear_removed_primary_health(repository) {
+                            self.set_message(format!("{summary}; {save}"));
+                            return;
+                        }
+                        self.set_message(if removed.is_dir() {
+                            format!(
+                                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
+                            )
+                        } else {
+                            format!(
+                                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
+                            )
+                        });
+                        return;
+                    }
+                    // The failed-add repair: derive the default row from the
+                    // applied default and the identity-checked snapshot
+                    // through the save-only admission, still under this one
+                    // reservation. It saves the row Inactive and starts no
+                    // session; Enter opens it.
+                    if let Err(error) = self.admit_with(
+                        fresh,
+                        DefaultChoice::Resolved(default),
+                        PrimaryOpen::SaveOnly,
+                    ) {
+                        self.set_message(format!("{summary}; {error}"));
+                        return;
+                    }
+                    let derived = self.repository_state.checkouts.iter().any(|checkout| {
+                        checkout.repository_key == repository
+                            && checkout.role == CheckoutRole::PrimaryDefault
+                    });
+                    if derived {
+                        self.set_message(format!(
+                            "{summary}; default checkout ready, press enter to open it"
+                        ));
+                    }
+                    return;
+                };
+                self.recheck_refreshed_primary(repository, existing, summary);
+            }
+            Err(error) => {
+                if let Some(existing) = primary {
+                    // The refusal changes nothing in Git, but the default
+                    // checkout is checked again all the same, so `r` on an
+                    // unavailable parent is its retry whatever the remote
+                    // answers (review 23 WR-04), and whether or not Git
+                    // could record the answer (review 23 WR-01, iteration 3).
+                    self.recheck_refreshed_primary(
+                        repository,
+                        existing,
+                        format!("{name}: {}", error.public_message()),
+                    );
+                    return;
+                }
+                // No default row is not always a failed add (review 23
+                // CR-01). A default checkout the user removed with `D` leaves
+                // the repository with its other rows, and a refusal there
+                // must not make it unavailable: `w` and Enter would be
+                // refused until the removed folder was reopened. It also
+                // clears any cause the removed checkout left behind, so this
+                // `r` is the retry Enter's refusal names (review 23 WR-02).
+                // Only a repository already refused, a failed add, takes the
+                // new refusal as its state.
+                if suppression::removed_primary(&persist::config_dir(), &fresh.common_dir).is_some()
+                {
+                    let refusal = format!("{name}: {}", error.public_message());
+                    match self.clear_removed_primary_health(repository) {
+                        Ok(()) => self.set_message(refusal),
+                        Err(save) => self.set_message(format!("{refusal}; {save}")),
+                    }
+                    return;
+                }
+                let available = self
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .find(|saved| saved.key == repository)
+                    .is_some_and(|saved| saved.health == RepositoryHealth::Available);
+                if available {
+                    self.set_message(format!("{name}: {}", error.public_message()));
+                    return;
+                }
+                // No default row: the refusal is the repository's state, as
+                // on add, saved with the checked convention. A refusal from
+                // the local apply, such as a held `HEAD.lock`, is saved the
+                // same way: the repository is already refused, and the
+                // newest cause is the one the user has to fix.
+                let before = self.repository_state.clone();
+                if let Some(saved) = self
+                    .repository_state
+                    .repositories
+                    .iter_mut()
+                    .find(|saved| saved.key == repository)
+                {
+                    saved.health = RepositoryHealth::Unavailable(UnavailableCause::Other(
+                        error.public_message(),
+                    ));
+                }
+                if let Err(save) = self.save_refresh_change(before) {
+                    self.set_message(format!("{name}: {save}"));
+                    return;
+                }
+                self.set_message(default_unavailable_message(&error));
+            }
+        }
+    }
+
+    /// The default checkout's half of every refresh that has a default row:
+    /// reconcile that row and save, then report `summary` with the health
+    /// the reconciliation found. Health comes only from reconciling the
+    /// default checkout, never from the refresh (review 23-06 HIGH), and the
+    /// row is never moved or rewritten here; moving it is Phase 24. Decided
+    /// (review cycle 2, 23-06 MEDIUM): this is the reconciliation startup
+    /// and reopen run, so a switch the user made in the primary checkout
+    /// outside baude is recorded on the row as those paths record it, and
+    /// the row keeps its path. It is also the retry an unavailable
+    /// repository parent has: Enter there is refused, and `r` checks the
+    /// default checkout again (review 23 WR-04).
+    fn recheck_refreshed_primary(
+        &mut self,
+        repository: RepositoryKey,
+        existing: CheckoutKey,
+        summary: String,
+    ) {
+        let health_of = |app: &Self| {
+            app.repository_state
+                .repositories
+                .iter()
+                .find(|saved| saved.key == repository)
+                .map(|saved| saved.health.clone())
+        };
+        let health_before = health_of(self);
+        let before = self.repository_state.clone();
+        self.reconcile_primary(existing);
+        if let Err(save) = self.save_refresh_change(before) {
+            self.set_message(format!("{summary}; {save}"));
+            return;
+        }
+        match health_of(self) {
+            Some(RepositoryHealth::Unavailable(cause)) => self.set_message(format!(
+                "{summary}; the default checkout is still unavailable: {}",
+                Self::unavailable_cause_text(&cause)
+            )),
+            // Some protections outlive a clean reconcile and need the
+            // recovery shown in details, so Enter is named only when the
+            // row now allows it.
+            Some(RepositoryHealth::Available)
+                if matches!(health_before, Some(RepositoryHealth::Unavailable(_)))
+                    && self
+                        .repository_state
+                        .checkouts
+                        .iter()
+                        .find(|checkout| checkout.key == existing)
+                        .is_some_and(|checkout| {
+                            lifecycle::lifecycle_capability(checkout.lifecycle())
+                                == Some(lifecycle::LifecycleCapability::RetryReopen)
+                        }) =>
+            {
+                self.set_message(format!(
+                    "{summary}; the default checkout is available again, press enter to open it"
+                ))
+            }
+            _ => self.set_message(summary),
+        }
+    }
+
+    /// Make a repository whose default checkout the user removed with `D`
+    /// Available, whatever cause it holds, and save that. A repository's
+    /// health is the last observation admission, reopen or refresh wrote:
+    /// an old default-branch refusal, a reconcile cause such as `Missing`
+    /// that the removed checkout left behind, or a cause from reopening a
+    /// sibling checkout, since reopen writes the repository's health from
+    /// whichever checkout it opens. With no default row, a refresh resets it
+    /// to Available, as admission and a successful reopen do whatever the
+    /// prior cause (review 23 WR-02 and IN-09). A sibling's own protection
+    /// stays on that sibling's row. Nothing is saved when the repository is
+    /// already Available.
+    fn clear_removed_primary_health(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<(), String> {
+        let stale = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .is_some_and(|saved| matches!(saved.health, RepositoryHealth::Unavailable(_)));
+        if !stale {
+            return Ok(());
+        }
+        let before = self.repository_state.clone();
+        if let Some(saved) = self
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|saved| saved.key == repository)
+        {
+            saved.health = RepositoryHealth::Available;
+        }
+        self.save_refresh_change(before)
+    }
+
+    /// Save a refresh's state change with the checked convention: on a
+    /// failed save persistence is marked dirty, and the state taken before
+    /// the change is restored unless the replacement was committed. Git
+    /// metadata the refresh already wrote stays: Git, not the state file,
+    /// owns it.
+    fn save_refresh_change(&mut self, before: RepositoryState) -> std::result::Result<(), String> {
+        if let Err(save) = self.save_durable_status() {
+            self.persistence_dirty = true;
+            if !save.replacement_committed() {
+                self.repository_state = before;
+            }
+            return Err(format!("state not saved: {save}"));
+        }
+        self.persistence_dirty = false;
+        Ok(())
+    }
+
+    /// An unavailable cause as a message names it: the text an `Other`
+    /// cause carries, else its label.
+    fn unavailable_cause_text(cause: &UnavailableCause) -> String {
+        match cause {
+            UnavailableCause::Other(text) => text.clone(),
+            cause => Self::unavailable_cause_label(Some(cause)).to_string(),
+        }
+    }
+
+    /// Cancel every pending remote query, then join its worker. Each worker
+    /// returns within one 20 ms poll of the cancel, after plan 23-03's
+    /// cleanup has killed and reaped the query's process group, or after the
+    /// local git command it is running. Answers are dropped unapplied.
+    fn cancel_default_resolutions(&mut self) {
+        // Every query is cancelled before any is joined, so they end
+        // together rather than one poll after another.
+        for pending in &self.pending_default_resolutions {
+            pending.worker.cancel();
+        }
+        for mut pending in self.pending_default_resolutions.drain(..) {
+            pending.worker.join();
+        }
+    }
+
+    /// Whether an add of the repository at `common_dir` is waiting on its
+    /// remote.
+    pub(crate) fn default_add_pending(&self, common_dir: &Path) -> bool {
+        self.pending_default_resolutions
+            .iter()
+            .any(|pending| match &pending.purpose {
+                PendingPurpose::Add {
+                    common_dir: dir, ..
+                } => dir == common_dir,
+                PendingPurpose::Refresh { .. } => false,
+            })
+    }
+
+    /// Whether a refresh of the repository `key` is waiting on its remote.
+    pub(crate) fn default_resolution_pending(&self, key: RepositoryKey) -> bool {
+        self.pending_default_resolutions
+            .iter()
+            .any(|pending| match &pending.purpose {
+                PendingPurpose::Refresh { repository, .. } => *repository == key,
+                PendingPurpose::Add { .. } => false,
+            })
+    }
+
+    /// Display names of the repositories whose add is waiting on a remote,
+    /// for the sidebar's transient `resolving…` lines.
+    pub(crate) fn pending_add_names(&self) -> Vec<String> {
+        self.pending_default_resolutions
+            .iter()
+            .filter(|pending| matches!(pending.purpose, PendingPurpose::Add { .. }))
+            .map(|pending| pending.name.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_default_resolution_count(&self) -> usize {
+        self.pending_default_resolutions.len()
     }
 
     /// Poll background clones; open a session for each one that finished.
@@ -9383,10 +10436,13 @@ mod tests {
         );
     }
 
-    // Both provisioning shapes are covered at admission level: `admission_repo` is the
-    // pushed shape, so every admission test exercises it, and `admit_repository_admits_
-    // cloned_shape` covers the cloned one. Resolve-level adoption — including the default
-    // branch living in a linked worktree — is pinned in baude-core::git::tests::default_branch.
+    // The pushed and cloned shapes are both covered at admission level: `admission_repo`
+    // is the pushed shape, so every admission test exercises it, and
+    // `admit_repository_admits_cloned_shape` covers the cloned one. The online add is
+    // pinned by the `online_add_*`, `pending_add_*`, `quitting_mid_add_*` and
+    // `stale_add_*` tests here. Resolution order and non-adoption, the refusal to take a
+    // checkout's or linked worktree's branch as the default, are pinned in
+    // baude-core::git::tests::default_branch and remote_query.
 
     /// The leading `AdmissionRepo` is the fixture's redirect owner. Destructure
     /// it into a NAMED binding (`_fixture` is fine, a bare `_` is not): binding
@@ -9567,7 +10623,7 @@ mod tests {
                     SidebarAction::Open,
                     SidebarAction::Branch,
                     SidebarAction::Refuse(SidebarRefusal::RepositoryClose),
-                    SidebarAction::RetryReopen,
+                    SidebarAction::RefreshDefault,
                     SidebarAction::Refuse(SidebarRefusal::RepositoryRemove),
                     SidebarAction::Refuse(SidebarRefusal::RepositoryShell),
                     SidebarAction::Editor,
@@ -12122,6 +13178,10 @@ mod tests {
         seed_suppression(&dest, &dest_common);
 
         relaunched.open_repo_session_via(dest.clone(), LocalAdmissionRoute::CloneCompletion);
+        // The destination is new to this App, so the route is online and the
+        // lift happens at the validated completion; were it already known,
+        // the route would lift synchronously and draining returns at once.
+        drain_default_resolutions(&mut relaunched);
 
         assert!(
             !is_suppressed(&dest),
@@ -12373,6 +13433,2702 @@ mod tests {
             assert!(local_admission_route(route, false));
             assert!(!local_admission_route(route, true));
         }
+    }
+
+    /// Run the default-branch poll the way `tick` does, every 10 ms, until no
+    /// query is pending. The query runs on a worker thread, so a test that
+    /// added through `Open` or `CloneCompletion` must drain before it reads
+    /// the outcome. Draining with nothing pending returns at once.
+    fn drain_default_resolutions(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            app.poll_default_resolutions();
+            if app.pending_default_resolution_count() == 0 {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "a default branch query was still pending after 15 s; message: {:?}",
+                    last_message(app)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An `App` for the online add tests: local, the stand-in agent every
+    /// admission test uses, and the fixture's own state root.
+    fn online_add_app(fixture: &AdmissionRepo) -> (App, PathBuf) {
+        let state_root = fixture.root().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let mut app = App::new(fixture.path().to_path_buf());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.clone());
+        (app, state_root)
+    }
+
+    /// What `refs/remotes/origin/HEAD` names in `repo`, or `None` when it is
+    /// absent: `git symbolic-ref -q` exits 1 for a missing ref.
+    fn recorded_origin_head(repo: &Path) -> Option<String> {
+        let probe = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+            .output()
+            .unwrap();
+        probe
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&probe.stdout).trim().to_string())
+    }
+
+    fn has_repository(app: &App, common_dir: &Path) -> bool {
+        let common = PersistedPath::from_path(common_dir);
+        app.repository_state
+            .repositories
+            .iter()
+            .any(|repository| repository.observed_common_dir == common)
+    }
+
+    fn primary_default_branch(app: &App) -> Option<String> {
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
+            .and_then(|checkout| checkout.observed_branch.clone())
+    }
+
+    /// DEFR-02 on add: `n` on a repository new to state returns with nothing
+    /// in state while a worker asks the remote; the poll then records the
+    /// remote's answer and derives the default row from it.
+    #[test]
+    fn online_add_records_the_remote_default_before_deriving_the_primary() {
+        let fixture = admission_repo("online-add");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let row_while_pending = has_repository(&app, &common_dir);
+        let primary_while_pending = primary_default_branch(&app);
+
+        drain_default_resolutions(&mut app);
+        let row_after = has_repository(&app, &common_dir);
+        let primary_after = primary_default_branch(&app);
+        let recorded = recorded_origin_head(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            pending,
+            "the add is pending right after n; message: {message:?}"
+        );
+        assert!(
+            !row_while_pending,
+            "no SavedRepository exists while the remote is asked"
+        );
+        assert_eq!(primary_while_pending, None, "no default row while pending");
+        assert!(row_after, "the repository row exists once the answer lands");
+        assert_eq!(
+            primary_after.as_deref(),
+            Some("refs/heads/main"),
+            "the default row is on the remote's default; message: {message:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the remote's answer is recorded as origin/HEAD"
+        );
+    }
+
+    /// The whole frame, one string per row, as the terminal would show it.
+    fn render_frame(app: &App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// An ssh double that connects and never answers, the shape of an SSH
+    /// agent waiting on an unapproved sign request, wired as `repo`'s origin
+    /// through its own `core.sshCommand`.
+    fn hang_double(fixture: &AdmissionRepo, repo: &Path) -> baude_core::testing::SshDouble {
+        let double = baude_core::testing::ssh_double(
+            &fixture.root().join("ssh-double"),
+            baude_core::testing::SshBehavior::Hang,
+        );
+        baude_core::testing::use_ssh_double(repo, "origin", &double);
+        double
+    }
+
+    /// Another pushed-shape repository inside the same fixture root, so it
+    /// shares the fixture's redirect: `<root>/<name>` pushed to
+    /// `<root>/<name>.git` on main.
+    fn pushed_sibling(fixture: &AdmissionRepo, name: &str) -> PathBuf {
+        let origin = fixture.root().join(format!("{name}.git"));
+        let repo = fixture.root().join(name);
+        baude_core::testing::pushed_repo(
+            &origin,
+            &repo,
+            &baude_core::testing::CommittedRepo {
+                branch: Some("main"),
+                file: "file",
+                contents: b"one",
+                name: "Test",
+                email: "test@example.com",
+                message: "initial",
+            },
+        );
+        repo
+    }
+
+    /// The primary default row's key for the repository at `common_dir`.
+    fn primary_key_of(app: &App, common_dir: &Path) -> Option<CheckoutKey> {
+        let common = PersistedPath::from_path(common_dir);
+        let repository = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)?
+            .key;
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == repository
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.key)
+    }
+
+    /// The common dirs of the repositories in the state file under
+    /// `state_root`, read back from disk.
+    fn saved_common_dirs(state_root: &Path) -> Vec<PersistedPath> {
+        let state_file = baude_core::workspace::active().state_file("state");
+        persist::load_current_at(state_root, &state_file)
+            .expect("the state file was written")
+            .state
+            .repositories
+            .into_iter()
+            .map(|repository| repository.observed_common_dir)
+            .collect()
+    }
+
+    /// Scope the sidebar to `kept`'s default row, so `hidden`'s rows are
+    /// outside the folder context. Both are admitted offline first.
+    fn scope_to(app: &mut App, kept: &Path, hidden: &Path) {
+        app.admit_repository(kept).unwrap().expect("kept runtime");
+        app.admit_repository(hidden)
+            .unwrap()
+            .expect("hidden runtime");
+        app.enable_folder_context_for_test(kept);
+        let kept_primary = primary_key_of(app, &common_dir_of(kept)).expect("kept primary");
+        app.record_context_use(SelId::Checkout(kept_primary));
+        let hidden_primary = primary_key_of(app, &common_dir_of(hidden)).expect("hidden primary");
+        assert!(
+            !app.visible_hierarchy_rows()
+                .iter()
+                .any(|row| matches!(row, LocalRow::Checkout(child) if child.key == hidden_primary)),
+            "folder scoping is on and hides the other repository's rows"
+        );
+    }
+
+    /// Replace the repository folder with a byte-identical copy at the same
+    /// path, as a restore from backup or a re-clone produces: same branch,
+    /// tracking refs and config, but a new directory object. Returns where
+    /// the original went.
+    fn replace_with_identical_copy(repo: &Path) -> PathBuf {
+        let aside = repo.with_file_name(format!(
+            "{}-aside",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(repo, &aside).unwrap();
+        let copied = Command::new("cp")
+            .arg("-R")
+            .arg(&aside)
+            .arg(repo)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp -R restored the copy");
+        aside
+    }
+
+    /// T-23-09: the add returns at once with a silent remote, the sidebar
+    /// shows a transient `resolving…` line, also with folder scoping on, and
+    /// the answer lands through origin/main within one bound.
+    ///
+    /// "At once" is measured against the query's own bound, not a wall-clock
+    /// figure: the double never answers, so an open that waited for the
+    /// remote would take at least `BOUND`, while an open that only discovers
+    /// the repository and starts a worker takes local git time. On a loaded
+    /// host that local time alone exceeded 500 ms in the full suite, so a
+    /// fixed 500 ms limit measured the host, not the add.
+    #[test]
+    fn pending_add_shows_a_resolving_line_and_keeps_the_tui_responsive() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+        let fixture = admission_repo("pending-line");
+        let repo = fixture.path().to_path_buf();
+        let kept = pushed_sibling(&fixture, "kept-sibling");
+        let hidden = pushed_sibling(&fixture, "hidden-sibling");
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = BOUND;
+        scope_to(&mut app, &kept, &hidden);
+        let common_dir = common_dir_of(&repo);
+
+        let started = std::time::Instant::now();
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let open_took = started.elapsed();
+        let pending_after_open = app.default_add_pending(&common_dir);
+        let frame = render_frame(&app, 60, 12);
+        let resolving_line = frame
+            .iter()
+            .any(|line| line.contains("repo") && line.contains("resolving…"));
+
+        drain_default_resolutions(&mut app);
+        let primary = primary_key_of(&app, &common_dir).and_then(|key| {
+            app.repository_state
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .and_then(|checkout| checkout.observed_branch.clone())
+        });
+        let recorded = recorded_origin_head(&repo);
+        let after = render_frame(&app, 60, 12);
+        let line_gone = !after.iter().any(|line| line.contains("resolving…"));
+        let pid = baude_core::testing::SshDouble::recorded_pid(&double.pid_file);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            open_took < BOUND && pending_after_open,
+            "open returned in {open_took:?} with the add pending: {pending_after_open}; \
+             waiting for the remote would take at least {BOUND:?}"
+        );
+        assert!(
+            resolving_line,
+            "the pending add shows a resolving line:\n{}",
+            frame.join("\n")
+        );
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(line_gone, "the line is gone:\n{}", after.join("\n"));
+        let pid = pid.expect("git ran the ssh double before the bound");
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the ssh double is gone"
+        );
+    }
+
+    /// The empty-sidebar heading must not hide a pending add.
+    #[test]
+    fn pending_add_line_renders_on_an_empty_sidebar() {
+        let fixture = admission_repo("pending-empty");
+        let repo = fixture.path().to_path_buf();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let frame = render_frame(&app, 60, 12);
+        app.kill_all();
+
+        assert!(
+            frame
+                .iter()
+                .any(|line| line.contains("repo") && line.contains("resolving…")),
+            "the resolving line renders:\n{}",
+            frame.join("\n")
+        );
+        assert!(
+            !frame.iter().any(|line| line.contains("no sessions yet")),
+            "not the empty-sidebar heading:\n{}",
+            frame.join("\n")
+        );
+    }
+
+    /// T-23-19: launch-directory admission stays offline even for a
+    /// repository new to state.
+    #[test]
+    fn launch_directory_admission_never_contacts_the_remote() {
+        let fixture = admission_repo("launch-offline");
+        let repo = fixture.path().to_path_buf();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::LaunchDirectory);
+        let pending = app.pending_default_resolution_count();
+        let primary = primary_default_branch(&app);
+        let recorded = recorded_origin_head(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 0, "nothing is pending");
+        assert_eq!(primary.as_deref(), Some("refs/heads/main"));
+        assert!(!double.pid_file.exists(), "the ssh double never ran");
+        assert_eq!(recorded, None, "offline admission writes nothing");
+    }
+
+    /// T-23-19: reopening a repository already in state stays offline.
+    #[test]
+    fn reopening_a_known_repository_never_contacts_the_remote() {
+        let fixture = admission_repo("reopen-offline");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let added = has_repository(&app, &common_dir_of(&repo));
+
+        let double = hang_double(&fixture, &repo);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        kill_all_and_reap(&mut app);
+
+        assert!(added, "the first open added the repository");
+        assert_eq!(pending, 0, "the reopen asks nothing");
+        assert!(!double.pid_file.exists(), "the ssh double never ran");
+    }
+
+    /// T-23-10: one query in flight per repository, and no offline
+    /// derivation ahead of the remote's answer.
+    #[test]
+    fn second_open_while_resolving_starts_no_second_query() {
+        let fixture = admission_repo("second-open");
+        let repo = fixture.path().to_path_buf();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        let message = last_message(&app).map(str::to_owned);
+        let row_before = has_repository(&app, &common_dir);
+        drain_default_resolutions(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 1, "exactly one query is pending");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("still asking")),
+            "message: {message:?}"
+        );
+        assert!(!row_before, "no repository row before the answer");
+    }
+
+    /// T-23-08, T-23-32, T-23-45: quitting mid-add, as main.rs does with
+    /// save then kill_all, saves no row, keeps the removal decision, and
+    /// cancels and reaps the query.
+    #[test]
+    fn quitting_mid_add_saves_no_row_and_reaps_the_query() {
+        let fixture = admission_repo("quit-mid-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_secs(10);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pid = baude_core::testing::SshDouble::await_pid(
+            &double.pid_file,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("git ran the ssh double");
+        app.save();
+        let started = std::time::Instant::now();
+        app.kill_all();
+        let kill_took = started.elapsed();
+
+        assert!(
+            kill_took < std::time::Duration::from_secs(2),
+            "kill_all took {kill_took:?}"
+        );
+        assert!(
+            !saved_common_dirs(&state_root).contains(&PersistedPath::from_path(&common_dir)),
+            "the state file holds no row for the pending add"
+        );
+        assert!(
+            is_suppressed(&repo),
+            "a cancelled add keeps the removal decision"
+        );
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the query was cancelled and reaped"
+        );
+        assert_eq!(app.pending_default_resolution_count(), 0, "nothing pending");
+    }
+
+    /// Review 23 WR-02: a panic on the UI thread with an add pending unwinds
+    /// out of `main` without reaching `kill_all`, dropping the App on the
+    /// way. The drop cancels the query and reaps its process group, so the
+    /// ssh waiting on the remote does not outlive baude.
+    #[test]
+    fn unwinding_with_an_add_pending_reaps_the_query() {
+        let fixture = admission_repo("unwind-mid-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let double = hang_double(&fixture, &repo);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut app, _state_root) = online_add_app(&fixture);
+            app.remote_query_bound = std::time::Duration::from_secs(60);
+            app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+            let pid = baude_core::testing::SshDouble::await_pid(
+                &double.pid_file,
+                std::time::Duration::from_secs(20),
+            );
+            let pending = app.pending_default_resolution_count();
+            panic!("a UI-thread panic with {pending} query pending; ssh double {pid:?}");
+        }));
+        let pid = baude_core::testing::SshDouble::recorded_pid(&double.pid_file)
+            .expect("git ran the ssh double before the panic");
+
+        assert!(unwound.is_err(), "the closure unwound");
+        assert!(
+            baude_core::testing::process_is_gone(pid, std::time::Duration::from_secs(5)),
+            "the ssh double {pid} outlived the unwound App"
+        );
+    }
+
+    /// T-23-31, success arm: a byte-identical copy restored at the same path
+    /// passes every ref recheck, so only the identity can refuse it.
+    #[test]
+    fn stale_add_completion_records_nothing() {
+        let fixture = admission_repo("stale-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let aside = replace_with_identical_copy(&repo);
+        drain_default_resolutions(&mut app);
+        app.save();
+        let in_memory = has_repository(&app, &common_dir);
+        let saved = saved_common_dirs(&state_root);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending when the folder was replaced");
+        assert!(!in_memory, "no repository row in memory");
+        assert!(
+            saved.is_empty(),
+            "no repository in the state file: {saved:?}"
+        );
+        assert_eq!(recorded_origin_head(&repo), None, "the copy is untouched");
+        assert_eq!(
+            recorded_origin_head(&aside),
+            None,
+            "the original is untouched"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("nothing was recorded")),
+            "message: {message:?}"
+        );
+    }
+
+    /// T-23-31, failure arm: the refusal shape must not save an unavailable
+    /// parent for a replacement, nor lift the removal decision.
+    #[test]
+    fn stale_failed_add_completion_records_nothing() {
+        let fixture = admission_repo("stale-failed-add");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        git(&repo, &["branch", "-m", "main", "trunk"]);
+        git(&repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        let aside = replace_with_identical_copy(&repo);
+        drain_default_resolutions(&mut app);
+        app.save();
+        let in_memory = has_repository(&app, &common_dir);
+        let saved = saved_common_dirs(&state_root);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending when the folder was replaced");
+        assert!(!in_memory, "no repository row in memory");
+        assert!(
+            saved.is_empty(),
+            "no repository in the state file: {saved:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("nothing was recorded")),
+            "message: {message:?}"
+        );
+        assert!(is_suppressed(&repo), "the removal decision stands");
+        assert_eq!(recorded_origin_head(&repo), None, "the copy is untouched");
+        assert_eq!(
+            recorded_origin_head(&aside),
+            None,
+            "the original is untouched"
+        );
+    }
+
+    /// T-23-56: a completed add leaves the user on the session they are
+    /// typing in, while the new default row still gets its runtime.
+    #[test]
+    fn add_completion_never_steals_focus_from_a_pane() {
+        let fixture = admission_repo("focus-a");
+        let a = fixture.path().to_path_buf();
+        let b = pushed_sibling(&fixture, "focus-b");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&a).unwrap().expect("A runtime");
+        let a_primary = primary_key_of(&app, &common_dir_of(&a)).expect("A primary");
+
+        app.open_repo_session_via(b.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir_of(&b));
+        app.selected_id = Some(SelId::Checkout(a_primary));
+        app.focus = Focus::Claude;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        drain_default_resolutions(&mut app);
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let b_primary = primary_key_of(&app, &common_dir_of(&b));
+        let b_runtime = b_primary.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "B's add was pending");
+        assert_eq!(selected, Some(SelId::Checkout(a_primary)), "selection kept");
+        assert_eq!(focus, Focus::Claude, "pane focus kept");
+        assert!(
+            b_primary.is_some(),
+            "B's default row exists; message: {message:?}"
+        );
+        assert!(b_runtime.is_some(), "B's default row got its runtime");
+    }
+
+    /// With the sidebar focused, the completed add selects the new checkout
+    /// and moves to its pane, as `n` always has.
+    #[test]
+    fn add_completion_takes_focus_when_the_sidebar_has_it() {
+        let fixture = admission_repo("focus-sidebar-a");
+        let a = fixture.path().to_path_buf();
+        let b = pushed_sibling(&fixture, "focus-sidebar-b");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&a).unwrap().expect("A runtime");
+        let a_primary = primary_key_of(&app, &common_dir_of(&a)).expect("A primary");
+
+        app.open_repo_session_via(b.clone(), LocalAdmissionRoute::Open);
+        app.selected_id = Some(SelId::Checkout(a_primary));
+        app.focus = Focus::Sidebar;
+        drain_default_resolutions(&mut app);
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let b_primary = primary_key_of(&app, &common_dir_of(&b));
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            b_primary.is_some(),
+            "B's default row exists; message: {message:?}"
+        );
+        assert_eq!(selected, b_primary.map(SelId::Checkout), "B is selected");
+        assert_ne!(focus, Focus::Sidebar, "focus moved to a pane");
+    }
+
+    /// T-23-46: persistence turning unsafe after dispatch stops the Git write,
+    /// the row and the lift.
+    #[test]
+    fn add_completion_discards_its_answer_when_persistence_blocks_meanwhile() {
+        let fixture = admission_repo("persistence-meanwhile");
+        let repo = fixture.path().to_path_buf().canonicalize().unwrap();
+        let _double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+        let common_dir = common_dir_of(&repo);
+        seed_suppression(&repo, &common_dir);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.default_add_pending(&common_dir);
+        app.persistence_dirty = true;
+        drain_default_resolutions(&mut app);
+        let in_memory = has_repository(&app, &common_dir);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(pending, "the add was pending");
+        assert!(!in_memory, "no repository row");
+        assert_eq!(recorded_origin_head(&repo), None, "the Git write never ran");
+        assert!(is_suppressed(&repo), "the removal decision stands");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains(super::PERSISTENCE_ACTION_REFUSAL)),
+            "message: {message:?}"
+        );
+    }
+
+    /// The online add is refused at dispatch while persistence is dirty.
+    #[test]
+    fn add_dispatch_is_refused_while_persistence_is_dirty() {
+        let fixture = admission_repo("persistence-dispatch");
+        let repo = fixture.path().to_path_buf();
+        let double = hang_double(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.persistence_dirty = true;
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        let pending = app.pending_default_resolution_count();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ran = double.pid_file.exists();
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 0, "no query started");
+        assert!(!ran, "the ssh double never ran");
+        assert_eq!(message.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
+    }
+
+    /// Point `repo`'s origin at a path that does not exist, so `ls-remote`
+    /// fails the way an unreachable host does.
+    fn make_origin_unreachable(fixture: &AdmissionRepo, repo: &Path) {
+        let missing = fixture.root().join("missing.git");
+        git(
+            repo,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+    }
+
+    /// The refusal shape: the only remote-tracking branch is `trunk`, the
+    /// branch the checkout tracks, and the remote cannot be reached. Nothing
+    /// may adopt `trunk` as the default.
+    fn make_refusal_shape(fixture: &AdmissionRepo, repo: &Path) {
+        git(repo, &["branch", "-m", "main", "trunk"]);
+        git(repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        make_origin_unreachable(fixture, repo);
+    }
+
+    /// DEFR-03: an unreachable remote with origin/main present falls back to
+    /// main and records it.
+    #[test]
+    fn online_add_falls_back_to_main_when_the_remote_is_unreachable() {
+        let fixture = admission_repo("online-unreachable");
+        let repo = fixture.path().to_path_buf();
+        make_origin_unreachable(&fixture, &repo);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/main")),
+            "message: {message:?}"
+        );
+    }
+
+    /// DEFR-04: no resolvable default refuses the add, saves the repository
+    /// as an unavailable parent the user can repair, and adopts nothing.
+    #[test]
+    fn online_add_refuses_a_repository_with_no_resolvable_default() {
+        let fixture = admission_repo("online-refused");
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let common_dir = common_dir_of(&repo);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let common = PersistedPath::from_path(&common_dir);
+        let health = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.health.clone());
+        let has_primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let trunk_default = app.repository_state.checkouts.iter().any(|checkout| {
+            checkout.role == CheckoutRole::PrimaryDefault
+                && checkout.observed_branch.as_deref() == Some("refs/heads/trunk")
+        });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(health, Some(RepositoryHealth::Unavailable(_))),
+            "the repository row is saved unavailable: {health:?}; message: {message:?}"
+        );
+        assert!(
+            saved_common_dirs(&state_root).contains(&common),
+            "the state file holds the refused repository"
+        );
+        assert!(!has_primary, "no default row");
+        assert!(!trunk_default, "trunk is never adopted");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded_origin_head(&repo), None);
+    }
+
+    /// T-23-33: the childless repair target stays visible with folder
+    /// scoping on.
+    #[test]
+    fn failed_add_parent_stays_visible_under_folder_scoping() {
+        let fixture = admission_repo("refused-scoped");
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &repo);
+        let kept = pushed_sibling(&fixture, "kept-sibling");
+        let hidden = pushed_sibling(&fixture, "hidden-sibling");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        scope_to(&mut app, &kept, &hidden);
+        let common = PersistedPath::from_path(&common_dir_of(&repo));
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.key);
+        let visible = key.is_some_and(|key| {
+            app.visible_hierarchy_rows()
+                .iter()
+                .any(|row| matches!(row, LocalRow::Repository(parent) if parent.key == key))
+        });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            key.is_some(),
+            "the refused repository has a row; message: {message:?}"
+        );
+        assert!(visible, "its parent row is visible under folder scoping");
+    }
+
+    /// DEFR-01, ROADMAP success criterion 1: the default row follows the
+    /// remote's default, never the branch the main checkout is on.
+    #[test]
+    fn online_add_of_a_clone_on_a_feature_branch_uses_the_default_not_the_checkout() {
+        let fixture = admission_repo_cloned("online-feature");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
+            .map(|checkout| {
+                (
+                    checkout.observed_branch.clone(),
+                    checkout.observed_path.clone(),
+                )
+            });
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let (branch, path) = primary.unwrap_or_else(|| panic!("a default row; {message:?}"));
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        assert_ne!(
+            path,
+            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+            "the default row is not the feature checkout"
+        );
+    }
+
+    /// DEFR-01 with the remote away: the recorded main is kept.
+    #[test]
+    fn online_add_keeps_the_recorded_default_when_the_remote_is_unreachable() {
+        let fixture = admission_repo_cloned("online-kept");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        make_origin_unreachable(&fixture, &clone);
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+    }
+
+    /// Review 23 WR-06: when Git fails a write during an add, here over a
+    /// stale `HEAD.lock` a crashed git left, the TUI never shows Git's
+    /// stderr, the rule the daemon applies to the same value. Review 23
+    /// WR-01: it names the lock to remove, not a Git version gap.
+    #[test]
+    fn online_add_shows_no_git_stderr_when_recording_fails() {
+        let fixture = admission_repo_cloned("online-lock-held");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        let lock = common_dir_of(&clone).join("refs/remotes/origin/HEAD.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        let lock_text = lock.to_string_lossy().into_owned();
+        assert!(
+            message.as_deref().is_some_and(|m| {
+                m.contains("refs/remotes/origin/HEAD.lock exists")
+                    && !m.contains("cannot perform")
+                    && !m.contains("File exists")
+                    && !m.contains(&lock_text)
+                    // Review 23 IN-07: nothing was saved, so the only next
+                    // step named is adding the folder again.
+                    && !m.contains("refresh")
+                    && m.ends_with("then try again; press n to add it again")
+            }),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded, None, "nothing was recorded");
+    }
+
+    /// DEFR-05 on add: a recorded HEAD that disagrees with the remote is
+    /// corrected, and the default row follows the remote.
+    #[test]
+    fn online_add_corrects_a_stale_recorded_head() {
+        let fixture = admission_repo_cloned("online-corrected");
+        let clone = fixture.path().to_path_buf();
+        let pushed = fixture.root().join("repo");
+        let origin = fixture.root().join("origin.git");
+        git(&pushed, &["switch", "-q", "-c", "release"]);
+        git(&pushed, &["push", "-q", "-u", "origin", "release"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/release"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/release")
+        );
+        assert!(
+            message.as_deref().is_some_and(|m| m.contains("corrected")),
+            "message: {message:?}"
+        );
+    }
+
+    /// The remote moves its default to a pushed `release` branch, and the
+    /// clone fetches it without following the remote's HEAD, so the clone
+    /// still records `origin/main` while `origin/release` exists: the stale
+    /// recorded HEAD of the live audit.
+    fn move_remote_default_to_fetched_release(fixture: &AdmissionRepo, clone: &Path) {
+        let pushed = fixture.root().join("repo");
+        let origin = fixture.root().join("origin.git");
+        git(&pushed, &["switch", "-q", "-c", "release"]);
+        git(&pushed, &["push", "-q", "-u", "origin", "release"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        git(
+            clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+    }
+
+    /// The key of the repository at `common_dir`.
+    fn repository_key_of(
+        app: &App,
+        common_dir: &Path,
+    ) -> Option<baude_core::repository::RepositoryKey> {
+        let common = PersistedPath::from_path(common_dir);
+        app.repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+            .map(|repository| repository.key)
+    }
+
+    fn repository_health(
+        app: &App,
+        key: baude_core::repository::RepositoryKey,
+    ) -> Option<RepositoryHealth> {
+        app.repository_state
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health.clone())
+    }
+
+    /// Select the repository parent row and press `r` the way a user does:
+    /// sidebar focus, the key through `handle_key`, then the settle window.
+    fn press_on_repository(
+        app: &mut App,
+        key: baude_core::repository::RepositoryKey,
+        code: KeyCode,
+    ) {
+        app.selected_id = Some(SelId::Repository(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// An offline-admitted clone, the shape every refresh test starts from:
+    /// a default row on main and `origin/HEAD` recorded as `origin/main` by
+    /// the clone itself.
+    fn refresh_app(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, baude_core::repository::RepositoryKey) {
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(fixture);
+        app.admit_repository(&clone)
+            .unwrap()
+            .expect("offline admission opens the default row");
+        let key = repository_key_of(&app, &common_dir_of(&clone)).expect("repository row");
+        (app, state_root, key)
+    }
+
+    /// DEFR-05, ROADMAP success criterion 5 on refresh: `r` on a repository
+    /// parent asks the remote in the background, and the answer corrects a
+    /// stale recorded HEAD. Health comes from reconciling the checkout, and
+    /// the existing default row is not moved (Phase 24 moves rows).
+    #[test]
+    fn refresh_default_corrects_a_stale_recorded_head() {
+        let fixture = admission_repo_cloned("refresh-correct");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let primary_before = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let path_before = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary_before)
+            .map(|checkout| checkout.observed_path.clone());
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        let pending = app.default_resolution_pending(key);
+        let message_while_pending = last_message(&app).map(str::to_owned);
+        drain_default_resolutions(&mut app);
+        let recorded = recorded_origin_head(&clone);
+        let message = last_message(&app).map(str::to_owned);
+        let health = repository_health(&app, key);
+        let primary_after = primary_key_of(&app, &common_dir_of(&clone));
+        let row_after = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| Some(checkout.key) == primary_after)
+            .map(|checkout| {
+                (
+                    checkout.observed_path.clone(),
+                    checkout.observed_branch.clone(),
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            pending,
+            "r on the repository row starts a background query; message: {message_while_pending:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/release"),
+            "message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected from main to release")),
+            "message: {message:?}"
+        );
+        assert_eq!(health, Some(RepositoryHealth::Available));
+        assert_eq!(
+            primary_after,
+            Some(primary_before),
+            "the default row is kept"
+        );
+        assert_eq!(
+            row_after,
+            Some((
+                path_before.expect("primary path"),
+                Some("refs/heads/main".to_string())
+            )),
+            "the default row stays on main at the same path"
+        );
+    }
+
+    /// The binding named for review: `r` on any repository parent,
+    /// available or not, is RefreshDefault; a checkout child keeps its retry
+    /// meaning and a remote row keeps restart.
+    #[test]
+    fn sidebar_r_on_a_repository_parent_refreshes_the_default() {
+        use super::{sidebar_action, SidebarAction, SidebarRefusal};
+        use crate::hierarchy::{action_view, ActionSelection};
+        use baude_core::lifecycle::LifecycleCapability;
+
+        let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        let managed = |available: bool| ActionSelection::Checkout {
+            role: CheckoutRole::ManagedBranch,
+            managed_by_baude: true,
+            available,
+        };
+        let cases = [
+            (
+                "available repository",
+                action_view(
+                    ActionSelection::Repository { available: true },
+                    false,
+                    Some(LifecycleCapability::RetryReopen),
+                ),
+                SidebarAction::RefreshDefault,
+            ),
+            (
+                "unavailable repository",
+                action_view(
+                    ActionSelection::Repository { available: false },
+                    false,
+                    None,
+                ),
+                SidebarAction::RefreshDefault,
+            ),
+            (
+                "managed checkout",
+                action_view(managed(true), false, Some(LifecycleCapability::RetryReopen)),
+                SidebarAction::RetryReopen,
+            ),
+            (
+                "unavailable checkout in recovery",
+                action_view(
+                    managed(false),
+                    false,
+                    Some(LifecycleCapability::RetryRecovery),
+                ),
+                SidebarAction::RetryRecovery,
+            ),
+            (
+                "unavailable checkout",
+                action_view(managed(false), false, None),
+                SidebarAction::Refuse(SidebarRefusal::RetryNotAuthorized),
+            ),
+            (
+                "remote",
+                action_view(ActionSelection::Remote, true, None),
+                SidebarAction::RemoteRestart,
+            ),
+        ];
+        for (row, view, expected) in cases {
+            assert_eq!(sidebar_action(view, r), expected, "{row}");
+        }
+    }
+
+    /// T-23-22 at dispatch: a refresh can save state, so it joins the
+    /// persistence refusal beside the other lifecycle actions.
+    #[test]
+    fn refresh_default_is_refused_while_persistence_is_blocked() {
+        let _scope = isolation_scope("refresh-persistence-refused");
+        let mut app = App::new(PathBuf::from("/not-a-repository"));
+        let mut state = RepositoryState::default();
+        let repository = state.allocate_repository_key().unwrap();
+        let order = state.allocate_first_seen_order().unwrap();
+        state.repositories.push(SavedRepository {
+            key: repository,
+            observed_common_dir: PersistedPath::from_path(Path::new("/repo/project/.git")),
+            observed_main_worktree: PersistedPath::from_path(Path::new("/repo/project")),
+            first_seen_order: order,
+            health: RepositoryHealth::Available,
+            physical_key: repository.get().to_string(),
+        });
+        app.install_hierarchy_state_for_test(state, HashMap::new());
+        app.selected_id = Some(SelId::Repository(repository));
+        app.persistence_dirty = true;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        flush_sidebar_gate(&mut app);
+
+        assert_eq!(
+            app.message.as_ref().map(|(message, _)| message.as_str()),
+            Some(super::PERSISTENCE_ACTION_REFUSAL)
+        );
+        assert_eq!(
+            app.pending_default_resolution_count(),
+            0,
+            "nothing is asked"
+        );
+    }
+
+    /// An ssh double that answers through the fixture's bare origin after
+    /// `delay`, wired as `repo`'s origin. The remote's real HEAD is what
+    /// git prints, so a refresh still sees a moved default.
+    fn answer_after_double(
+        fixture: &AdmissionRepo,
+        repo: &Path,
+        delay: std::time::Duration,
+    ) -> baude_core::testing::SshDouble {
+        let double = baude_core::testing::ssh_double(
+            &fixture.root().join("ssh-double"),
+            baude_core::testing::SshBehavior::AnswerAfter {
+                delay,
+                upload_pack_repo: fixture.root().join("origin.git"),
+            },
+        );
+        baude_core::testing::use_ssh_double(repo, "origin", &double);
+        double
+    }
+
+    /// T-23-22 at completion (review 23-06 MEDIUM): persistence became
+    /// unsafe while the remote was asked, so the answer is discarded with
+    /// nothing written to Git or state.
+    #[test]
+    fn refresh_default_discards_its_answer_when_persistence_blocks_meanwhile() {
+        let fixture = admission_repo_cloned("refresh-persistence-meanwhile");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let _double = answer_after_double(&fixture, &clone, std::time::Duration::from_secs(1));
+        app.remote_query_bound = std::time::Duration::from_secs(5);
+        let health_before = repository_health(&app, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        let pending = app.default_resolution_pending(key);
+        app.persistence_dirty = true;
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let health_after = repository_health(&app, key);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            pending,
+            "the refresh was pending when persistence went dirty"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains(super::PERSISTENCE_ACTION_REFUSAL)),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "nothing is written to Git"
+        );
+        assert_eq!(health_after, health_before, "health is unchanged");
+    }
+
+    /// An offline-admitted clone whose main checkout is on `feature`, so its
+    /// default row is a baude-managed worktree on main. Returns the app, its
+    /// state root, the repository key and that worktree's path.
+    fn managed_primary_app(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, baude_core::repository::RepositoryKey, PathBuf) {
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (app, state_root, key) = refresh_app(fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let row = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .expect("primary row");
+        assert!(
+            row.managed_by_baude,
+            "the default row is a managed worktree"
+        );
+        let path = row.observed_path.to_path_buf();
+        (app, state_root, key, path)
+    }
+
+    /// T-23-38, the save half: a failed save rolls back the refresh's state
+    /// change and marks persistence dirty, while the corrected origin/HEAD,
+    /// written to Git before the save, stays (review cycle 2, 23-06
+    /// suggestion).
+    #[test]
+    fn refresh_default_rolls_back_memory_when_its_save_fails() {
+        let fixture = admission_repo_cloned("refresh-save-fails");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key, primary_path) = managed_primary_app(&fixture);
+        std::fs::remove_dir_all(&primary_path).unwrap();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let health_before = repository_health(&app, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let dirty = app.persistence_dirty;
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(health_before, Some(RepositoryHealth::Available));
+        assert_eq!(
+            health_after, health_before,
+            "memory rolls back, not to the Unavailable reconciliation computed; message: {message:?}"
+        );
+        assert!(dirty, "persistence is marked dirty");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("state not saved")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/release"),
+            "the Git write stays: only the state change rolls back"
+        );
+    }
+
+    /// T-23-23: a second r while the answer is pending starts no second
+    /// query.
+    #[test]
+    fn refresh_default_while_pending_starts_no_second_query() {
+        let fixture = admission_repo_cloned("refresh-once");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let _double = hang_double(&fixture, &clone);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        let pending = app.pending_default_resolution_count();
+        let message = last_message(&app).map(str::to_owned);
+        drain_default_resolutions(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, 1, "one query; message: {message:?}");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("still asking")),
+            "message: {message:?}"
+        );
+    }
+
+    /// T-23-38, the removal half (review 23-04 suggestion): `D` while the
+    /// remote is asked removes the repository for good. The answer lands on
+    /// nothing: no row in memory or in the state file, and Git is untouched.
+    #[test]
+    fn refresh_default_discards_its_answer_after_the_repository_is_removed() {
+        let fixture = admission_repo_cloned("refresh-removed");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let _double = answer_after_double(&fixture, &clone, std::time::Duration::from_secs(2));
+        app.remote_query_bound = std::time::Duration::from_secs(8);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        press_on_repository(&mut app, key, KeyCode::Char('D'));
+        let modal_opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let pending_after_removal = app.default_resolution_pending(key);
+        let removal_message = last_message(&app).map(str::to_owned);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let in_memory = has_repository(&app, &common_dir);
+        let on_disk =
+            saved_common_dirs(&state_root).contains(&PersistedPath::from_path(&common_dir));
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            pending_after_removal,
+            "the removal returned while the refresh was still pending; message: {removal_message:?}"
+        );
+        assert!(
+            !in_memory,
+            "no repository row in memory; message: {message:?}"
+        );
+        assert!(!on_disk, "no repository row in the state file");
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "origin/HEAD keeps its target; message: {message:?}"
+        );
+    }
+
+    /// The row being refreshed says so, also when folder scoping would hide
+    /// it, and stops once the answer lands.
+    #[test]
+    fn repository_row_shows_resolving_while_a_refresh_is_pending() {
+        let fixture = admission_repo("refresh-resolving");
+        let kept = pushed_sibling(&fixture, "kept-sibling");
+        let hidden = pushed_sibling(&fixture, "hidden-sibling");
+        let (mut app, _state_root) = online_add_app(&fixture);
+        scope_to(&mut app, &kept, &hidden);
+        let key = repository_key_of(&app, &common_dir_of(&hidden)).expect("hidden repository");
+        let _double = hang_double(&fixture, &hidden);
+        app.remote_query_bound = std::time::Duration::from_millis(1500);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        let frame = render_frame(&app, 60, 12);
+        drain_default_resolutions(&mut app);
+        let after = render_frame(&app, 60, 12);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            frame
+                .iter()
+                // The 24-cell sidebar truncates the name from the left.
+                .any(|line| line.contains("en-sibling") && line.contains("resolving…")),
+            "the scoped-out repository row shows resolving:\n{}",
+            frame.join("\n")
+        );
+        assert!(
+            !after.iter().any(|line| line.contains("resolving…")),
+            "resolving is gone once the answer lands:\n{}",
+            after.join("\n")
+        );
+    }
+
+    /// The repository state in the state file under `state_root`, loaded
+    /// back from disk.
+    fn saved_state_at(state_root: &Path) -> RepositoryState {
+        persist::load_current_at(
+            state_root,
+            &baude_core::workspace::active().state_file("state"),
+        )
+        .expect("the state file loads")
+        .state
+    }
+
+    /// What `git rev-parse --verify -q <rev>` prints in `repo`, or `None`.
+    fn rev_parse(repo: &Path, rev: &str) -> Option<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", "-q", rev])
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// The add the plan 23-04 refusal test makes: the refusal shape added
+    /// online and drained, leaving an Unavailable parent with no default
+    /// row. Returns the app, its state root and the repository key.
+    fn failed_add(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, baude_core::repository::RepositoryKey) {
+        let repo = fixture.path().to_path_buf();
+        make_refusal_shape(fixture, &repo);
+        let (mut app, state_root) = online_add_app(fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let key = repository_key_of(&app, &common_dir_of(&repo))
+            .unwrap_or_else(|| panic!("the refused add has a row; message: {message:?}"));
+        assert!(
+            matches!(
+                repository_health(&app, key),
+                Some(RepositoryHealth::Unavailable(_))
+            ),
+            "the add was refused; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.ends_with("fix it, then press r on the repository row")),
+            "the refusal names the repair: {message:?}"
+        );
+        (app, state_root, key)
+    }
+
+    /// The user's repair after a failed add: point origin back at the real
+    /// remote and fetch, so `origin/main` exists again. `refs/heads/main`
+    /// still does not: the refusal shape renamed it to trunk.
+    fn repair_remote(fixture: &AdmissionRepo, repo: &Path) {
+        let origin = fixture.root().join("origin.git");
+        git(
+            repo,
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        );
+        git(
+            repo,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+    }
+
+    /// Settled after research bullet 2: an unfetched remote default with a
+    /// verified recorded HEAD keeps the HEAD and names `git fetch`.
+    #[test]
+    fn refresh_default_keeps_the_recorded_head_and_names_git_fetch_when_unfetched() {
+        let fixture = admission_repo_cloned("refresh-unfetched");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        git(&origin, &["branch", "moved", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+    }
+
+    /// T-23-36 (review 23-06 HIGH): a refresh never reports a missing
+    /// primary as healthy, and never moves the row.
+    #[test]
+    fn refresh_default_leaves_a_missing_primary_unavailable_and_in_place() {
+        let fixture = admission_repo_cloned("refresh-missing-primary");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key, primary_path) = managed_primary_app(&fixture);
+        std::fs::remove_dir_all(&primary_path).unwrap();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let health = repository_health(&app, key);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.observed_path.to_path_buf(),
+                    checkout.observed_branch.clone(),
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert!(
+            matches!(health, Some(RepositoryHealth::Unavailable(_))),
+            "health: {health:?}; message: {message:?}"
+        );
+        assert_eq!(
+            primary,
+            Some((primary_path, Some("refs/heads/main".to_string()))),
+            "the default row keeps its path and branch"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected") && m.contains("still unavailable")),
+            "message: {message:?}"
+        );
+    }
+
+    /// T-23-49 and T-23-57: after the user repairs a failed add, r derives
+    /// the default row and saves it, Inactive, with no session started and
+    /// no reservation left behind, so Enter then opens it.
+    #[test]
+    fn refresh_default_derives_the_default_row_after_a_failed_add() {
+        let fixture = admission_repo("refresh-repair");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let sessions_before = app.sessions.len();
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&repo);
+        let health = repository_health(&app, key);
+        let primary = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.key,
+                    checkout.observed_branch.clone(),
+                    baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
+                )
+            });
+        let saved = saved_state_at(&state_root);
+        let saved_health = saved
+            .repositories
+            .iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health.clone());
+        let saved_primary = saved
+            .checkouts
+            .iter()
+            .find(|checkout| {
+                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| {
+                (
+                    checkout.key,
+                    checkout.observed_branch.clone(),
+                    checkout.lifecycle().clone(),
+                )
+            });
+        let primary_key = primary.as_ref().map(|(key, _, _)| *key);
+        let runtime_after_refresh =
+            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let sessions_after_refresh = app.sessions.len();
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let runtime_after_enter =
+            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let enter_message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            health,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        let (_, branch, capability) =
+            primary.unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            capability,
+            Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
+            "the derived row is authorized to reopen"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("default checkout ready, press enter to open it")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            saved_health,
+            Some(RepositoryHealth::Available),
+            "durable health"
+        );
+        assert_eq!(
+            saved_primary,
+            Some((
+                primary_key.expect("primary key"),
+                Some("refs/heads/main".to_string()),
+                CheckoutLifecycle::Inactive
+            )),
+            "the state file holds the derived default row, Inactive"
+        );
+        assert_eq!(
+            runtime_after_refresh, None,
+            "the refresh started no session"
+        );
+        assert_eq!(
+            sessions_after_refresh, sessions_before,
+            "no session was started"
+        );
+        assert!(
+            runtime_after_enter.is_some(),
+            "enter opens the derived row; message: {enter_message:?}"
+        );
+    }
+
+    /// T-23-57, the restart half: the repaired row is saved Inactive, so a
+    /// baude restarted over that state file does not launch it, and Enter
+    /// still opens it.
+    #[test]
+    fn refresh_default_repair_is_not_launched_on_restart() {
+        let fixture = admission_repo("refresh-repair-restart");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let primary_key = primary_key_of(&app, &common_dir_of(&repo))
+            .unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        kill_all_and_reap(&mut app);
+        drop(app);
+
+        // Launched outside the repository, so launch-directory admission
+        // cannot reopen it.
+        let outside = fixture.root().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut restarted = App::new(outside);
+        restarted.remote = None;
+        restarted.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        restarted.persistence_root_for_test = Some(state_root.clone());
+        restarted.restore();
+        let loaded = saved_state_at(&state_root);
+        let restored_for_launch = active_restore_checkouts(&loaded).contains(&primary_key);
+        let runtime_after_restart = restarted.runtime_checkouts.get(&primary_key).copied();
+        let lifecycle_after_restart = restarted
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary_key)
+            .map(|checkout| checkout.lifecycle().clone());
+
+        press_on_repository(&mut restarted, key, KeyCode::Enter);
+        let runtime_after_enter = restarted.runtime_checkouts.get(&primary_key).copied();
+        let enter_message = last_message(&restarted).map(str::to_owned);
+        kill_all_and_reap(&mut restarted);
+
+        assert!(!restored_for_launch, "restore does not select the row");
+        assert_eq!(runtime_after_restart, None, "the restart launches nothing");
+        assert_eq!(lifecycle_after_restart, Some(CheckoutLifecycle::Inactive));
+        assert!(
+            runtime_after_enter.is_some(),
+            "enter opens it after the restart; message: {enter_message:?}"
+        );
+    }
+
+    /// T-23-58 (review cycle 3, 23-06 MEDIUM): a save that fails after the
+    /// repair created a managed default worktree removes that worktree
+    /// again, keeping the branch the add created, so a retry creates it
+    /// anew and saves it as baude-managed.
+    #[test]
+    fn refresh_default_repair_save_failure_removes_the_worktree_it_created() {
+        let fixture = admission_repo("refresh-repair-save-fails");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        assert_eq!(
+            rev_parse(&repo, "refs/heads/main"),
+            None,
+            "no local main yet"
+        );
+
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let dirty = app.persistence_dirty;
+        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
+        let primary_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let worktrees = worktree_list(&repo);
+        let main_branch = rev_parse(&repo, "refs/heads/main");
+
+        app.atomic_failure_for_test = None;
+        app.save();
+        let dirty_after_save = app.persistence_dirty;
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let retried = saved_state_at(&state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let worktrees_after_retry = worktree_list(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("state not saved")),
+            "message: {message:?}"
+        );
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(primary_in_memory, None, "no default row in memory");
+        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(
+            worktrees.matches("worktree ").count(),
+            1,
+            "only the main worktree is registered:\n{worktrees}"
+        );
+        assert!(
+            main_branch.is_some(),
+            "the add ran and plain removal kept the branch it created"
+        );
+        assert!(!dirty_after_save, "the save after repair succeeds");
+        let retried =
+            retried.unwrap_or_else(|| panic!("the retry saves a default row: {retry_message:?}"));
+        assert!(retried.managed_by_baude, "the retried row is baude-managed");
+        let retried_path = retried.observed_path.to_path_buf();
+        assert!(retried_path.is_dir(), "its worktree exists");
+        assert!(
+            worktrees_after_retry.contains(&format!("worktree {}", retried_path.display())),
+            "and Git lists it:\n{worktrees_after_retry}"
+        );
+        assert_eq!(retried.lifecycle(), &CheckoutLifecycle::Inactive);
+    }
+
+    /// Review 23 WR-01: the repair's derivation fails before its save, here
+    /// because a leftover folder sits at the managed default path. Memory
+    /// rolls back to the saved refusal, so the next unrelated save writes no
+    /// Available health and no half-made row, and the folder is untouched.
+    #[test]
+    fn refresh_default_repair_failure_before_its_save_rolls_memory_back() {
+        let fixture = admission_repo("refresh-repair-collision");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let physical = app
+            .repository_state
+            .physical_key(key)
+            .expect("the failed add has a physical key")
+            .to_owned();
+        let collision = baude_core::git::managed_default_worktree_path(
+            &physical,
+            app.repository_state.next_checkout_key,
+        );
+        std::fs::create_dir_all(&collision).unwrap();
+        std::fs::write(collision.join("left-over"), b"not baude's").unwrap();
+        let health_before = repository_health(&app, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let dirty = app.persistence_dirty;
+        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
+        // An unrelated save, a session closing for example.
+        app.save();
+        let saved_health = saved_health_at(&state_root, key);
+        let primary_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+        let left_over = std::fs::read(collision.join("left-over")).ok();
+        let worktrees = worktree_list(&repo);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("managed worktree path collision")),
+            "message: {message:?}"
+        );
+        assert!(
+            matches!(health_before, Some(RepositoryHealth::Unavailable(_))),
+            "the fixture starts from the failed add: {health_before:?}"
+        );
+        assert_eq!(
+            health_after, health_before,
+            "memory rolls back to the saved refusal"
+        );
+        assert!(!dirty, "nothing was left unsaved");
+        assert_eq!(primary_in_memory, None, "no default row in memory");
+        assert!(
+            matches!(saved_health, Some(RepositoryHealth::Unavailable(_))),
+            "the next save keeps the refusal: {saved_health:?}"
+        );
+        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(left_over.as_deref(), Some(&b"not baude's"[..]));
+        assert_eq!(
+            worktrees.matches("worktree ").count(),
+            1,
+            "only the main worktree is registered:\n{worktrees}"
+        );
+    }
+
+    /// Decided (review cycle 2, 23-06 MEDIUM): a refresh reconciles the
+    /// default checkout exactly as startup and reopen do, so a switch made
+    /// outside baude is recorded on the row, which keeps its path. The
+    /// primary is closed first, as it is at startup, so the state file holds
+    /// what the reconciliation recorded rather than a live session's branch.
+    #[test]
+    fn refresh_default_observes_an_external_switch_like_any_reconcile() {
+        let fixture = admission_repo_cloned("refresh-observes-switch");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let path_before = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .map(|checkout| checkout.observed_path.clone())
+            .expect("primary path");
+        close_primary(&mut app, primary);
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let saved = saved_state_at(&state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.key == primary)
+            .map(|checkout| {
+                (
+                    checkout.observed_path,
+                    checkout.observed_branch,
+                    checkout.session.branch,
+                    checkout.role,
+                )
+            });
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            saved,
+            Some((
+                path_before,
+                Some("refs/heads/feature".to_string()),
+                Some("feature".to_string()),
+                CheckoutRole::PrimaryDefault
+            )),
+            "the row records the switch and keeps its path; message: {message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert!(
+            message.as_deref().is_some_and(|m| !m.contains("moved")),
+            "message: {message:?}"
+        );
+    }
+
+    /// Close the primary's session the way the user does, `x` on its row
+    /// and `y` on the confirmation, leaving the row kept with no runtime,
+    /// the shape startup reconciles.
+    fn close_primary(app: &mut App, primary: CheckoutKey) {
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+        assert!(
+            matches!(app.modal, Modal::ConfirmCloseWorktree { .. }),
+            "x asks to close; message: {:?}",
+            last_message(app)
+        );
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            !app.runtime_checkouts.contains_key(&primary),
+            "the closed primary has no runtime; message: {:?}",
+            last_message(app)
+        );
+    }
+
+    /// Review 23 WR-04: an unavailable repository parent keeps a working
+    /// retry. Here the parent was refused by an offline admission that
+    /// could not resolve a default, with its default checkout kept closed
+    /// and healthy, the state where `r` on the parent used to reopen. Enter
+    /// there is refused and names `r`, and `r` checks the default checkout
+    /// again even when the remote refuses too, so the parent is available
+    /// and Enter opens it.
+    #[test]
+    fn refresh_default_is_the_retry_for_an_unavailable_parent() {
+        let fixture = admission_repo_cloned("refresh-retry-parent");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        close_primary(&mut app, primary);
+        // Nothing offline names a default any more: no recorded HEAD and no
+        // origin/main. Admitting the folder again refuses the repository.
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let readmitted = app.admit_repository(&clone).map_err(|e| e.to_string());
+        let health_after_admission = repository_health(&app, key);
+        let capability = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .and_then(|checkout| baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()));
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let refusal = last_message(&app).map(str::to_owned);
+
+        // The remote names a default this clone has not fetched: online,
+        // the refresh is refused as well.
+        git(&origin, &["branch", "renamed", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let health_after_retry = repository_health(&app, key);
+        let saved_after_retry = saved_health_at(&state_root, key);
+
+        press_on_repository(&mut app, key, KeyCode::Enter);
+        let runtime_after_enter = app.runtime_checkouts.get(&primary).copied();
+        let enter_message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(readmitted, Ok(None)),
+            "the admission refused: {readmitted:?}"
+        );
+        assert!(
+            matches!(
+                health_after_admission,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(_)))
+            ),
+            "the parent is unavailable: {health_after_admission:?}"
+        );
+        assert_eq!(
+            capability,
+            Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
+            "the default checkout itself is closed and healthy"
+        );
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|m| m.contains("press r on this row") && !m.contains("not retryable")),
+            "Enter on the unavailable parent names its retry: {refusal:?}"
+        );
+        assert!(
+            retry_message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin") && m.contains("available again")),
+            "the remote refused, and the checkout was checked anyway: {retry_message:?}"
+        );
+        assert_eq!(health_after_retry, Some(RepositoryHealth::Available));
+        assert_eq!(saved_after_retry, Some(RepositoryHealth::Available));
+        assert!(
+            runtime_after_enter.is_some(),
+            "Enter opens the default checkout; message: {enter_message:?}"
+        );
+    }
+
+    /// Type `text` into the open input modal, then press Enter.
+    fn submit_modal_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// Review cycle 2, 23-02 MEDIUM: the real r, w, repair sequence. After r
+    /// moves origin/HEAD to a fetched branch with no local branch, w names
+    /// the exact command, and after the user runs it the same w succeeds.
+    #[test]
+    fn refresh_default_then_activation_names_the_local_branch_repair() {
+        let fixture = admission_repo_cloned("refresh-then-w");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let recorded = recorded_origin_head(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('w'));
+        let modal_opened = matches!(
+            app.modal,
+            Modal::Input {
+                kind: super::InputKind::NewWorktreeBranch { .. },
+                ..
+            }
+        );
+        submit_modal_text(&mut app, "topic");
+        let refusal = last_message(&app).map(str::to_owned);
+        let topic_row_after_refusal = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.observed_branch.as_deref() == Some("refs/heads/topic"));
+
+        git(
+            &clone,
+            &[
+                "branch",
+                "--track",
+                "release",
+                "refs/remotes/origin/release",
+            ],
+        );
+        press_on_repository(&mut app, key, KeyCode::Char('w'));
+        submit_modal_text(&mut app, "topic");
+        let success = last_message(&app).map(str::to_owned);
+        let topic_row = app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.observed_branch.as_deref() == Some("refs/heads/topic"));
+        let topic = rev_parse(&clone, "refs/heads/topic");
+        let release = rev_parse(&clone, "refs/heads/release");
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert!(modal_opened, "w opens the branch modal");
+        assert!(
+            refusal.as_deref().is_some_and(|m| {
+                m.contains("git branch --track release refs/remotes/origin/release")
+                    && !m.contains("reopen the repository primary")
+            }),
+            "refusal: {refusal:?}"
+        );
+        assert!(!topic_row_after_refusal, "no topic row after the refusal");
+        assert!(
+            topic_row,
+            "w succeeds after the repair; message: {success:?}"
+        );
+        assert!(topic.is_some(), "refs/heads/topic exists");
+        assert_eq!(topic, release, "topic starts at release");
+    }
+
+    /// T-23-37 (review 23-06 MEDIUM): r refreshes metadata and is not an
+    /// admission of a path, so a default checkout the user removed with D
+    /// stays removed.
+    #[test]
+    fn refresh_default_leaves_a_deliberately_removed_primary_removed() {
+        let fixture = admission_repo_cloned("refresh-removed-primary");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir).expect("primary");
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(&mut app);
+        let modal_opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let removal_message = last_message(&app).map(str::to_owned);
+        let fact_after_removal = removed_primary_fact(&common_dir);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        let fact_after_refresh = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            fact_after_removal.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert_eq!(
+            primary_after, None,
+            "nothing is derived; message: {message:?}"
+        );
+        assert_eq!(
+            fact_after_refresh, fact_after_removal,
+            "the removed-primary entry stands"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {message:?}"
+        );
+    }
+
+    /// Remove the default checkout the way a user does: select it, press
+    /// `D`, confirm. Returns whether the confirm modal opened, the message
+    /// after confirming, and the removed-primary fact the store then holds.
+    fn remove_default_with_d(
+        app: &mut App,
+        common_dir: &Path,
+    ) -> (bool, Option<String>, Option<PathBuf>) {
+        let Some(primary) = primary_key_of(app, common_dir) else {
+            return (false, None, None);
+        };
+        app.selected_id = Some(SelId::Checkout(primary));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(app);
+        let modal_opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let message = last_message(app).map(str::to_owned);
+        (modal_opened, message, removed_primary_fact(common_dir))
+    }
+
+    /// The repository's health as the state file under `state_root` holds it.
+    fn saved_health_at(
+        state_root: &Path,
+        key: baude_core::repository::RepositoryKey,
+    ) -> Option<RepositoryHealth> {
+        saved_state_at(state_root)
+            .repositories
+            .into_iter()
+            .find(|repository| repository.key == key)
+            .map(|repository| repository.health)
+    }
+
+    /// Review 23 CR-01: after `D` removed the default checkout the
+    /// repository stays Available, and a refresh the remote refuses, here
+    /// a renamed default this clone has not fetched with nothing recorded,
+    /// must not make it unavailable, in memory or on disk. After the user
+    /// fetches, the next refresh succeeds and the repository is still
+    /// Available, so `w` and Enter on the parent were never refused.
+    #[test]
+    fn refresh_default_refusal_leaves_a_removed_primary_repository_available() {
+        let fixture = admission_repo_cloned("refresh-removed-refused");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let (modal_opened, removal_message, removed) = remove_default_with_d(&mut app, &common_dir);
+        let health_after_removal = repository_health(&app, key);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        git(&origin, &["branch", "renamed", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let refused_message = last_message(&app).map(str::to_owned);
+        let health_after_refusal = repository_health(&app, key);
+        let saved_after_refusal = saved_health_at(&state_root, key);
+        let kind_after_refusal = app.selected_action_view().map(|view| view.kind);
+
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let fetched_message = last_message(&app).map(str::to_owned);
+        let health_after_fetch = repository_health(&app, key);
+        let saved_after_fetch = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            removed.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert_eq!(health_after_removal, Some(RepositoryHealth::Available));
+        assert!(
+            refused_message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "the remote refused with the unfetched default: {refused_message:?}"
+        );
+        assert_eq!(
+            health_after_refusal,
+            Some(RepositoryHealth::Available),
+            "the refusal did not make the repository unavailable; message: {refused_message:?}"
+        );
+        assert_eq!(
+            saved_after_refusal,
+            Some(RepositoryHealth::Available),
+            "nor did it write Unavailable to the state file"
+        );
+        assert_eq!(
+            kind_after_refusal,
+            Some(crate::hierarchy::ActionKind::Repository),
+            "the parent keeps its available actions, w and Enter"
+        );
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/renamed"));
+        assert_eq!(
+            health_after_fetch,
+            Some(RepositoryHealth::Available),
+            "message: {fetched_message:?}"
+        );
+        assert_eq!(saved_after_fetch, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert!(
+            fetched_message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {fetched_message:?}"
+        );
+    }
+
+    /// Review 23 CR-01, the repair half: a removed-primary repository whose
+    /// state file already holds a default-branch refusal, as a build before
+    /// the fix wrote it, is Available again, in memory and on disk, once a
+    /// refresh resolves the default.
+    #[test]
+    fn refresh_default_clears_a_saved_refusal_on_a_removed_primary_repository() {
+        let fixture = admission_repo_cloned("refresh-removed-repaired");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        let (modal_opened, removal_message, removed) = remove_default_with_d(&mut app, &common_dir);
+        let refusal = baude_core::git::DefaultBranchUnavailable::UnfetchedRemoteDefault {
+            remote: "origin".into(),
+            branch: "renamed".into(),
+        };
+        if let Some(saved) = app
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|repository| repository.key == key)
+        {
+            saved.health =
+                RepositoryHealth::Unavailable(UnavailableCause::Other(refusal.to_string()));
+        }
+        app.save();
+        let saved_before = saved_health_at(&state_root, key);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            removed.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert!(
+            matches!(saved_before, Some(RepositoryHealth::Unavailable(_))),
+            "the fixture starts from a saved refusal: {saved_before:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {message:?}"
+        );
+    }
+
+    /// The shape review 23 WR-02 names. The main worktree is on a work
+    /// branch, so admission creates a managed default checkout for main.
+    /// The user deletes that folder outside baude, `r` reconciles it so the
+    /// repository saves `Missing`, and then `D` removes the default row.
+    /// The repository is left holding the cause with no default row.
+    /// Returns the app, its state root, the repository key and the cause
+    /// `D` left on disk.
+    fn removed_primary_with_a_reconcile_cause(
+        fixture: &AdmissionRepo,
+    ) -> (
+        App,
+        PathBuf,
+        baude_core::repository::RepositoryKey,
+        Option<RepositoryHealth>,
+    ) {
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        git(&clone, &["switch", "-q", "-c", "work"]);
+        let (mut app, state_root, key) = refresh_app(fixture);
+        let primary = primary_key_of(&app, &common_dir).expect("a default row");
+        let default_path = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == primary)
+            .map(|checkout| checkout.observed_path.to_path_buf())
+            .expect("default row path");
+        assert_ne!(
+            default_path.canonicalize().unwrap(),
+            clone.canonicalize().unwrap(),
+            "the default checkout is a linked worktree, not the main one"
+        );
+        std::fs::remove_dir_all(&default_path).unwrap();
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let reconciled = repository_health(&app, key);
+        assert!(
+            matches!(
+                &reconciled,
+                Some(RepositoryHealth::Unavailable(cause))
+                    if !matches!(cause, UnavailableCause::Other(_))
+            ),
+            "the fixture needs a reconcile cause, not a refusal: {reconciled:?}; message: {:?}",
+            last_message(&app)
+        );
+        let (modal_opened, removal_message, removed) = remove_default_with_d(&mut app, &common_dir);
+        assert!(modal_opened, "D opens the confirm modal");
+        assert!(
+            removed.is_some(),
+            "D recorded the removed primary; message: {removal_message:?}"
+        );
+        assert_eq!(primary_key_of(&app, &common_dir), None, "no default row");
+        let left = saved_health_at(&state_root, key);
+        (app, state_root, key, left)
+    }
+
+    /// Review 23 WR-02, resolving remote: with no default row there is no
+    /// checkout to be unavailable, so a refresh the remote answers makes a
+    /// removed-primary repository Available whatever cause it held, in
+    /// memory and on disk, and the removed default stays removed.
+    #[test]
+    fn refresh_default_clears_a_reconcile_cause_on_a_removed_primary_repository() {
+        let fixture = admission_repo_cloned("refresh-removed-reconciled");
+        let common_dir = common_dir_of(fixture.path());
+        let (mut app, state_root, key, left) = removed_primary_with_a_reconcile_cause(&fixture);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let kind_after = app.selected_action_view().map(|view| view.kind);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(left, Some(RepositoryHealth::Unavailable(_))),
+            "D left the reconcile cause behind: {left:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(
+            kind_after,
+            Some(crate::hierarchy::ActionKind::Repository),
+            "the parent has its available actions again, w and Enter"
+        );
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("stays removed")),
+            "message: {message:?}"
+        );
+    }
+
+    /// Review 23 WR-02, refusing remote: the same repository, with the
+    /// remote naming a default this clone has not fetched and nothing
+    /// recorded to keep. The refusal changes nothing in Git, but the
+    /// repository still has no checkout to be unavailable, so it is
+    /// Available afterwards and the refusal is shown, not saved.
+    #[test]
+    fn refresh_default_refusal_clears_a_reconcile_cause_on_a_removed_primary_repository() {
+        let fixture = admission_repo_cloned("refresh-removed-reconciled-refused");
+        let clone = fixture.path().to_path_buf();
+        let origin = fixture.root().join("origin.git");
+        let (mut app, state_root, key, left) = removed_primary_with_a_reconcile_cause(&fixture);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        git(&origin, &["branch", "renamed", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/renamed"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(left, Some(RepositoryHealth::Unavailable(_))),
+            "D left the reconcile cause behind: {left:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "the remote refused with the unfetched default: {message:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(recorded, None, "the refusal recorded nothing");
+    }
+
+    /// Leave a stale `refs/remotes/origin/HEAD.lock` in `repo`'s Git
+    /// directory, as a git that crashed mid-write does, so every write of
+    /// `origin/HEAD` fails until it is deleted. Returns the lock's path.
+    fn plant_stale_origin_head_lock(repo: &Path) -> PathBuf {
+        let lock = common_dir_of(repo).join("refs/remotes/origin/HEAD.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        lock
+    }
+
+    /// Review 23 WR-01, iteration 3: when Git refuses to record the
+    /// remote's answer, here over a stale `HEAD.lock`, `r` still checks the
+    /// default checkout again, so it stays the retry Enter's refusal names.
+    /// The managed default checkout's folder is moved away, and `r` saves
+    /// the repository `Missing`. The user moves it back. The remote's
+    /// default has meanwhile moved to a fetched `release`, so this refresh
+    /// has a HEAD to record and the lock fails that write. The repository
+    /// is Available again, in memory and on disk, the message names the
+    /// lock, and nothing was recorded.
+    #[test]
+    fn refresh_default_rechecks_the_default_checkout_when_recording_fails() {
+        let fixture = admission_repo_cloned("refresh-record-fails-recheck");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root, key, primary_path) = managed_primary_app(&fixture);
+        let aside = primary_path.with_file_name("moved-aside");
+        std::fs::rename(&primary_path, &aside).unwrap();
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let health_while_moved = repository_health(&app, key);
+        let saved_while_moved = saved_health_at(&state_root, key);
+        std::fs::rename(&aside, &primary_path).unwrap();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let lock = plant_stale_origin_head_lock(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir_of(&clone));
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        assert_eq!(
+            health_while_moved,
+            Some(RepositoryHealth::Unavailable(UnavailableCause::Missing)),
+            "the first r saw the moved folder"
+        );
+        assert_eq!(
+            saved_while_moved,
+            Some(RepositoryHealth::Unavailable(UnavailableCause::Missing))
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")),
+            "the refresh names the held lock: {message:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "the restored checkout was checked again; message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert!(primary_after.is_some(), "the default row stays");
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the held lock let nothing be recorded"
+        );
+    }
+
+    /// Review 23 WR-01, iteration 3, removed primary: the repository whose
+    /// default checkout `D` removed holds the `Missing` that checkout left.
+    /// The remote's default moved to a fetched `release` and a stale
+    /// `HEAD.lock` fails the write. `r` still clears the cause, in memory
+    /// and on disk, shows the lock, and keeps the removed default removed.
+    #[test]
+    fn refresh_default_clears_a_removed_primary_repository_when_recording_fails() {
+        let fixture = admission_repo_cloned("refresh-removed-record-fails");
+        let clone = fixture.path().to_path_buf();
+        let common_dir = common_dir_of(&clone);
+        let (mut app, state_root, key, left) = removed_primary_with_a_reconcile_cause(&fixture);
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        let lock = plant_stale_origin_head_lock(&clone);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let saved_after = saved_health_at(&state_root, key);
+        let recorded = recorded_origin_head(&clone);
+        let primary_after = primary_key_of(&app, &common_dir);
+        kill_all_and_reap(&mut app);
+        std::fs::remove_file(&lock).unwrap();
+
+        assert!(
+            matches!(left, Some(RepositoryHealth::Unavailable(_))),
+            "D left the reconcile cause behind: {left:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")),
+            "the refresh names the held lock: {message:?}"
+        );
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {message:?}"
+        );
+        assert_eq!(saved_after, Some(RepositoryHealth::Available));
+        assert_eq!(primary_after, None, "the removed default stays removed");
+        assert_eq!(
+            recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the held lock let nothing be recorded"
+        );
+    }
+
+    /// Review 23 WR-01, iteration 3, failed add: the user repaired the
+    /// remote, but a stale `HEAD.lock` fails recording the default it now
+    /// names. The repository was already refused, so the lock becomes its
+    /// saved cause, the message names the repair on the repository row,
+    /// and no default row is derived. Once the lock is gone, the next `r`
+    /// derives the default row.
+    #[test]
+    fn refresh_default_saves_a_recording_failure_on_a_failed_add() {
+        let fixture = admission_repo("refresh-failed-add-record-fails");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let lock = plant_stale_origin_head_lock(&repo);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health_locked = repository_health(&app, key);
+        let saved_locked = saved_health_at(&state_root, key);
+        let primary_locked = primary_key_of(&app, &common_dir_of(&repo));
+        let recorded_locked = recorded_origin_head(&repo);
+
+        std::fs::remove_file(&lock).unwrap();
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let retry_message = last_message(&app).map(str::to_owned);
+        let health_after = repository_health(&app, key);
+        let primary_after = primary_key_of(&app, &common_dir_of(&repo));
+        kill_all_and_reap(&mut app);
+
+        let names_lock = |health: &Option<RepositoryHealth>| {
+            matches!(
+                health,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(cause)))
+                    if cause.contains("refs/remotes/origin/HEAD.lock exists")
+            )
+        };
+        assert!(
+            names_lock(&health_locked),
+            "the lock is the repository's cause: {health_locked:?}; message: {message:?}"
+        );
+        assert!(names_lock(&saved_locked), "saved: {saved_locked:?}");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("refs/remotes/origin/HEAD.lock exists")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {message:?}"
+        );
+        assert_eq!(primary_locked, None, "no default row while the lock holds");
+        assert_eq!(recorded_locked, None, "nothing was recorded");
+        assert_eq!(
+            health_after,
+            Some(RepositoryHealth::Available),
+            "message: {retry_message:?}"
+        );
+        assert!(
+            primary_after.is_some(),
+            "with the lock gone, r derives the default row; message: {retry_message:?}"
+        );
+    }
+
+    /// DEFR-04 through refresh: with nothing repaired, r refuses again with
+    /// the same repair hint, and the parent stays unavailable.
+    #[test]
+    fn refresh_default_refusal_updates_a_failed_add() {
+        let fixture = admission_repo("refresh-refused-again");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, _state_root, key) = failed_add(&fixture);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let health = repository_health(&app, key);
+        let primary = primary_key_of(&app, &common_dir_of(&repo));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(
+                &health,
+                Some(RepositoryHealth::Unavailable(UnavailableCause::Other(cause)))
+                    if cause.contains("git remote set-head origin -a")
+            ),
+            "health: {health:?}"
+        );
+        assert_eq!(primary, None, "no default row");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {message:?}"
+        );
     }
 
     #[test]
@@ -13796,6 +17552,7 @@ mod tests {
             can_activate_branch: false,
             can_close: false,
             can_remove,
+            repository_parent: kind == ActionKind::Repository,
         };
         let views = [
             view(ActionKind::Repository, false, None),

@@ -497,6 +497,119 @@ fn merge_live_runtime_metadata(
     }
 }
 
+/// How many default-branch refreshes may run at once across all
+/// repositories. Each one can hold a blocking thread for up to the remote
+/// query's bound; a single-user daemon rarely needs more than one.
+pub const MAX_CONCURRENT_DEFAULT_REFRESHES: usize = 4;
+
+/// What `POST /repositories/{key}/refresh-default` needs from daemon state,
+/// read under the lock and then used without it: the repository's saved
+/// main worktree and common dir, and the remote query's bound.
+#[derive(Clone, Debug)]
+pub struct DefaultRefreshTarget {
+    pub repository: RepositoryKey,
+    pub main_worktree: PathBuf,
+    pub common_dir: PathBuf,
+    pub bound: std::time::Duration,
+}
+
+/// Why a refresh was refused before any work was scheduled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DefaultRefreshRefusal {
+    /// A refresh of the same repository is still running.
+    AlreadyRunning,
+    /// [`MAX_CONCURRENT_DEFAULT_REFRESHES`] refreshes are running.
+    AtCapacity,
+}
+
+/// The repositories whose default-branch refresh is running. Cloneable: every
+/// clone shares one set. A slot is taken in the async handler before any
+/// blocking work is scheduled, so a refused request costs no thread.
+#[derive(Clone, Debug)]
+pub struct DefaultRefreshSlots {
+    running: Arc<Mutex<HashSet<RepositoryKey>>>,
+    capacity: usize,
+    /// Test-only: how many refreshes were handed to `spawn_blocking`.
+    #[cfg(test)]
+    scheduled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DefaultRefreshSlots {
+    fn new(capacity: usize) -> Self {
+        Self {
+            running: Arc::default(),
+            capacity,
+            #[cfg(test)]
+            scheduled: Arc::default(),
+        }
+    }
+
+    /// Take the slot for `repository`, refusing a second refresh of it and
+    /// any refresh beyond capacity. The slot is released when the guard drops.
+    pub fn try_acquire(
+        &self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<DefaultRefreshSlot, DefaultRefreshRefusal> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains(&repository) {
+            return Err(DefaultRefreshRefusal::AlreadyRunning);
+        }
+        if running.len() >= self.capacity {
+            return Err(DefaultRefreshRefusal::AtCapacity);
+        }
+        running.insert(repository);
+        drop(running);
+        Ok(DefaultRefreshSlot {
+            running: Arc::clone(&self.running),
+            repository,
+        })
+    }
+
+    /// Test-only: count one refresh handed to `spawn_blocking`. The handler
+    /// calls this immediately before scheduling, so a refused request leaves
+    /// the count unchanged.
+    #[cfg(test)]
+    pub fn note_scheduled(&self) {
+        self.scheduled
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: how many refreshes have been scheduled.
+    #[cfg(test)]
+    pub fn scheduled_for_test(&self) -> usize {
+        self.scheduled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One running refresh's slot. `Send`, so it moves into the blocking closure
+/// and is released when the blocking work ends, however it ends.
+#[derive(Debug)]
+pub struct DefaultRefreshSlot {
+    running: Arc<Mutex<HashSet<RepositoryKey>>>,
+    repository: RepositoryKey,
+}
+
+impl Drop for DefaultRefreshSlot {
+    fn drop(&mut self) {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.repository);
+    }
+}
+
+/// Why a refresh's answer may not be recorded, checked under the lock after
+/// the remote was asked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshCommitRefusal {
+    /// The repository's row is gone: it was removed while the remote was asked.
+    Removed,
+    /// The row now names another common dir.
+    Moved,
+    /// A removal or activation holds the repository.
+    Busy,
+}
+
 /// Lock the manager, recovering from poisoning (a panicked handler must not
 /// take the whole daemon's session list with it).
 pub fn lock(shared: &Shared) -> MutexGuard<'_, Manager> {
@@ -565,6 +678,10 @@ pub struct Manager {
     removal_panic_for_test: Option<RemovalPanicForTest>,
     /// Startup timing stages (config load, state load, listener bound, etc.)
     pub startup_timing: crate::timing::StartupTiming,
+    /// How long a default-branch refresh may wait on a remote.
+    remote_query_bound: std::time::Duration,
+    /// The default-branch refreshes running now, by repository.
+    default_refreshes: DefaultRefreshSlots,
 }
 
 #[derive(Serialize)]
@@ -997,6 +1114,8 @@ impl Manager {
             #[cfg(test)]
             removal_panic_for_test: None,
             startup_timing: crate::timing::StartupTiming::new(0),
+            remote_query_bound: git::REMOTE_QUERY_BOUND,
+            default_refreshes: DefaultRefreshSlots::new(MAX_CONCURRENT_DEFAULT_REFRESHES),
         }
     }
 
@@ -1866,6 +1985,65 @@ impl Manager {
                 .unwrap_or(self.sessions.len());
             self.sessions.insert(index, session);
         }
+    }
+
+    /// What a default-branch refresh of the repository whose key is `raw_key`
+    /// needs, captured under the lock: its saved main worktree and common
+    /// dir, and the remote query's bound. `None` for an unknown key. The path
+    /// comes from daemon state, never from the request.
+    pub fn default_refresh_target(&self, raw_key: u64) -> Option<DefaultRefreshTarget> {
+        self.repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key.get() == raw_key)
+            .map(|saved| DefaultRefreshTarget {
+                repository: saved.key,
+                main_worktree: saved.observed_main_worktree.to_path_buf(),
+                common_dir: saved.observed_common_dir.to_path_buf(),
+                bound: self.remote_query_bound,
+            })
+    }
+
+    /// The running default-branch refreshes. A clone shares the one set.
+    pub fn default_refreshes(&self) -> DefaultRefreshSlots {
+        self.default_refreshes.clone()
+    }
+
+    /// Reserve `repository` so a refresh can record its answer, after
+    /// confirming the row still exists and still names `common_dir`, the
+    /// common dir captured before the remote was asked. The reservation is
+    /// the one removal and activation take, so neither runs while the answer
+    /// is written, and the refresh writes nothing while either runs.
+    pub fn reserve_for_default_refresh_commit(
+        &self,
+        repository: RepositoryKey,
+        common_dir: &Path,
+    ) -> std::result::Result<lifecycle::RepositoryReservation, RefreshCommitRefusal> {
+        let saved = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .ok_or(RefreshCommitRefusal::Removed)?;
+        if saved.observed_common_dir.to_path_buf() != common_dir {
+            return Err(RefreshCommitRefusal::Moved);
+        }
+        self.repository_reservations
+            .reserve(repository)
+            .map_err(|_| RefreshCommitRefusal::Busy)
+    }
+
+    /// Test-only: bound the remote query of every later refresh by `bound`.
+    #[cfg(test)]
+    pub fn set_remote_query_bound_for_test(&mut self, bound: std::time::Duration) {
+        self.remote_query_bound = bound;
+    }
+
+    /// Test-only: allow at most `capacity` refreshes at once from now on. The
+    /// running set is kept, so a slot already taken still counts.
+    #[cfg(test)]
+    pub fn set_default_refresh_capacity_for_test(&mut self, capacity: usize) {
+        self.default_refreshes.capacity = capacity;
     }
 
     /// The observed main worktree of a repository, for a busy refusal's body.
