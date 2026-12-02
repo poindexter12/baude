@@ -150,8 +150,29 @@ Plans:
   4. No transition switches, resets or deletes anything in any checkout or worktree; when the default branch is checked out where baude cannot use it (for example another workspace's managed worktree, per #149), the default row shows that reason instead of a guessed branch
   5. For every repository and after each of the switches above, the TUI sidebar, the daemon `GET /rows` response and the PWA name the same default row on the same branch
 
-**Plans**: TBD
+**Plans:** 8 plans
 **UI hint**: yes
+
+Plans:
+**Wave 1**
+- [ ] 24-01-PLAN.md — baude-core default_row: one shared rule and clone-validated apply; main-checkout switches, reuse, adoption, held, suppressed, removed, unresolved and missing defaults; describe_default and TUI/daemon parity
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 24-02-PLAN.md — baude-made default worktree switched away becomes a removable managed row with a notice; no-Git-mutation invariant; BranchBinding::Transitions and the inverted follow tests
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 24-03-PLAN.md — detached main checkout resolves from origin; stat-only HEAD fingerprint proven on both Git versions; open_default_worktree creates only on open and adopts on a race
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 24-04-PLAN.md — TUI runs the transition on tick, admission, reopen, refresh and restore; no eager creation; PIN-03 notice and D removal
+- [ ] 24-06-PLAN.md — daemon poll pass with Git outside the lock, transition at reopen and admission, GET /rows `default` object, default_row_moved event
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 24-05-PLAN.md — TUI not-created default row, Enter creates it, held and unresolved reasons, D refused, no Main fallback, variant round-trip invariant
+- [ ] 24-07-PLAN.md — PWA labels and pending lines from the `default` object, escaped reasons, default_row_moved toast, remote client parse test
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 24-08-PLAN.md — README Default row section and stale sentences fixed; cross-surface run; scripts/gate.sh and scripts/gate.sh --linux
 
 ### Phase 25: v3 State Migration
 
