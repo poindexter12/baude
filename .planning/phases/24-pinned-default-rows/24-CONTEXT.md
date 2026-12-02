@@ -22,6 +22,13 @@ Out of scope: the one-time migration of existing drifted state and the schema bu
 ### Notices
 - A visible notice is shown only when a baude-made default worktree is switched to another branch (PIN-03): the row became an ordinary managed branch row on that branch, removable with `D`, and the default row was re-established. A main-checkout switch (PIN-02) shows no notice; the sidebar change is the signal. User's choice, to stay quiet when agents switch branches often.
 
+### Research follow-ups (accepted 2026-12-02)
+- When the main checkout is off the default branch, admission (including launch-directory admission on every start) opens the row for the admitted path and creates no worktree.
+- The PWA only displays the not-yet-created default row in Phase 24. Creation from the PWA happens indirectly: `POST /sessions` on the default branch makes a worktree that the reuse rule then adopts.
+- A suppressed (user-removed) worktree on the default branch is shown as held, with the reason, and is not re-adopted.
+- `D` on a not-yet-created default row is refused.
+- Switch detection for repositories with no active row runs after the first frame, through a stat check of `<common>/HEAD` and `<common>/worktrees/*/HEAD`.
+
 ### Decided autonomously
 - [Placement] Q: "Where does the transition rule run?" → Selected: "In baude-core reconciliation, called by both the TUI and the daemon; the TUI-only ensure_default_worktree call at baude/src/app.rs:2920 moves behind that shared rule" — PIN-05 requires one rule; internal placement is cheap to move.
 - [Detached] Q: "Does a detached HEAD in the main checkout count as off the default branch?" → Selected: "Yes: the main row follows the detached HEAD and the default row moves as for any other switch" — one match arm.
