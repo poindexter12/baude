@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/poindexter12/baude/compare/v2.8.6...v2.9.0) (2026-12-01)
+
+
+### Features
+
+* resolve the default branch from the remote and add r to refresh it ([#151](https://github.com/poindexter12/baude/issues/151)) ([e02ba91](https://github.com/poindexter12/baude/commit/e02ba91114610ae3f6b1011f6e7d40234a274df8))
+
 ## [2.8.6](https://github.com/poindexter12/baude/compare/v2.8.5...v2.8.6) (2026-11-29)
 
 
