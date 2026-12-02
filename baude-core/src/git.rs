@@ -8327,6 +8327,9 @@ mod tests {
         /// local commands, about seven git starts, which take most of 500 ms
         /// on a loaded macOS host.
         const END_TO_END_BOUND: Duration = Duration::from_millis(1500);
+        /// For tests whose double answers: long enough for a heavily loaded
+        /// host, and never waited out when the remote answers.
+        const LOADED_HOST_BOUND: Duration = Duration::from_secs(30);
 
         /// An SSH remote that connects and never answers, the unapproved
         /// 1Password sign request, costs one bound: the query gives up, its
@@ -8468,18 +8471,26 @@ mod tests {
         #[test]
         fn remote_query_runs_without_a_terminal_or_prompts() {
             let fixture = GitFixture::new();
-            let (repo, _origin) = fixture.pushed("no-prompt", "main");
-            let double = ssh_double(&fixture.root.join("ssh"), SshBehavior::Hang);
+            let (repo, origin) = fixture.pushed("no-prompt", "main");
+            // The double answers, so a healthy run ends as soon as ssh has
+            // recorded what it saw. A hanging double made the bound cover the
+            // resolve's local commands too, which a loaded host overran.
+            let double = ssh_double(
+                &fixture.root.join("ssh"),
+                SshBehavior::Answer {
+                    upload_pack_repo: origin,
+                },
+            );
             use_ssh_double(&repo, "origin", &double);
 
             let snapshot = discover_repository(&repo).unwrap();
-            propose_remote_default_branch(&snapshot, &RemoteQuery::within(END_TO_END_BOUND))
+            propose_remote_default_branch(&snapshot, &RemoteQuery::within(LOADED_HOST_BOUND))
                 .unwrap();
             started_ssh(&double);
             assert!(
                 double.tty_file.exists(),
-                "the bound passed before the ssh double wrote its last record, the tty file: \
-                 the resolve's local commands took the whole bound on this host"
+                "the ssh double never wrote its last record, the tty file, within \
+                 {LOADED_HOST_BOUND:?}"
             );
             let env = recorded_lines(&double.env_file);
             for line in [
