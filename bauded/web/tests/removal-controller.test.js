@@ -1895,3 +1895,216 @@ test("default_row_held_retained_row_shows_the_resolved_branch_and_reason", () =>
   assert.ok(!/\bmain\b/.test(textOf(row)), row);
   assert.equal(occurrences(html, DEFAULT_TAG), 1);
 });
+
+// The pending default line: the row a description draws when it names no
+// checkout. It carries the `default` tag and no control of any kind.
+function pendingChunks(html) {
+  return html.split('<div class="rowwrap').slice(1).filter((part) => part.startsWith(' pendingdefault"'));
+}
+
+function pendingLine(html) {
+  const lines = pendingChunks(html);
+  assert.equal(lines.length, 1, `expected one pending default line in ${html}`);
+  return lines[0];
+}
+
+test("default_row_not_created_renders_a_pending_line", () => {
+  const html = renderList(defaultBody(
+    defaultView({ state: "not_created", checkout_key: null, path: `${WORKTREES}/main-9` }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null }), worktreeCheckout({ session_id: null })],
+  ));
+
+  const line = pendingLine(html);
+  assert.ok(line.includes(DEFAULT_TAG), line);
+  assert.ok(textOf(line).includes("main"), line);
+  assert.ok(textOf(line).includes("not created"), line);
+  // Display only in Phase 24: no remove control and no button at all.
+  assert.ok(!line.includes('class="rm"'), line);
+  assert.ok(!line.includes("<button"), line);
+  // First in the repository block, before every checkout.
+  assert.ok(html.indexOf(' pendingdefault"') < html.indexOf('data-kind="checkout"'));
+  assert.ok(html.indexOf(' pendingdefault"') > html.indexOf('class="repohead"'));
+  assert.equal(occurrences(html, DEFAULT_TAG), 1);
+  // The not-created line is not a row: the remove controls are unchanged.
+  assert.deepEqual(kindsAndKeys(html), [["repository", "1"], ["checkout", "5"], ["checkout", "7"]]);
+});
+
+test("default_row_held_renders_its_reason", () => {
+  const reason = "branch main is checked out in workspace other's worktree /x";
+  const html = renderList(defaultBody(
+    defaultView({ state: "held", checkout_key: null, path: null, reason }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null })],
+  ));
+
+  const line = pendingLine(html);
+  assert.ok(line.includes(DEFAULT_TAG), line);
+  assert.ok(line.includes(BaudeRemoval.escapeHtml(reason)), line);
+  assert.ok(textOf(line.replace(BaudeRemoval.escapeHtml(reason), "")).includes("main"), line);
+  assert.ok(!textOf(line).includes("not created"), line);
+  assert.ok(!line.includes('class="rm"'), line);
+});
+
+test("default_row_held_with_a_retained_checkout_renders_exactly_one_label", () => {
+  const reason = "/x is locked; unlock it with git worktree unlock to use it as the default";
+  const html = renderList(defaultBody(
+    defaultView({ state: "held", checkout_key: 5, branch: "release", reason }),
+    [mainCheckout({ role: "primary_default", branch: "main", session_id: null })],
+  ));
+
+  assert.equal(occurrences(html, DEFAULT_TAG), 1, html);
+  assert.equal(pendingChunks(html).length, 0, html);
+  const row = rowChunk(html, 5);
+  assert.ok(tagOf(row).startsWith(DEFAULT_TAG));
+  assert.ok(tagOf(row).includes("release"));
+  assert.ok(row.includes(BaudeRemoval.escapeHtml(reason)), row);
+});
+
+test("default_row_unresolved_without_checkout_renders_its_reason", () => {
+  const reason = "no default branch: run git remote set-head origin -a";
+  const html = renderList(defaultBody(
+    defaultView({ state: "unresolved", checkout_key: null, branch: null, path: null, reason }),
+    [worktreeCheckout({ session_id: null })],
+  ));
+
+  const line = pendingLine(html);
+  assert.ok(line.includes(DEFAULT_TAG), line);
+  assert.ok(line.includes(BaudeRemoval.escapeHtml(reason)), line);
+  assert.ok(!line.includes("⎇"), "an unresolved default has no branch to show");
+  assert.ok(!line.includes('class="rm"'), line);
+});
+
+test("default_row_unresolved_with_a_checkout_renders_no_line", () => {
+  const reason = "no default branch: run git remote set-head origin -a";
+  const html = renderList(defaultBody(
+    defaultView({ state: "unresolved", checkout_key: 7, branch: null, path: `${WORKTREES}/topic-7`, reason }),
+    [mainCheckout({ role: "main", session_id: null }), worktreeCheckout({ role: "primary_default", session_id: null })],
+  ));
+
+  assert.equal(pendingChunks(html).length, 0, html);
+  assert.equal(occurrences(html, DEFAULT_TAG), 1);
+  assert.ok(rowChunk(html, 7).includes(DEFAULT_TAG));
+  assert.ok(rowChunk(html, 7).includes(BaudeRemoval.escapeHtml(reason)));
+  assert.equal(occurrences(html, BaudeRemoval.escapeHtml(reason)), 1);
+});
+
+test("default_row_unresolved_without_a_checkout_beside_a_primary_default_role_has_one_default_label", () => {
+  // No current daemon sends this pair: the description names no checkout
+  // while a row's role still says primary_default. The page survives it.
+  const reason = "no default branch: run git remote set-head origin -a";
+  const html = renderList(defaultBody(
+    defaultView({ state: "unresolved", checkout_key: null, branch: null, path: null, reason }),
+    [mainCheckout({ role: "primary_default", session_id: null })],
+  ));
+
+  assert.equal(occurrences(html, DEFAULT_TAG), 1, html);
+  assert.ok(pendingLine(html).includes(DEFAULT_TAG));
+  assert.ok(rowChunk(html, 5).includes('<span class="role">main</span>'), rowChunk(html, 5));
+});
+
+test("default_row_removed_renders_no_line", () => {
+  const html = renderList(defaultBody(
+    defaultView({ state: "removed", checkout_key: null, path: `${WORKTREES}/main-9` }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null }), worktreeCheckout({ session_id: null })],
+  ));
+
+  assert.equal(pendingChunks(html).length, 0, html);
+  assert.equal(occurrences(html, DEFAULT_TAG), 0, html);
+  assert.equal(wrappers(html).length, 2);
+});
+
+test("default_row_null_renders_no_line", () => {
+  const html = renderList(defaultBody(null, [
+    mainCheckout({ role: "main", session_id: null }),
+    worktreeCheckout({ session_id: null }),
+  ]));
+
+  assert.equal(pendingChunks(html).length, 0, html);
+  assert.equal(occurrences(html, DEFAULT_TAG), 0, html);
+  assert.equal(wrappers(html).length, 2);
+});
+
+test("default_row_strings_are_escaped", () => {
+  const branch = "<script>x</script>";
+  const reason = "<img onerror=1>";
+  const pending = renderList(defaultBody(
+    defaultView({ state: "held", checkout_key: null, branch, path: null, reason }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null })],
+  ));
+  const retained = renderList(defaultBody(
+    defaultView({ state: "held", checkout_key: 5, branch, reason }),
+    [mainCheckout({ role: "primary_default", session_id: null })],
+  ));
+
+  for (const html of [pending, retained]) {
+    assert.ok(!html.includes("<script"), html);
+    assert.ok(!html.includes("<img"), html);
+    assert.ok(html.includes(BaudeRemoval.escapeHtml(branch)), html);
+    assert.ok(html.includes(BaudeRemoval.escapeHtml(reason)), html);
+  }
+});
+
+function movedFrame(overrides = {}) {
+  return JSON.stringify({
+    repository_key: 1,
+    checkout_key: 7,
+    branch: "other",
+    default_branch: "main",
+    message: "repo: the default worktree is now on other, so it is an ordinary worktree you can remove with D; "
+      + "the default row on main is not created yet",
+    ...overrides,
+  });
+}
+
+test("default_row_moved_frame_notifies_and_reloads", async () => {
+  const h = harness();
+  const source = h.subscribe();
+  await h.serveRows(rowsBody());
+  assert.equal((source.listeners.default_row_moved || []).length, 1, "one default_row_moved listener");
+  const before = h.count("GET", "/rows");
+
+  await emit(source, "default_row_moved", movedFrame());
+  assert.deepEqual(h.notices, [JSON.parse(movedFrame()).message]);
+  assert.equal(h.count("GET", "/rows"), before + 1);
+  await h.reply("GET", "/rows", rowsBody());
+
+  // A frame that cannot be read, or one with no message, does nothing.
+  await emit(source, "default_row_moved", "{\"repository_key\":1,\"mess");
+  await emit(source, "default_row_moved", movedFrame({ message: undefined }));
+  await emit(source, "default_row_moved", movedFrame({ message: "" }));
+  await emit(source, "default_row_moved", "null");
+  assert.equal(h.notices.length, 1, h.notices.join(" | "));
+  assert.equal(h.count("GET", "/rows"), before + 1);
+
+  // A replaced source's frame is not acted on.
+  const next = h.subscribe();
+  await emit(source, "default_row_moved", movedFrame());
+  assert.equal(h.notices.length, 1);
+  assert.equal((next.listeners.default_row_moved || []).length, 1);
+});
+
+test("default_row_moved_while_a_rows_request_is_in_flight_fetches_again", async () => {
+  const h = harness();
+  const source = h.subscribe();
+  const oldBody = rowsBody({ standalone: [] });
+  const newBody = defaultBody(
+    defaultView({ state: "not_created", checkout_key: null, path: `${WORKTREES}/main-9` }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null }), worktreeCheckout({ checkout_key: 7, session_id: null })],
+  );
+
+  const first = h.controller.loadRows();
+  assert.equal(h.count("GET", "/rows"), 1);
+  await emit(source, "default_row_moved", movedFrame());
+  assert.equal(h.notices.length, 1);
+  // The request in flight left before the move: it is not reused as the reload.
+  assert.equal(h.count("GET", "/rows"), 1);
+
+  await h.reply("GET", "/rows", oldBody);
+  await first;
+  assert.equal(h.count("GET", "/rows"), 2, describeCalls(h.calls));
+  assert.ok(!renderList(h.controller.getRows()).includes("not created"));
+
+  await h.reply("GET", "/rows", newBody);
+  const html = renderList(h.controller.getRows());
+  assert.ok(textOf(pendingLine(html)).includes("not created"), html);
+  assert.equal(h.count("GET", "/rows"), 2);
+});
