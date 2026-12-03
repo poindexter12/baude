@@ -2701,6 +2701,12 @@ pub enum EnsureDefaultWorktreeError {
     /// The default branch is checked out in a worktree another workspace
     /// manages. See [`ManagedScope`].
     HeldByOtherWorkspace(HeldBranch),
+    /// A worktree of this workspace has the default branch, but Git records
+    /// it as locked, or as missing and prunable, so it cannot be reused.
+    HolderUnavailable {
+        path: PathBuf,
+        locked: bool,
+    },
     CreateParent {
         path: PathBuf,
         source: std::io::Error,
@@ -2723,6 +2729,21 @@ impl fmt::Display for EnsureDefaultWorktreeError {
                 path.display()
             ),
             Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
+            Self::HolderUnavailable { path, locked: true } => write!(
+                f,
+                "the default branch is checked out in {}, which is locked; unlock it with git \
+                 worktree unlock to use it",
+                path.display()
+            ),
+            Self::HolderUnavailable {
+                path,
+                locked: false,
+            } => write!(
+                f,
+                "the default branch is checked out in {}, which is missing and prunable; \
+                 restore the folder or run git worktree prune",
+                path.display()
+            ),
             Self::CreateParent { path, source } => {
                 write!(
                     f,
@@ -2754,31 +2775,89 @@ impl std::error::Error for EnsureDefaultWorktreeError {
     }
 }
 
+/// Who has a repository's default branch checked out, read from one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultHolder {
+    /// The main worktree is on the default branch.
+    Main(WorktreeRecord),
+    /// A linked worktree of this workspace is on the default branch and Git
+    /// records it neither locked nor prunable.
+    Linked(WorktreeRecord),
+    /// A linked worktree of this workspace is on the default branch, but Git
+    /// records it as locked (`locked` true) or as missing and prunable.
+    Unusable {
+        record: WorktreeRecord,
+        locked: bool,
+    },
+    /// Another workspace's managed worktree has the default branch.
+    Held(HeldBranch),
+    /// No worktree has the default branch.
+    Vacant,
+}
+
+/// Find who holds `default` in `snapshot`, without running Git.
+///
+/// The main worktree is asked first, then the first linked record on the
+/// branch; bare records are ignored. Another workspace's record is `Held`,
+/// checked before usability, so a foreign worktree is never described as
+/// ours. A linked record Git reports locked or prunable is `Unusable`, never
+/// `Linked`, because reconciliation would refuse to open it. This is the one
+/// reuse check: [`ensure_default_worktree`] and the default-row transition
+/// both call it, so creation and the transition never disagree on who holds
+/// the default branch.
+pub fn find_default_holder(
+    snapshot: &RepositorySnapshot,
+    default: &DefaultBranch,
+    scope: &ManagedScope,
+) -> DefaultHolder {
+    let on_default = |record: &&WorktreeRecord| {
+        !record.bare && record.branch.as_deref() == Some(default.local_ref.as_str())
+    };
+    if let Some(main) = snapshot.worktrees.first().filter(on_default) {
+        return DefaultHolder::Main(main.clone());
+    }
+    let Some(linked) = snapshot.worktrees.iter().skip(1).find(on_default) else {
+        return DefaultHolder::Vacant;
+    };
+    if let Some(held) = scope.held_elsewhere(&default.local_branch, &linked.path) {
+        return DefaultHolder::Held(held);
+    }
+    if linked.locked || linked.prunable {
+        return DefaultHolder::Unusable {
+            record: linked.clone(),
+            locked: linked.locked,
+        };
+    }
+    DefaultHolder::Linked(linked.clone())
+}
+
 /// Reuse or create the exact verified default checkout without changing the main checkout.
 ///
 /// A linked worktree on the default branch that another workspace manages is
 /// refused, never reused: `scope` says which managed directories are not ours.
+/// One of ours that Git records as locked or prunable is refused too, as
+/// [`EnsureDefaultWorktreeError::HolderUnavailable`].
 pub fn ensure_default_worktree(
     snapshot: &RepositorySnapshot,
     default: &DefaultBranch,
     managed_path: &Path,
     scope: &ManagedScope,
 ) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
-    if let Some(main) = snapshot.worktrees.first() {
-        if main.branch.as_deref() == Some(default.local_ref.as_str()) {
-            return Ok(DefaultWorktreeOutcome::Main(main.clone()));
+    match find_default_holder(snapshot, default, scope) {
+        DefaultHolder::Main(record) => return Ok(DefaultWorktreeOutcome::Main(record)),
+        DefaultHolder::Linked(record) => {
+            return Ok(DefaultWorktreeOutcome::ExistingLinked(record));
         }
-    }
-    if let Some(linked) = snapshot
-        .worktrees
-        .iter()
-        .skip(1)
-        .find(|record| record.branch.as_deref() == Some(default.local_ref.as_str()))
-    {
-        if let Some(held) = scope.held_elsewhere(&default.local_branch, &linked.path) {
+        DefaultHolder::Unusable { record, locked } => {
+            return Err(EnsureDefaultWorktreeError::HolderUnavailable {
+                path: record.path,
+                locked,
+            });
+        }
+        DefaultHolder::Held(held) => {
             return Err(EnsureDefaultWorktreeError::HeldByOtherWorkspace(held));
         }
-        return Ok(DefaultWorktreeOutcome::ExistingLinked(linked.clone()));
+        DefaultHolder::Vacant => {}
     }
     if managed_path.exists() {
         return Err(EnsureDefaultWorktreeError::PathCollision(

@@ -136,6 +136,21 @@ pub fn removed_primary(root: &Path, common_dir: &Path) -> Option<PathBuf> {
         .map(|(path, _)| PathBuf::from(path))
 }
 
+/// Every path the store records for the repository at `common_dir`, as
+/// [`folder_key`] spelled it when the entry was written, whether or not Git
+/// still lists the path. Compare a candidate with `folder_key` of it, as
+/// [`is_suppressed`] does. Never errors: an absent or corrupt file reads as
+/// empty.
+pub fn paths_for(root: &Path, common_dir: &Path) -> Vec<PathBuf> {
+    let common = folder_key(common_dir);
+    current(root)
+        .entries
+        .into_iter()
+        .filter(|(_, entry)| entry.repository_common_dir == common)
+        .map(|(path, _)| PathBuf::from(path))
+        .collect()
+}
+
 /// Record that `path` was removed while the repository at `common_dir`
 /// survived. A later entry for the same path replaces the earlier one.
 pub fn suppress(root: &Path, path: &Path, common_dir: &Path, now_ms: u64) -> io::Result<()> {

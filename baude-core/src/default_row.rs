@@ -43,13 +43,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::breadcrumbs::folder_key;
 use crate::git::{
-    self, DefaultBranch, DefaultBranchUnavailable, HeldBranch, ManagedScope,
-    ReconciliationUnavailable, RepositoryDiscoveryError, RepositorySnapshot,
+    self, DefaultBranch, DefaultBranchUnavailable, DefaultHolder, HeldBranch, ManagedScope,
+    ReconciliationUnavailable, RepositoryDiscoveryError, RepositorySnapshot, WorktreeRecord,
 };
 use crate::repository::{
-    AllocationError, CheckoutKey, CheckoutRole, RepositoryKey, RepositoryState, SavedCheckout,
-    ValidationError,
+    AllocationError, CheckoutKey, CheckoutLifecycle, CheckoutRole, PersistedPath, RepositoryKey,
+    RepositoryState, RetainedSessionState, SavedCheckout, ValidationError,
 };
 
 /// What fills a repository's default slot.
@@ -148,14 +149,31 @@ impl DefaultFacts {
         snapshot: RepositorySnapshot,
         default: Result<DefaultBranch, DefaultBranchUnavailable>,
     ) -> Self {
+        let config = crate::persist::config_dir();
+        let suppressed = crate::suppression::paths_for(&config, &snapshot.common_dir);
+        let removed_primary = crate::suppression::removed_primary(&config, &snapshot.common_dir);
         Self {
             snapshot,
             default,
             scope: ManagedScope::active(),
-            suppressed: Vec::new(),
-            removed_primary: None,
+            suppressed,
+            removed_primary,
             holder_check: None,
         }
+    }
+
+    /// Whether the shared store records `path` for this repository, compared
+    /// through `folder_key` as `suppression::is_suppressed` compares it.
+    pub fn is_suppressed(&self, path: &Path) -> bool {
+        let key = folder_key(path);
+        self.suppressed.iter().any(|entry| folder_key(entry) == key)
+    }
+
+    /// Whether `path` is the removed primary checkout the store records.
+    pub fn is_removed_primary(&self, path: &Path) -> bool {
+        self.removed_primary
+            .as_deref()
+            .is_some_and(|removed| folder_key(removed) == folder_key(path))
     }
 }
 
@@ -205,16 +223,57 @@ impl std::error::Error for GatherDefaultError {
 }
 
 /// Read the facts one transition needs for the repository whose saved row
-/// records `main_worktree` and `common_dir`.
+/// records `main_worktree` (`observed_main_worktree`) and `common_dir`
+/// (`observed_common_dir`). Runs no Git command that writes.
+///
+/// Discovery at `main_worktree` must report exactly those two paths, the
+/// same path identity `git::reconcile_checkout` verifies with
+/// `IdentityChanged` and `PathChanged`; otherwise this returns
+/// [`GatherDefaultError::IdentityChanged`] and no facts, so a transition is
+/// never applied from a main folder that now belongs to another repository.
+/// Residual: a different clone made at the very same path has the same
+/// common-directory path, which baude's saved identity cannot tell apart
+/// today, exactly as `reconcile_checkout` cannot.
+///
+/// The default branch always comes from the offline
+/// `git::resolve_default_branch` over the refs as recorded at that moment, so
+/// two processes reading the same refs resolve the same default.
+///
+/// When the default branch is held by a linked worktree of this workspace,
+/// that worktree is verified with `git::reconcile_checkout` against the
+/// repository's common directory, its path, its lock state and the default
+/// branch, and the answer is stored in [`DefaultFacts::holder_check`]: the
+/// pure planner calls a linked worktree usable only on that verified Ok.
 pub fn gather_default_facts(
     main_worktree: &Path,
     common_dir: &Path,
 ) -> Result<DefaultFacts, GatherDefaultError> {
-    let _ = common_dir;
     let snapshot =
         git::discover_repository(main_worktree).map_err(GatherDefaultError::Discovery)?;
+    if snapshot.common_dir != common_dir || snapshot.main_worktree != main_worktree {
+        return Err(GatherDefaultError::IdentityChanged {
+            expected_common_dir: common_dir.to_path_buf(),
+            observed_common_dir: snapshot.common_dir,
+            expected_main_worktree: main_worktree.to_path_buf(),
+            observed_main_worktree: snapshot.main_worktree,
+        });
+    }
     let default = git::resolve_default_branch(&snapshot);
-    Ok(DefaultFacts::read(snapshot, default))
+    let mut facts = DefaultFacts::read(snapshot, default);
+    if let Ok(default) = &facts.default {
+        if let DefaultHolder::Linked(record) =
+            git::find_default_holder(&facts.snapshot, default, &facts.scope)
+        {
+            let result = git::reconcile_checkout(
+                &facts.snapshot.common_dir,
+                &record.path,
+                Some(default.local_ref.as_str()),
+            )
+            .map(|_| ());
+            facts.holder_check = Some((record.path, result));
+        }
+    }
+    Ok(facts)
 }
 
 /// One role a transition changes.
@@ -299,36 +358,268 @@ impl fmt::Display for DefaultTransitionError {
 
 impl std::error::Error for DefaultTransitionError {}
 
-/// Decide the repository's default row from one snapshot. Pure.
+/// What fills the default slot before roles are assigned.
+enum Slot {
+    /// This row becomes, or stays, the usable default.
+    Fill(CheckoutKey),
+    /// A worktree with no row is adopted as the default.
+    Adopt(WorktreeRecord),
+    /// Nothing is usable; this is the default row. `retained` keeps a
+    /// `PrimaryDefault` row in its role, with no field written.
+    Empty {
+        row: DefaultRow,
+        retained: Option<CheckoutKey>,
+    },
+}
+
+/// Rows of `repository` whose observed path is `path`, best first:
+/// `PrimaryDefault`, then `Main`, then the lowest `(first_seen_order, key)`.
+fn row_at<'a>(rows: &[&'a SavedCheckout], path: &Path) -> Option<&'a SavedCheckout> {
+    let path = PersistedPath::from_path(path);
+    rows.iter()
+        .copied()
+        .filter(|row| row.observed_path == path)
+        .min_by_key(|row| {
+            let rank = match row.role {
+                CheckoutRole::PrimaryDefault => 0,
+                CheckoutRole::Main => 1,
+                CheckoutRole::ManagedBranch => 2,
+            };
+            (rank, row.first_seen_order, row.key)
+        })
+}
+
+/// Decide the repository's default row from one snapshot. Pure: no Git, no
+/// file, no clock; every fact comes from `facts`.
+///
+/// Invariant: [`DefaultRow::Checkout`] is produced only for a row this
+/// transition re-observes to `default.local_ref` on a usable holder, so a
+/// Checkout description's branch is always the resolved default.
 pub fn plan_default_transition(
     state: &RepositoryState,
     repository: RepositoryKey,
     facts: &DefaultFacts,
 ) -> DefaultTransition {
-    let _ = (state, repository, facts);
+    let default = match &facts.default {
+        Ok(default) => default,
+        // Never guess a branch, and never show command detail (WR-06).
+        Err(error) => {
+            return DefaultTransition {
+                default_row: Some(DefaultRow::Unresolved {
+                    reason: error.public_message(),
+                }),
+                changes: Vec::new(),
+                reobserve: Vec::new(),
+                adoption: None,
+            };
+        }
+    };
+    let rows: Vec<&SavedCheckout> = state
+        .checkouts
+        .iter()
+        .filter(|checkout| checkout.repository_key == repository)
+        .collect();
+    let main_path = PersistedPath::from_path(&facts.snapshot.main_worktree);
+    let main_branch = facts.snapshot.worktrees.first().and_then(|record| {
+        if record.detached {
+            None
+        } else {
+            record.branch.clone()
+        }
+    });
+
+    let slot = match git::find_default_holder(&facts.snapshot, default, &facts.scope) {
+        // Case A (PIN-01): the main checkout is on the default branch.
+        DefaultHolder::Main(record) => match row_at(&rows, &record.path) {
+            Some(row) => Slot::Fill(row.key),
+            None => Slot::Adopt(record),
+        },
+        // Case C (PIN-02): nothing usable holds the default branch.
+        _ => Slot::Empty {
+            row: DefaultRow::NotCreated {
+                branch: default.local_branch.clone(),
+            },
+            retained: None,
+        },
+    };
+    let (filled, retained) = match &slot {
+        Slot::Fill(key) => (Some(*key), None),
+        Slot::Adopt(_) => (None, None),
+        Slot::Empty { retained, .. } => (None, *retained),
+    };
+
+    let mut changes = Vec::new();
+    let mut reobserve = Vec::new();
+    for row in &rows {
+        let at_main = row.observed_path == main_path;
+        let role = if Some(row.key) == filled {
+            CheckoutRole::PrimaryDefault
+        } else if row.role == CheckoutRole::PrimaryDefault && Some(row.key) != retained && at_main {
+            // The main checkout left the default branch: its row stays on
+            // its key as the main row and follows Git.
+            CheckoutRole::Main
+        } else {
+            row.role
+        };
+        if role != row.role {
+            changes.push(RoleChange {
+                checkout: row.key,
+                from: row.role,
+                to: role,
+            });
+        }
+        let branch = if Some(row.key) == filled {
+            Some(Some(default.local_ref.clone()))
+        } else if role == CheckoutRole::Main && at_main {
+            Some(main_branch.clone())
+        } else {
+            None
+        };
+        if let Some(branch) = branch {
+            let session = branch.as_deref().map(|name| short_branch(name).to_owned());
+            if row.observed_branch != branch || row.session.branch != session {
+                reobserve.push(Reobservation {
+                    checkout: row.key,
+                    observed_branch: branch,
+                });
+            }
+        }
+    }
+
+    let (default_row, adoption) = match slot {
+        Slot::Fill(key) => (Some(DefaultRow::Checkout(key)), None),
+        Slot::Adopt(record) => {
+            let session_name = if record.path == facts.snapshot.main_worktree {
+                folder_name(&facts.snapshot.main_worktree)
+            } else {
+                format!(
+                    "{}:{}",
+                    folder_name(&facts.snapshot.main_worktree),
+                    default.local_branch
+                )
+            };
+            (
+                None,
+                Some(Adoption {
+                    path: record.path,
+                    observed_branch: default.local_ref.clone(),
+                    session_name,
+                }),
+            )
+        }
+        Slot::Empty { row, .. } => (Some(row), None),
+    };
     DefaultTransition {
-        default_row: Some(DefaultRow::Unresolved {
-            reason: String::new(),
-        }),
-        changes: Vec::new(),
-        reobserve: Vec::new(),
-        adoption: None,
+        default_row,
+        changes,
+        reobserve,
+        adoption,
     }
 }
 
-/// Apply [`plan_default_transition`] on a clone and commit it only when the
-/// clone is valid for save.
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Apply [`plan_default_transition`] for `repository` to `state`.
+///
+/// Every change and any adoption is made on a clone, keys and orders are
+/// allocated on that clone, and the clone replaces `state` only when
+/// `validate_for_save` passes. A refused transition returns
+/// [`DefaultTransitionError::Refused`] with `state` byte-for-byte unchanged,
+/// so it can never block a later save (BL-07, #92).
+///
+/// Only the role, the observed branch and the retained session branch of
+/// existing rows are written; a lifecycle and an owned runtime never are.
 pub fn apply_default_transition(
     state: &mut RepositoryState,
     repository: RepositoryKey,
     facts: &DefaultFacts,
 ) -> Result<DefaultOutcome, DefaultTransitionError> {
+    let main_worktree = state
+        .repositories
+        .iter()
+        .find(|saved| saved.key == repository)
+        .map(|saved| saved.observed_main_worktree.clone())
+        .ok_or(DefaultTransitionError::UnknownRepository(repository))?;
     let plan = plan_default_transition(state, repository, facts);
+    let mut next = state.clone();
+    for change in &plan.changes {
+        if let Some(row) = next
+            .checkouts
+            .iter_mut()
+            .find(|row| row.key == change.checkout)
+        {
+            row.role = change.to;
+        }
+    }
+    let mut reobserved = Vec::new();
+    for reobservation in &plan.reobserve {
+        if let Some(row) = next
+            .checkouts
+            .iter_mut()
+            .find(|row| row.key == reobservation.checkout)
+        {
+            let session = reobservation
+                .observed_branch
+                .as_deref()
+                .map(|name| short_branch(name).to_owned());
+            row.observed_branch = reobservation.observed_branch.clone();
+            row.session.branch = session.clone();
+            reobserved.push((row.key, session));
+        }
+    }
+    let adopted = match &plan.adoption {
+        Some(adoption) => {
+            let key = next
+                .allocate_checkout_key()
+                .map_err(DefaultTransitionError::Allocation)?;
+            let order = next
+                .allocate_first_seen_order()
+                .map_err(DefaultTransitionError::Allocation)?;
+            let path = PersistedPath::from_path(&adoption.path);
+            next.checkouts.push(SavedCheckout::new(
+                key,
+                repository,
+                CheckoutRole::PrimaryDefault,
+                // Adoption never invents baude ownership: the worktree is the
+                // user's, so removal keeps its directory.
+                false,
+                path.clone(),
+                Some(adoption.observed_branch.clone()),
+                order,
+                CheckoutLifecycle::Inactive,
+                RetainedSessionState {
+                    name: adoption.session_name.clone(),
+                    is_worktree: path != main_worktree,
+                    cwd: path,
+                    repo_root: main_worktree.clone(),
+                    branch: Some(short_branch(&adoption.observed_branch).to_owned()),
+                    shell_open: false,
+                    archived: false,
+                    archived_by_user: false,
+                    resume_id: None,
+                },
+            ));
+            Some(key)
+        }
+        None => None,
+    };
+    next.validate_for_save()
+        .map_err(DefaultTransitionError::Refused)?;
+    *state = next;
+    let default_row = match (plan.default_row, adopted) {
+        (Some(row), _) => row,
+        (None, Some(key)) => DefaultRow::Checkout(key),
+        (None, None) => unreachable!("a plan without a default row always adopts"),
+    };
     Ok(DefaultOutcome {
-        default_row: plan.default_row.unwrap_or(DefaultRow::Removed),
+        default_row,
         changes: plan.changes,
-        adopted: None,
-        reobserved: Vec::new(),
+        adopted,
+        reobserved,
         notices: Vec::new(),
     })
 }
@@ -354,7 +645,8 @@ pub struct DefaultDescription {
     pub reason: Option<String>,
 }
 
-#[allow(dead_code)]
+/// One leading `refs/heads/` stripped, the rule bauded's `short_branch_name`
+/// uses, so every surface prints the same branch text.
 fn short_branch(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
@@ -529,7 +821,7 @@ mod tests {
         let kept_path = add_worktree(
             &repo.clone,
             &testing::managed_worktree_dir("kept"),
-            &["-b", "feature/kept"],
+            &["-b", "topic/kept"],
             None,
         );
         let kept = push_row(
@@ -538,7 +830,7 @@ mod tests {
             CheckoutRole::ManagedBranch,
             false,
             &kept_path,
-            Some("feature/kept"),
+            Some("topic/kept"),
         );
         assert_saveable(&state);
         let kept_before = row(&state, kept).clone();
