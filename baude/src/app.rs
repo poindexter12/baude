@@ -873,6 +873,11 @@ pub(crate) enum RemoveProjectError {
     /// The core refused or failed before any row dropped; every handle is
     /// back in the registry.
     Removal(baude_core::removal::RemovalError),
+    /// The confirm-time default-row transition changed the roles and its
+    /// save failed before replacement, so memory was rolled back and the
+    /// row would read as the default again: nothing is deleted or
+    /// suppressed (review 24-04 cycle 3 HIGH).
+    Persistence(String),
 }
 
 impl std::fmt::Display for RemoveProjectError {
@@ -880,6 +885,9 @@ impl std::fmt::Display for RemoveProjectError {
         match self {
             Self::Reservation(detail) => write!(f, "repository is busy: {detail}"),
             Self::Removal(error) => write!(f, "{error}"),
+            Self::Persistence(error) => {
+                write!(f, "state not saved: {error}; {PERSISTENCE_ACTION_REFUSAL}")
+            }
         }
     }
 }
@@ -4887,6 +4895,20 @@ impl App {
             RemovalTarget::Repository(_) | RemovalTarget::Standalone(_) => None,
         };
         let _reservation = self.reserve_removal_target(target)?;
+        // Review 24-04 cycle 2 HIGH: a checkout's roles are brought up to date
+        // under this guard before the report is recomputed, so a baude-made
+        // default switched away with no tick in between is removed as the
+        // managed branch row it now is, never with `suppress_primary`. The
+        // D-08 comparison alone cannot see that change, because both roles
+        // delete the same path; any state change asks again instead.
+        if let (RemovalTarget::Checkout(_), Some(repository)) = (target, parent) {
+            if let Some(changed) = self.transition_before_removal(repository)? {
+                if changed {
+                    let fresh = removal::preview_removal(&self.repository_state, target)?;
+                    return Ok(RemoveProjectOutcome::Recheck(fresh));
+                }
+            }
+        }
         // D-08: the report is recomputed at confirm time; a difference in
         // what the run would do (the rows, the runtimes it kills, the paths
         // it deletes) refreshes the modal instead of removing, so the
@@ -4968,6 +4990,37 @@ impl App {
         self.select_after_removal(&rows_before, target, parent);
         self.focus = Focus::Sidebar;
         Ok(RemoveProjectOutcome::Removed(report))
+    }
+
+    /// The default-row transition `confirm_remove_project` runs under the
+    /// removal's own repository guard. `Some(true)` when it changed the
+    /// state, whose save wrote or failed after replacement; `Some(false)`
+    /// when it changed nothing; `None` when the facts could not be gathered
+    /// or validation refused the transition, which changed nothing either,
+    /// so a broken repository can still be removed. A save that failed
+    /// before replacement rolled back and refuses the removal.
+    fn transition_before_removal(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<Option<bool>, RemoveProjectError> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(None);
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, DefaultApplyError::Gather(error));
+                return Ok(None);
+            }
+        };
+        match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+            Ok(applied) => Ok(Some(applied.changed)),
+            Err(DefaultApplyError::Save(error)) => {
+                Err(RemoveProjectError::Persistence(error.to_string()))
+            }
+            Err(DefaultApplyError::Gather(_) | DefaultApplyError::Transition(_)) => Ok(None),
+        }
     }
 
     /// The footer line for a completed removal: counts of what the committed
@@ -24224,31 +24277,39 @@ mod tests {
         std::fs::rename(&first_repo, root.join("repo-moved")).unwrap();
         git(&clone, &["switch", "-q", "-c", "feature"]);
 
+        // The first check gathers the failing repository and memoizes it.
         tick_now(&mut app);
-        tick_now(&mut app);
-        let role = checkout_row_by_key(&app, second_main).role;
-        let failed_at = app
+        let memoized = app
             .default_rows
             .get(&failing)
-            .map(|entry| entry.checked_at_ms)
-            .expect("the failure is memoized");
+            .map(|entry| entry.checked_at_ms);
+        assert!(memoized.is_some(), "the failure is memoized");
+        // Aged, it is due again, yet the cursor has moved past it, so the
+        // second check reaches the other repository.
+        let age = |app: &mut App| {
+            if let Some(entry) = app.default_rows.get_mut(&failing) {
+                entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
+            }
+            app.default_rows
+                .get(&failing)
+                .map(|entry| entry.checked_at_ms)
+        };
+        age(&mut app);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, second_main).role;
+        // The aged memo is gathered again on its turn, with the same
+        // fingerprint, so its failure is not shown a second time.
+        let aged = age(&mut app);
         app.message = None;
         tick_now(&mut app);
-        tick_now(&mut app);
-        let not_retried = app
+        let regathered = app
             .default_rows
             .get(&failing)
             .map(|entry| entry.checked_at_ms);
         let quiet = app.message.clone();
-        if let Some(entry) = app.default_rows.get_mut(&failing) {
-            entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
-        }
-        let aged = app
-            .default_rows
-            .get(&failing)
-            .map(|entry| entry.checked_at_ms);
+        // A fresh memo with an unchanged fingerprint is not gathered again.
         tick_now(&mut app);
-        let retried = app
+        let not_retried = app
             .default_rows
             .get(&failing)
             .map(|entry| entry.checked_at_ms);
@@ -24257,11 +24318,11 @@ mod tests {
         assert_eq!(
             role,
             CheckoutRole::Main,
-            "the second repository is transitioned"
+            "the second repository is transitioned within two checks"
         );
-        assert_eq!(not_retried, Some(failed_at), "the memo holds");
+        assert_ne!(regathered, aged, "an aged memo is gathered again");
         assert_eq!(quiet, None, "the failure is shown once per fingerprint");
-        assert_ne!(retried, aged, "an aged memo is gathered again");
+        assert_eq!(not_retried, regathered, "a fresh memo holds");
     }
 
     /// Review 24-04 HIGH: a re-observation that changes no role is saved.
@@ -24576,7 +24637,7 @@ mod tests {
                 assert!(
                     matches!(
                         row.lifecycle(),
-                        CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged { .. })
+                        CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged)
                     ),
                     "{name}: {:?}",
                     row.lifecycle()
