@@ -2585,6 +2585,88 @@ mod keyboard_negotiation_tests {
         );
     }
 
+    /// Review 24-04 HIGH: a quiet `git switch` in the main checkout sets no
+    /// message, so only the default-row check can ask for a redraw. Drive the
+    /// real loop body until the app is idle, switch, and require a real
+    /// second frame that shows the new branch.
+    #[test]
+    fn default_row_tick_quiet_switch_draws_a_second_frame() {
+        use baude_core::testing::TestRedirect;
+        let tmp = baude_core::testing::FixtureRoot::new("baude-test-default-frame");
+        let _redirect = TestRedirect::new(&tmp);
+        let _identity = baude_core::workspace::override_for_test(
+            &baude_core::persist::Config {
+                workspace: Some("default-frame".to_string()),
+                ..baude_core::persist::Config::default()
+            },
+            None,
+        );
+        let repo = baude_core::testing::default_row_clone(&tmp);
+        let mut app = App::new(repo.clone.clone());
+        app.remote = None;
+        app.set_agent_cmd_for_test("sh -c 'trap \"\" HUP; sleep 30; true'");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+            .expect("test terminal");
+        let (mut started, mut finished) = (false, false);
+        let first = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+            .expect("first step");
+        assert!(first.drew, "the first step draws");
+        assert!(
+            !app.sessions.is_empty(),
+            "restore admitted the launch directory"
+        );
+        // A running row's status timers and output redraw on their own, so
+        // the runtimes are stopped as the idle test stops them: the rows stay
+        // in state and in the sidebar, and only the check can draw again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut quiet = 0;
+        while quiet < 5 {
+            if quiet == 0 {
+                crate::app::kill_all_and_reap(&mut app);
+                app.sessions.clear();
+                // A message left to expire would draw a frame of its own.
+                app.message = None;
+            }
+            let s = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+                .expect("settle step");
+            quiet = if s.drew { 0 } else { quiet + 1 };
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup never settled"
+            );
+        }
+
+        baude_core::testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        app.last_default_check_ms = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+                .expect("step after the switch");
+            if s.drew {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a quiet main-checkout switch never drew a second frame"
+            );
+        }
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("feature"),
+            "the second frame shows the main row on feature:\n{rendered}"
+        );
+    }
+
     /// The sessions the agent and shell runtimes of `app` lead. A PTY child
     /// calls setsid, so its pid is its session id; an identity that does not
     /// lead its session names one this test did not create, and is left out.

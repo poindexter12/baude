@@ -971,6 +971,9 @@ pub struct App {
     restore_total: usize,
     restore_released: usize,
     restore_releasing: bool,
+    /// When the last default-row check ran, in Unix milliseconds. Tests
+    /// reset it to 0 so the next tick checks at once.
+    pub(crate) last_default_check_ms: u64,
 }
 
 /// Outer (bordered) rects for the claude pane and optional shell pane.
@@ -1260,6 +1263,7 @@ impl App {
             restore_total: 0,
             restore_released: 0,
             restore_releasing: false,
+            last_default_check_ms: 0,
         }
     }
 
@@ -1336,6 +1340,15 @@ impl App {
     /// The rows the sidebar presents: `hierarchy_rows` minus archived
     /// children while the `z` reveal is off, minus rows outside the launch
     /// folder's context while the `f` reveal is off.
+    /// The default row the last published transition named for
+    /// `repository`, if any.
+    pub(crate) fn default_row(
+        &self,
+        _repository: RepositoryKey,
+    ) -> Option<&baude_core::default_row::DefaultRow> {
+        None
+    }
+
     pub fn visible_hierarchy_rows(&self) -> Vec<LocalRow> {
         hierarchy::scoped_rows(
             &self.hierarchy_rows(),
@@ -22599,6 +22612,122 @@ mod tests {
         assert!(
             !rendered.contains("● 1") && !rendered.contains("◐ 1"),
             "{rendered}"
+        );
+        kill_all_and_reap(&mut app);
+    }
+
+    // ---- Phase 24 plan 04: the default row in the TUI ----
+
+    /// The live session the App runs for `key`.
+    fn live_session(app: &App, key: CheckoutKey) -> &baude_core::session::Session {
+        let id = *app
+            .runtime_checkouts
+            .get(&key)
+            .expect("the row keeps its runtime");
+        app.session(id).expect("the runtime's live session")
+    }
+
+    /// The row `key` as the state file under `state_root` holds it.
+    fn saved_row(state_root: &Path, key: CheckoutKey) -> SavedCheckout {
+        saved_state_at(state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.key == key)
+            .expect("the row is in the state file")
+    }
+
+    /// Whether `message` is the PIN-03 default-row notice.
+    fn is_default_notice(message: Option<&str>) -> bool {
+        message.is_some_and(|message| message.contains("the default worktree is now"))
+    }
+
+    /// PIN-02 and CONTEXT FU-5, the tracer: a real `git switch -c feature`
+    /// in the main checkout that is the default row is noticed on a tick
+    /// with no key pressed. The same row keeps its running session and is
+    /// the main row on `feature`, its live session's branch reads `feature`,
+    /// the state file agrees, the default is not created yet, and Git's
+    /// worktree inventory is exactly what the user's switch left.
+    #[test]
+    fn default_row_tick_moves_the_default_when_the_main_checkout_switches() {
+        let fixture = admission_repo_cloned("default-tick-main-switch");
+        let clone = fixture.path().to_path_buf();
+        let linked = fixture.root().join("wt-kept");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                // Not `feature/kept`: Git refuses `feature` beside it.
+                "kept/feature",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let runtime = app
+            .admit_repository(&clone)
+            .unwrap()
+            .expect("admission opens the default row");
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository row");
+        let key = primary_key_of(&app, &common_dir).expect("the main checkout is the default");
+        let row = checkout_row_by_key(&app, key);
+        assert_eq!(
+            row.observed_path,
+            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+            "the default row is the main checkout"
+        );
+        assert_eq!(app.runtime_checkouts.get(&key), Some(&runtime));
+
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.last_default_check_ms = 0;
+        app.dirty = false;
+        app.message = None;
+        app.tick();
+
+        let row = checkout_row_by_key(&app, key);
+        assert_eq!(row.role, CheckoutRole::Main, "the same row is the main row");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(row.session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            app.runtime_checkouts.get(&key),
+            Some(&runtime),
+            "the running session stays on its row"
+        );
+        let session = live_session(&app, key);
+        assert!(!session.claude.is_exited(), "the session keeps running");
+        assert_eq!(session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        let shown = app
+            .hierarchy_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                LocalRow::Checkout(child) if child.key == key => Some(child),
+                _ => None,
+            })
+            .expect("the row is shown");
+        assert_eq!(shown.role, CheckoutRole::Main);
+        assert_eq!(shown.branch.as_deref(), Some("feature"));
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the tick changed no worktree"
+        );
+        assert!(app.dirty, "the tick asks for a redraw");
+        assert!(
+            !is_default_notice(last_message(&app)),
+            "a main-checkout switch shows no notice: {:?}",
+            last_message(&app)
         );
         kill_all_and_reap(&mut app);
     }
