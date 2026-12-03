@@ -25230,6 +25230,12 @@ mod tests {
     /// its folder and Git untouched and no reconcile run, so the row is
     /// unavailable and its parent selectable.
     fn store_protected(app: &mut App, key: CheckoutKey) {
+        store_protected_as(app, key, UnavailableCause::IdentityChanged);
+        assert!(app.repository_state.validate_for_save().is_ok());
+    }
+
+    /// Store row `key` Protected at `cause`, in memory only.
+    fn store_protected_as(app: &mut App, key: CheckoutKey, cause: UnavailableCause) {
         let index = app
             .repository_state
             .checkouts
@@ -25245,10 +25251,9 @@ mod tests {
             saved.observed_path,
             saved.observed_branch,
             saved.first_seen_order,
-            CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged),
+            CheckoutLifecycle::Protected(cause),
             saved.session,
         );
-        assert!(app.repository_state.validate_for_save().is_ok());
     }
 
     /// Close the live session row `key` runs, keeping the row.
@@ -25792,5 +25797,642 @@ mod tests {
         assert_eq!(up_to_parent, Some(SelId::Repository(repository)));
         assert_eq!(back, Some(SelId::PendingDefault(repository)));
         assert_eq!(to_main, Some(SelId::Checkout(main_key)));
+    }
+
+    /// What Enter on a default slot left behind, read right after it.
+    struct EnterOutcome {
+        message: String,
+        porcelain_unchanged: bool,
+        selected: Option<SelId>,
+        default_key: Option<CheckoutKey>,
+        default_runtime: Option<u64>,
+        main_runtime_before: Option<u64>,
+        main_runtime_after: Option<u64>,
+        retained_runtime: Option<u64>,
+    }
+
+    /// Press Enter on the primary use path of `repository`'s default slot:
+    /// the pending row when one is drawn, else the repository parent.
+    fn enter_on_default_slot(
+        app: &mut App,
+        clone: &Path,
+        repository: baude_core::repository::RepositoryKey,
+        retained: Option<CheckoutKey>,
+    ) -> EnterOutcome {
+        let main_key = row_at_path(app, clone).map(|row| row.key);
+        let main_runtime_before = main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let porcelain = baude_core::testing::worktree_porcelain(clone);
+        app.message = None;
+        if pending_row_of(app, repository).is_some() {
+            press_on_pending(app, repository, KeyCode::Enter);
+        } else {
+            press_on_repository(app, repository, KeyCode::Enter);
+        }
+        let default_key = app
+            .default_description(repository)
+            .filter(|description| {
+                description.state == baude_core::default_row::DefaultState::Checkout
+            })
+            .and_then(|description| description.checkout);
+        EnterOutcome {
+            message: last_message(app).map(str::to_owned).unwrap_or_default(),
+            porcelain_unchanged: baude_core::testing::worktree_porcelain(clone) == porcelain,
+            selected: app.selected_id,
+            default_key,
+            default_runtime: default_key.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+            main_runtime_before,
+            main_runtime_after: main_key.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+            retained_runtime: retained.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+        }
+    }
+
+    /// The assumption-delta invariant (review 24-05 cycle 2 MEDIUM): every
+    /// DefaultRow shape round-trips through Enter on its primary use path.
+    /// Checkout opens that checkout, NotCreated creates and opens, Held and
+    /// Unresolved, retained or not, set their reason and change no worktree,
+    /// Removed sets the removed message. No Enter starts or focuses the Main
+    /// row's runtime or a retained checkout's runtime.
+    #[test]
+    fn pending_default_every_variant_round_trips_through_enter() {
+        use baude_core::default_row::DefaultRow;
+        let shape = |app: &App, repository| app.default_row(repository).cloned();
+
+        // Checkout: the main checkout on the default, its session closed.
+        {
+            let fixture = admission_repo_cloned("variant-checkout");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            let key = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+            close_row_session(&mut app, key);
+            assert_eq!(shape(&app, repository), Some(DefaultRow::Checkout(key)));
+            press_on_checkout(&mut app, key, KeyCode::Enter);
+            let runtime = app.runtime_checkouts.get(&key).copied();
+            let selected = app.selected_id;
+            kill_all_and_reap(&mut app);
+            assert!(runtime.is_some(), "Checkout opens that checkout");
+            assert_eq!(selected, Some(SelId::Checkout(key)));
+        }
+
+        // NotCreated: creates and opens; the Main row is not focused.
+        {
+            let fixture = admission_repo_cloned("variant-not-created");
+            let (mut app, _root, clone, repository) = pending_default_app(&fixture);
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            let key = outcome.default_key.expect("NotCreated creates the default");
+            assert!(outcome.default_runtime.is_some(), "and opens it");
+            assert_eq!(outcome.selected, Some(SelId::Checkout(key)));
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Held, another workspace.
+        {
+            let fixture = admission_repo_cloned("variant-held-elsewhere");
+            let clone = fixture.path().to_path_buf();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let held = managed_root().join("smoke/repository-1/primary-1");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            git(
+                &clone,
+                &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+            );
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            tick_now(&mut app);
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held { .. })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+            assert_eq!(outcome.selected, Some(SelId::PendingDefault(repository)));
+        }
+
+        // Held, a worktree removed from baude.
+        {
+            let fixture = admission_repo_cloned("variant-held-removed");
+            let clone = fixture.path().to_path_buf();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root().join("wt-default");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            baude_core::suppression::suppress(
+                &baude_core::persist::config_dir(),
+                &wt.canonicalize().unwrap(),
+                &common_dir_of(&clone),
+                1,
+            )
+            .unwrap();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            tick_now(&mut app);
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held { .. })
+            ));
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(
+                outcome.message.contains("removed from baude"),
+                "{}",
+                outcome.message
+            );
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Held with a retained locked checkout, stored Protected.
+        {
+            let fixture = admission_repo_cloned("variant-held-retained");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, repository, retained) = locked_retained_default(&fixture);
+            store_protected(&mut app, retained);
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held {
+                    retained: Some(_),
+                    ..
+                })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(retained));
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.retained_runtime, None);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Unresolved with no default checkout.
+        {
+            let fixture = admission_repo_cloned("variant-unresolved");
+            let (mut app, _root, clone, repository) = pending_default_app(&fixture);
+            break_default_resolution(&clone);
+            tick_now(&mut app);
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Unresolved { .. })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Unresolved with a retained checkout, stored Protected.
+        {
+            let fixture = admission_repo_cloned("variant-unresolved-retained");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+            break_default_resolution(&clone);
+            tick_now(&mut app);
+            close_row_session(&mut app, retained);
+            store_protected(&mut app, retained);
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(retained));
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.retained_runtime, None);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+        }
+
+        // Removed: the baude-made default removed with D.
+        {
+            let fixture = admission_repo_cloned("variant-removed");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root, repository) = {
+                let (app, root, clone_path, repository) = pending_default_app(&fixture);
+                assert_eq!(clone_path, clone);
+                (app, root, repository)
+            };
+            let key = open_default_for_test(&mut app, repository);
+            let (modal_opened, _message, removed) =
+                remove_default_with_d(&mut app, &common_dir_of(&clone));
+            assert!(modal_opened && removed.is_some(), "D removed the default");
+            assert_eq!(primary_key_of(&app, &common_dir_of(&clone)), None);
+            tick_now(&mut app);
+            assert_eq!(shape(&app, repository), Some(DefaultRow::Removed));
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(key));
+            kill_all_and_reap(&mut app);
+            assert!(
+                outcome.message.contains("removed from baude"),
+                "{}",
+                outcome.message
+            );
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.default_key, None, "nothing was created");
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+        }
+    }
+
+    /// PIN-01: with the pending row shown, a switch of the main checkout back
+    /// to the default branch makes it the default row again on a tick, and
+    /// the pending row is gone with no worktree created.
+    #[test]
+    fn pending_default_disappears_when_the_main_checkout_returns() {
+        let fixture = admission_repo_cloned("pending-main-returns");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        assert!(pending_row_of(&app, repository).is_some());
+        git(&clone, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        tick_now(&mut app);
+        let pending = pending_row_of(&app, repository);
+        let main_row = row_at_path(&app, &clone).expect("the main-path row");
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, None, "the pending row is gone");
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(porcelain_after, porcelain, "no worktree was created");
+    }
+
+    /// T-24-19: a save that fails before replacement after Enter created the
+    /// default worktree removes it again with plain `git worktree remove`,
+    /// keeps the branch, rolls memory back, starts no session and publishes
+    /// nothing; with the failure cleared a second Enter creates it anew.
+    #[test]
+    fn pending_default_save_failure_removes_the_worktree_it_created() {
+        let fixture = admission_repo_cloned("pending-save-fails");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let state_before = app.repository_state.clone();
+        let runtimes_before = app.runtime_checkouts.len();
+        let default_before = app.default_row(repository).cloned();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let failed_message = last_message(&app).map(str::to_owned);
+        let porcelain_failed = baude_core::testing::worktree_porcelain(&clone);
+        let heads_failed = baude_core::testing::branch_heads(&clone);
+        let state_failed = app.repository_state.clone();
+        let runtimes_failed = app.runtime_checkouts.len();
+        let default_failed = app.default_row(repository).cloned();
+        let pending_failed = pending_row_of(&app, repository).is_some();
+        let dirty_failed = app.persistence_dirty;
+
+        app.atomic_failure_for_test = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let saved = key.map(|key| saved_row(&state_root, key));
+        let running = key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            porcelain_failed, porcelain,
+            "the created worktree is removed"
+        );
+        assert!(
+            heads_failed.contains("refs/heads/main "),
+            "the branch is kept: {heads_failed}"
+        );
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(runtimes_failed, runtimes_before, "no session started");
+        assert_eq!(default_failed, default_before, "nothing is published");
+        assert!(pending_failed, "the pending row is shown again");
+        assert!(!dirty_failed, "the file still matches memory");
+        assert!(
+            failed_message.is_some_and(|message| message.contains("not saved")),
+            "the failure is named"
+        );
+        let saved = saved.expect("the retry creates the default");
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(saved.managed_by_baude);
+        assert!(running.is_some(), "the retry opens it");
+    }
+
+    /// Review 24-05 HIGH: when the compensating `git worktree remove` is
+    /// refused too, because the new worktree holds an untracked file, the
+    /// row stays in memory so baude keeps owning the worktree, persistence
+    /// is dirty and no session starts.
+    #[test]
+    fn pending_default_compensation_failure_keeps_ownership() {
+        let fixture = admission_repo_cloned("pending-compensation-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let runtimes_before = app.runtime_checkouts.len();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        app.created_default_hook_for_test = Some(Box::new(|path: &Path| {
+            std::fs::write(path.join("untracked.txt"), b"keep me").unwrap();
+        }));
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        app.atomic_failure_for_test = None;
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let row = key.map(|key| checkout_row_by_key(&app, key).clone());
+        let dirty = app.persistence_dirty;
+        let runtimes_after = app.runtime_checkouts.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        let row = row.expect("the row stays in memory");
+        assert!(row.managed_by_baude);
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(runtimes_after, runtimes_before, "no session started");
+        let path = row.observed_path.to_path_buf();
+        assert!(
+            porcelain.contains(&format!("worktree {}", path.display())),
+            "the worktree is still listed: {porcelain}"
+        );
+    }
+
+    /// Review 24-05 HIGH: a save that fails after replacement keeps the
+    /// durable row and the worktree, marks persistence dirty, publishes the
+    /// entry and starts no session.
+    #[test]
+    fn pending_default_save_failure_after_replacement_keeps_the_row() {
+        let fixture = admission_repo_cloned("pending-save-after-replacement");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let runtimes_before = app.runtime_checkouts.len();
+        let attempts_before = app.save_attempts_for_test.get();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let attempts = app.save_attempts_for_test.get() - attempts_before;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        app.atomic_failure_for_test = None;
+        let key = primary_key_of(&app, &common_dir_of(&clone)).expect("the row is kept");
+        let saved = saved_row(&state_root, key);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        let dirty = app.persistence_dirty;
+        let default = app.default_row(repository).cloned();
+        let runtimes_after = app.runtime_checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(path.is_dir(), "the worktree exists");
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(key))
+        );
+        assert_eq!(runtimes_after, runtimes_before, "no session started");
+        assert_eq!(attempts, 1, "the one save, and no launch that saves again");
+        assert!(message.contains("may not be durable"), "{message}");
+    }
+
+    /// Review 24-05 cycle 2 HIGH: a save that fails before replacement after
+    /// an Enter that created nothing, because another actor's worktree on
+    /// main was adopted or the main checkout went back to main, rolls back
+    /// memory and the cache, starts no session and removes nothing of the
+    /// other actor's. With the failure cleared, Enter adopts it user-owned.
+    #[test]
+    fn pending_default_save_failure_after_adoption_rolls_back() {
+        // Another actor's worktree on main, made after the tick.
+        let fixture = admission_repo_cloned("pending-adopt-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let other = baude_core::testing::managed_worktree_dir("other-actor");
+        git(
+            &clone,
+            &["worktree", "add", "-q", other.to_str().unwrap(), "main"],
+        );
+        let state_before = app.repository_state.clone();
+        let default_before = app.default_row(repository).cloned();
+        let runtimes_before = app.runtime_checkouts.len();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let state_failed = app.repository_state.clone();
+        let default_failed = app.default_row(repository).cloned();
+        let runtimes_failed = app.runtime_checkouts.len();
+        let porcelain_failed = baude_core::testing::worktree_porcelain(&clone);
+        app.atomic_failure_for_test = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let adopted = row_at_path(&app, &other);
+        let adopted_runtime = adopted
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(default_failed, default_before, "the cache is unchanged");
+        assert_eq!(runtimes_failed, runtimes_before, "no session started");
+        assert!(
+            porcelain_failed.contains(&format!(
+                "worktree {}",
+                other.canonicalize().unwrap().display()
+            )),
+            "the other actor's worktree stays: {porcelain_failed}"
+        );
+        let adopted = adopted.expect("the retry adopts the worktree");
+        assert_eq!(adopted.role, CheckoutRole::PrimaryDefault);
+        assert!(!adopted.managed_by_baude, "another actor's worktree");
+        assert!(adopted_runtime.is_some(), "and opens it");
+
+        // The main checkout went back to main after the tick.
+        let fixture = admission_repo_cloned("pending-main-back-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        git(&clone, &["switch", "-q", "main"]);
+        let state_before = app.repository_state.clone();
+        let default_before = app.default_row(repository).cloned();
+        let runtimes_before = app.runtime_checkouts.clone();
+        let live_before = live_session(&app, main_key).branch.clone();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let state_failed = app.repository_state.clone();
+        let default_failed = app.default_row(repository).cloned();
+        let runtimes_failed = app.runtime_checkouts.clone();
+        let live_failed = live_session(&app, main_key).branch.clone();
+        let role_failed = checkout_row_by_key(&app, main_key).role;
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(role_failed, CheckoutRole::Main, "the role is unchanged");
+        assert_eq!(default_failed, default_before);
+        assert_eq!(runtimes_failed, runtimes_before);
+        assert_eq!(live_failed, live_before, "the live branch is rolled back");
+    }
+
+    /// Review 24-05 cycle 3 HIGH: the main checkout runs a session on
+    /// `feature`, a tick caches NotCreated, then the main checkout goes back
+    /// to main with no tick. Enter adopts it as the default without creating
+    /// anything, and both the live session and the state file read main.
+    #[test]
+    fn pending_default_enter_after_the_main_checkout_returned_saves_the_live_branch() {
+        let fixture = admission_repo_cloned("pending-main-back-saves");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        assert_eq!(
+            live_session(&app, main_key).branch.as_deref(),
+            Some("feature")
+        );
+        git(&clone, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let live = live_session(&app, main_key).branch.clone();
+        let saved = saved_row(&state_root, main_key);
+        let default = app.default_row(repository).cloned();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(live.as_deref(), Some("main"));
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(saved.session.branch.as_deref(), Some("main"));
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(main_key))
+        );
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+    }
+
+    /// Review 24-05 HIGH, T-24-40: with persistence dirty, or an activation
+    /// pending, Enter on the pending row and on a selectable parent each
+    /// show the persistence refusal and run no Git command that writes.
+    #[test]
+    fn pending_default_enter_is_refused_while_persistence_is_dirty() {
+        let fixture = admission_repo_cloned("pending-refused-dirty");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        let attempt = |app: &mut App, parent: bool| {
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            let heads = baude_core::testing::branch_heads(&clone);
+            let rows = app.repository_state.checkouts.len();
+            app.message = None;
+            if parent {
+                press_on_repository(app, repository, KeyCode::Enter);
+            } else {
+                press_on_pending(app, repository, KeyCode::Enter);
+            }
+            (
+                last_message(app).map(str::to_owned),
+                baude_core::testing::worktree_porcelain(&clone) == porcelain,
+                baude_core::testing::branch_heads(&clone) == heads,
+                app.repository_state.checkouts.len() == rows,
+            )
+        };
+        app.persistence_dirty = true;
+        let dirty_pending = attempt(&mut app, false);
+        let dirty_parent = attempt(&mut app, true);
+        app.persistence_dirty = false;
+        store_protected_as(
+            &mut app,
+            main_key,
+            UnavailableCause::PendingActivation {
+                branch: "feature".into(),
+                created_branch: None,
+                preexisting_branch_owner: None,
+            },
+        );
+        assert!(app.repository_state.has_pending_activation());
+        let activation_pending = attempt(&mut app, false);
+        let activation_parent = attempt(&mut app, true);
+        kill_all_and_reap(&mut app);
+
+        for (message, porcelain, heads, rows) in [
+            dirty_pending,
+            dirty_parent,
+            activation_pending,
+            activation_parent,
+        ] {
+            assert_eq!(message.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
+            assert!(porcelain && heads && rows, "nothing changed");
+        }
+    }
+
+    /// Review 24-08 MEDIUM: on one topology, after a main-checkout switch
+    /// with a tick, Enter on the pending row, and a switch inside the new
+    /// worktree with a tick, the App's description matches, in state, path
+    /// and branch, `describe_default` over a daemon-shaped state, one Main
+    /// row at the main path, transitioned with the same gathered facts.
+    #[test]
+    fn pending_default_matches_the_daemon_shaped_description() {
+        use baude_core::default_row::{self, DefaultDescription};
+        let fixture = admission_repo_cloned("pending-daemon-shape");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let common = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common).expect("repository");
+        let mut daemon = app.repository_state.clone();
+        daemon.checkouts.retain(|row| {
+            row.observed_path == PersistedPath::from_path(&clone.canonicalize().unwrap())
+        });
+        for row in &mut daemon.checkouts {
+            row.role = CheckoutRole::Main;
+        }
+        let main = clone.canonicalize().unwrap();
+        let daemon_describe = |daemon: &mut RepositoryState| {
+            let facts = default_row::gather_default_facts(&main, &common).expect("facts");
+            let outcome = default_row::apply_default_transition(daemon, repository, &facts)
+                .expect("the daemon-shaped transition");
+            default_row::describe_default(daemon, repository, Some(&outcome.default_row))
+        };
+        let key = |description: Option<DefaultDescription>| {
+            description.map(|description| {
+                (
+                    description.state,
+                    description
+                        .path
+                        .map(|path| path.canonicalize().unwrap_or(path)),
+                    description.branch,
+                )
+            })
+        };
+        let mut steps = Vec::new();
+
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        tick_now(&mut app);
+        steps.push((
+            "main checkout switched",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let created = primary_key_of(&app, &common).expect("Enter created the default");
+        let created_path = checkout_row_by_key(&app, created)
+            .observed_path
+            .to_path_buf();
+        steps.push((
+            "Enter on the pending row",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+
+        git(&created_path, &["switch", "-q", "-c", "other"]);
+        tick_now(&mut app);
+        steps.push((
+            "switch inside the new worktree",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+        kill_all_and_reap(&mut app);
+
+        for (step, tui, daemon) in steps {
+            assert!(tui.is_some(), "{step}: the App describes its default");
+            assert_eq!(tui, daemon, "{step}");
+        }
     }
 }
