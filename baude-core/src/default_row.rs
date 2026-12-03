@@ -428,19 +428,144 @@ pub fn plan_default_transition(
         }
     });
 
-    let slot = match git::find_default_holder(&facts.snapshot, default, &facts.scope) {
-        // Case A (PIN-01): the main checkout is on the default branch.
-        DefaultHolder::Main(record) => match row_at(&rows, &record.path) {
-            Some(row) => Slot::Fill(row.key),
-            None => Slot::Adopt(record),
+    let inventory: Vec<PersistedPath> = facts
+        .snapshot
+        .worktrees
+        .iter()
+        .map(|record| PersistedPath::from_path(&record.path))
+        .collect();
+    let held = |reason: HeldReason, retained: Option<CheckoutKey>| Slot::Empty {
+        row: DefaultRow::Held {
+            branch: default.local_branch.clone(),
+            reason,
+            retained,
         },
-        // Case C (PIN-02): nothing usable holds the default branch.
-        _ => Slot::Empty {
-            row: DefaultRow::NotCreated {
+        retained,
+    };
+    // A holder at a path the shared store records was removed from baude by
+    // this client or the other one: never promoted, adopted or retained.
+    let removed_from_baude = |path: &Path| Slot::Empty {
+        row: if facts.is_removed_primary(path) {
+            DefaultRow::Removed
+        } else {
+            DefaultRow::Held {
                 branch: default.local_branch.clone(),
-            },
-            retained: None,
+                reason: HeldReason::RemovedFromBaude {
+                    path: path.to_path_buf(),
+                },
+                retained: None,
+            }
         },
+        retained: None,
+    };
+    // A holder Git cannot use: a PrimaryDefault row already at its path is
+    // retained with no field written, so its own reconcile keeps its
+    // recovery state, but it is never a usable Checkout. Any other row there
+    // is not promoted and an unrowed holder is not adopted.
+    let unusable = |path: &Path, reason: HeldReason| {
+        let retained = row_at(&rows, path)
+            .filter(|row| row.role == CheckoutRole::PrimaryDefault)
+            .map(|row| row.key);
+        held(reason, retained)
+    };
+    // A usable holder: the row at its path fills the slot, else it is adopted.
+    let fill = |record: WorktreeRecord| match row_at(&rows, &record.path) {
+        Some(row) => Slot::Fill(row.key),
+        None => Slot::Adopt(record),
+    };
+
+    // Order of the arms (review 24-01 cycle 3): suppression first, then
+    // verified usability, then retention. A suppressed path is never
+    // retained, and nothing is usable until verified.
+    let slot = match git::find_default_holder(&facts.snapshot, default, &facts.scope) {
+        DefaultHolder::Main(record) if facts.is_suppressed(&record.path) => {
+            removed_from_baude(&record.path)
+        }
+        // Case A (PIN-01): the main checkout is on the default branch. Gather
+        // already proved discovery at the main worktree matches the saved
+        // repository row, so it needs no further check.
+        DefaultHolder::Main(record) => fill(record),
+        DefaultHolder::Linked(record) | DefaultHolder::Unusable { record, .. }
+            if facts.is_suppressed(&record.path) =>
+        {
+            removed_from_baude(&record.path)
+        }
+        // Case B1 (PIN-02 reuse): a linked worktree of this workspace, usable
+        // only on a verified reconcile of that very path.
+        DefaultHolder::Linked(record) => {
+            let check = facts
+                .holder_check
+                .as_ref()
+                .filter(|(path, _)| path == &record.path)
+                .map(|(_, result)| result);
+            let path = record.path.clone();
+            match check {
+                Some(Ok(())) => fill(record),
+                Some(Err(ReconciliationUnavailable::LockedOrPrunable)) => {
+                    let locked = record.locked;
+                    unusable(
+                        &path,
+                        HeldReason::Unusable {
+                            path: path.clone(),
+                            locked,
+                        },
+                    )
+                }
+                Some(Err(ReconciliationUnavailable::Missing { .. })) => unusable(
+                    &path,
+                    HeldReason::Unusable {
+                        path: path.clone(),
+                        locked: false,
+                    },
+                ),
+                // Any other refusal, or facts built without a check.
+                Some(Err(_)) | None => {
+                    unusable(&path, HeldReason::Unverified { path: path.clone() })
+                }
+            }
+        }
+        DefaultHolder::Unusable { record, locked } => unusable(
+            &record.path,
+            HeldReason::Unusable {
+                path: record.path.clone(),
+                locked,
+            },
+        ),
+        // Case B2 (PIN-04): another workspace's managed worktree (#149).
+        DefaultHolder::Held(held_branch) => held(HeldReason::OtherWorkspace(held_branch), None),
+        DefaultHolder::Vacant => {
+            // Case G: a PrimaryDefault row whose worktree Git no longer lists
+            // is kept, as unusable, only while nothing holds the default,
+            // its path is not suppressed and its recorded branch is the
+            // resolved default. Otherwise it is demoted below.
+            let missing = rows.iter().find(|row| {
+                row.role == CheckoutRole::PrimaryDefault
+                    && !inventory.contains(&row.observed_path)
+                    && !facts.is_suppressed(&row.observed_path.to_path_buf())
+                    && row.observed_branch.as_deref() == Some(default.local_ref.as_str())
+            });
+            match missing {
+                Some(row) => held(
+                    HeldReason::Unusable {
+                        path: row.observed_path.to_path_buf(),
+                        locked: false,
+                    },
+                    Some(row.key),
+                ),
+                // Case C' : the user removed the default checkout.
+                None if facts.removed_primary.is_some() => Slot::Empty {
+                    row: DefaultRow::Removed,
+                    retained: None,
+                },
+                // Case C (PIN-02): nothing holds the default; not created.
+                None => Slot::Empty {
+                    row: DefaultRow::NotCreated {
+                        branch: default.local_branch.clone(),
+                    },
+                    retained: None,
+                },
+            }
+        }
     };
     let (filled, retained) = match &slot {
         Slot::Fill(key) => (Some(*key), None),
@@ -452,13 +577,26 @@ pub fn plan_default_transition(
     let mut reobserve = Vec::new();
     for row in &rows {
         let at_main = row.observed_path == main_path;
+        let demoted = row.role == CheckoutRole::PrimaryDefault && Some(row.key) != retained;
         let role = if Some(row.key) == filled {
             CheckoutRole::PrimaryDefault
-        } else if row.role == CheckoutRole::PrimaryDefault && Some(row.key) != retained && at_main {
-            // The main checkout left the default branch: its row stays on
-            // its key as the main row and follows Git.
+        } else if demoted && at_main {
+            // The main checkout is not the default: its row stays on its key
+            // as the main row and follows Git.
             CheckoutRole::Main
+        } else if demoted
+            && (facts.is_suppressed(&row.observed_path.to_path_buf())
+                || !inventory.contains(&row.observed_path))
+        {
+            // Removed from baude by either client, or gone from Git's
+            // inventory while something else decides the default: an
+            // ordinary branch row on its recorded branch, its ownership and
+            // lifecycle kept, so its own reconcile protects it.
+            CheckoutRole::ManagedBranch
         } else {
+            // A PrimaryDefault at a linked path Git still lists but off the
+            // default branch is demoted by plan 24-02's arm; until then it
+            // is left unchanged.
             row.role
         };
         if role != row.role {
@@ -657,11 +795,73 @@ pub fn describe_default(
     repository: RepositoryKey,
     cached: Option<&DefaultRow>,
 ) -> Option<DefaultDescription> {
-    let _ = (state, repository, cached);
-    None
+    let primary = || {
+        state.checkouts.iter().find(|checkout| {
+            checkout.repository_key == repository && checkout.role == CheckoutRole::PrimaryDefault
+        })
+    };
+    let description = match cached {
+        None => checkout_description(primary()?),
+        Some(DefaultRow::Checkout(key)) => checkout_description(
+            row_of(state, *key).filter(|row| row.repository_key == repository)?,
+        ),
+        Some(DefaultRow::NotCreated { branch }) => DefaultDescription {
+            state: DefaultState::NotCreated,
+            checkout: None,
+            path: None,
+            branch: Some(branch.clone()),
+            reason: None,
+        },
+        Some(DefaultRow::Held {
+            branch,
+            reason,
+            retained,
+        }) => DefaultDescription {
+            state: DefaultState::Held,
+            checkout: *retained,
+            path: retained
+                .and_then(|key| row_of(state, key))
+                .map(|row| row.observed_path.to_path_buf()),
+            // The resolved default, never the retained row's saved branch.
+            branch: Some(branch.clone()),
+            reason: Some(reason.to_string()),
+        },
+        Some(DefaultRow::Unresolved { reason }) => {
+            let retained = primary();
+            DefaultDescription {
+                state: DefaultState::Unresolved,
+                checkout: retained.map(|row| row.key),
+                path: retained.map(|row| row.observed_path.to_path_buf()),
+                // No branch is guessed while the default cannot be resolved.
+                branch: None,
+                reason: Some(reason.clone()),
+            }
+        }
+        Some(DefaultRow::Removed) => DefaultDescription {
+            state: DefaultState::Removed,
+            checkout: None,
+            path: None,
+            branch: None,
+            reason: None,
+        },
+    };
+    Some(description)
 }
 
-#[allow(dead_code)]
+/// A usable default checkout: its key, its path and its short branch.
+fn checkout_description(row: &SavedCheckout) -> DefaultDescription {
+    DefaultDescription {
+        state: DefaultState::Checkout,
+        checkout: Some(row.key),
+        path: Some(row.observed_path.to_path_buf()),
+        branch: row
+            .observed_branch
+            .as_deref()
+            .map(|branch| short_branch(branch).to_owned()),
+        reason: None,
+    }
+}
+
 fn row_of(state: &RepositoryState, key: CheckoutKey) -> Option<&SavedCheckout> {
     state.checkouts.iter().find(|checkout| checkout.key == key)
 }
