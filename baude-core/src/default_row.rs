@@ -671,6 +671,14 @@ fn folder_name(path: &Path) -> String {
 ///
 /// Only the role, the observed branch and the retained session branch of
 /// existing rows are written; a lifecycle and an owned runtime never are.
+///
+/// Concurrency (PIN-05): the same facts give the same roles. A second apply
+/// over the same facts changes nothing and adopts nothing, so a crash
+/// between apply and save recomputes the same result on the next run, and
+/// when the TUI and the daemon both see one switch, whichever acts second
+/// finds the first one's result already in Git and in its own rows. There
+/// is no new locking: callers hold the repository reservation for the
+/// apply and skip a busy repository until the next tick or poll.
 pub fn apply_default_transition(
     state: &mut RepositoryState,
     repository: RepositoryKey,
@@ -773,7 +781,25 @@ pub enum DefaultState {
     Removed,
 }
 
-/// The one value every surface projects for a repository's default row.
+/// The one value every surface projects for a repository's default row
+/// (PIN-05): the TUI renders it (plan 24-05), the daemon serializes it for
+/// `GET /rows` (plan 24-06) and the PWA reads that (plan 24-07).
+///
+/// The render rule every surface follows:
+///
+/// - A pending default line is drawn only when the description names no
+///   checkout and its state is `NotCreated`, `Held` or `Unresolved`. A
+///   `Checkout` or `Removed` description draws none.
+/// - The description is the sole authority for the `default` label: a
+///   surface labels exactly the checkout it names, or the pending line when
+///   one is drawn, and labels no other row `default` whatever its role, so
+///   two default labels can never appear.
+/// - The named checkout shows the description's `branch`, nothing when that
+///   is `None`, in place of its own saved branch, and the description's
+///   `reason` when one is present.
+///
+/// So every surface shows exactly one default label, with the same branch
+/// and reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultDescription {
     pub state: DefaultState,
@@ -790,6 +816,21 @@ fn short_branch(branch: &str) -> &str {
 }
 
 /// Describe `repository`'s default row for every surface.
+///
+/// `cached` is the [`DefaultRow`] the last transition returned. With none,
+/// the description derives from roles: the `PrimaryDefault` row when one
+/// exists, otherwise `None`; a `Main` row is never the default.
+///
+/// - `Checkout`: that row's key, path and short observed branch, which the
+///   transition has just re-observed to the resolved default, `None` when
+///   detached.
+/// - `NotCreated`: the default branch only.
+/// - `Held`: the resolved branch and the reason, plus the retained checkout
+///   and its path when one is kept. The branch never comes from that row,
+///   whose saved branch can be stale.
+/// - `Unresolved`: the reason, plus the `PrimaryDefault` row as checkout and
+///   path when one exists, and no branch, so none is guessed.
+/// - `Removed`: nothing else.
 pub fn describe_default(
     state: &RepositoryState,
     repository: RepositoryKey,
