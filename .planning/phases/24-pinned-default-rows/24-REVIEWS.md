@@ -465,3 +465,222 @@ Every cycle 2 concern was checked against the source at `e13b8bd` before a dispo
 Counts: 18 addressed, 0 rejected.
 
 **For the user.** Two choices go slightly beyond the reviewer's wording and are worth a look. C2-2: a path either client removed now keeps the default off a row the other client still has, so removing the default on the phone also takes the default label off that row in the TUI until the folder is opened again. C2-12: telling a new clone at the very same path apart from the old repository needs a persisted identity, which is Phase 25 schema territory; the plans document it as a residual rather than adding a field.
+
+---
+
+# Cycle 3 Review (plans at f82b1bc)
+
+Reviewed 2026-12-03T00:08:12Z by codex (`gpt-6.2-sol (reasoning=high)`, model source: banner). All 8 plans covered.
+
+## Codex Review (cycle 3)
+
+## 24-01
+
+**Summary.** The shared decision and projection are a sound foundation. The revision fixes what a retained unusable checkout says, but it still needs to prove that a linked checkout is usable before advertising it as the default, and to define when suppression takes precedence.
+
+**Strengths**
+
+- Applying role changes together on a clone matches the actual validator. It permits multiple rows at one path within a repository, but rejects duplicate `Main` or `PrimaryDefault` roles and invalid lifecycle/runtime pairings. `baude-core/src/repository.rs:1003–1028`, `baude-core/src/repository.rs:754–773`
+- C2-1’s core fix landed. Tasks 2 and 3 return `Held` with the resolved branch and reason for a retained locked, prunable, or missing default. This matches the order in which Git reconciliation checks usability and branch, and avoids treating the daemon checkout’s saved branch as authoritative. The remaining rendering conflict is in 24-07. `baude-core/src/git.rs:741–774`, `bauded/src/manager.rs:2141–2150`
+
+**Concerns**
+
+- **C3-01 · HIGH · NEW.** A linked holder can still be promoted or adopted as an available `Checkout` on inventory evidence alone. The inventory reads and canonicalizes paths but does not establish that the folder at a listed path still belongs to that repository. Only `reconcile_checkout` verifies the selected folder’s common directory and path. The new recheck covers already-protected rows, not an unrowed or previously healthy holder, so the plan can label a checkout usable even though reopening it will refuse. `baude-core/src/git.rs:331–350`, `baude-core/src/git.rs:736–765`
+- **C3-02 · MEDIUM · REPEAT C2-2.** Suppression now wins for ordinary `Main` and `Linked` holders, including one this client already has. But the `Unusable` arm can still retain a suppressed locked row, and Case G can retain a missing row when the other client deleted it and wrote `suppress_primary`. The plan reads path suppression only for inventory entries. The retained-row client can therefore report `Held` while the removing client reports `Removed`. `.planning/phases/24-pinned-default-rows/24-01-PLAN.md:254–258`, `baude-core/src/suppression.rs:84–88`, `baude-core/src/suppression.rs:125–136`, `baude-core/src/removal.rs:928–934`
+
+**Suggestions**
+
+- Gather verified membership for the prospective linked holder before making it usable. Keep that I/O outside the pure planner.
+- Define suppression precedence before retention. Add paired-state tests for a suppressed locked holder and an owned default removed by one client while the other still retains its row.
+
+**Risk assessment.** **HIGH.** All surfaces can agree on an unusable holder, or disagree after a removal, because both decisions originate here.
+
+## 24-02
+
+**Summary.** The lifecycle split is well designed. A transition changes roles and observations, while only verified reconciliation lifts protection. The remaining issue is when the daemon commits those two steps.
+
+**Strengths**
+
+- C2-3’s core correction landed. The inverted tests now require protection to survive the transition and lift only after a fresh reconcile. That preserves the source’s existing recovery boundary and avoids creating an invalid protection beside a live runtime. `baude-core/src/lifecycle.rs:549–556`, `baude-core/src/lifecycle.rs:596–631`, `baude-core/src/repository.rs:754–773`
+- Notice eligibility compares the worktree’s observed branch with its own prior observation, not with the newly resolved default. That distinguishes an actual switch from a default change that leaves the checkout untouched. `baude-core/src/git.rs:767–774`, `bauded/src/api.rs:490–498`
+
+**Concerns**
+
+- **REPEAT C2-3, counted under C3-10 in 24-06.** The recheck only selects rows named in the current transition outcome. If a caller durably demotes a linked row before saving its protection lift, the next scan need not select that row again. A later periodic pass is therefore not a substitute for committing demotion and verified recovery together. `.planning/phases/24-pinned-default-rows/24-02-PLAN.md:216`, `baude-core/src/lifecycle.rs:606–610`
+
+**Suggestions**
+
+- Document that the automatic caller must stage role changes, verify the affected rows, and commit once. If a caller deliberately uses separate commits, require an explicit pending-recheck record and a retry test.
+
+**Risk assessment.** **MEDIUM.** The core primitives preserve the right safeguards, but depend on the caller’s commit ordering.
+
+## 24-03
+
+**Summary.** The resolver and compensation changes are well specified. The execution blocker is the placement of the full Linux gate before the plans that update tests for the new binding.
+
+**Strengths**
+
+- C2-4 landed under the recorded ruling. The TUI add and refresh plans now resolve the row offline after recording, and the daemon invalidates its cache and resolves offline on the next pass. The existing online paths show exactly where the answer is recorded and where it was previously consumed. An explicit refresh changing the default is intended. `baude/src/app.rs:7161–7175`, `baude/src/app.rs:7395–7405`, `bauded/src/api.rs:490–498`
+- C2-5 landed. Both cleanup layers return a typed error naming the leftover path. That is necessary because compensation can fail in the removal command or in the subsequent check that the path is gone. `baude-core/src/git.rs:2837–2873`, `baude-core/src/git.rs:5314–5345`
+
+**Concerns**
+
+- **C3-03 · HIGH · NEW.** Task 2 requires a green full Linux gate in wave 3. That gate runs nextest for the whole workspace. At that point 24-02 has stopped `PrimaryDefault` from following drift, but 24-04 has yet to wire the transition or invert the TUI tests. For example, the existing refresh test requires the switched row to remain `PrimaryDefault` on `feature`. Wave 3 cannot satisfy that gate as written. `.planning/phases/24-pinned-default-rows/24-03-PLAN.md:200–213`, `scripts/gate.sh:168–177`, `baude/src/app.rs:15318–15359`
+
+**Suggestions**
+
+- Run the targeted fingerprint tests in the Linux image in wave 3. Keep the full workspace Linux gate in 24-08, after the TUI and daemon changes land.
+
+**Risk assessment.** **HIGH for execution order.** The implementation can be correct for wave 3 and still fail its required gate.
+
+## 24-04
+
+**Summary.** The real-frame test, pre-admission baseline, and round-robin polling are useful improvements. Restore and confirmation still need explicit transaction rules for cases the single-row and successful-save fixtures do not cover.
+
+**Strengths**
+
+- The redraw tracer exercises the real render gate. `step_with` calls `tick` and draws only when `dirty` is set, so a hierarchy-only assertion would not prove that a quiet switch becomes visible. `baude/src/main.rs:801–813`
+- The admission half of C2-6 landed. The baseline is the existing clone from before `ensure_repository_row`, which is the right boundary because that helper allocates keys and inserts the parent. `baude/src/app.rs:2724–2734`, `baude/src/app.rs:2768–2772`
+
+**Concerns**
+
+- **C3-04 · HIGH · REPEAT C2-6.** The publication rule still says to publish when a transition leaves state unchanged, even during deferred restore. With two active rows in one repository, the first reopen can queue a changed default and the second can recompute a no-op against that already-staged state, then publish it before the write. Clearing the queue on failure also does not undo staged roles that role-based fallback can read. The source loops over active rows, also admits the launch directory, and on an unisolated save failure stops gated children without restoring the old repository state. `.planning/phases/24-pinned-default-rows/24-04-PLAN.md:158–161`, `baude/src/app.rs:1767–1783`, `baude/src/app.rs:1814–1848`, `baude/src/app.rs:1860–1901`
+- **C3-05 · HIGH · REPEAT C2-7.** Confirm-time reconciliation landed for both clients, but the plans do not distinguish a readable transition whose save failed before replacement from a gather refusal that allows cleanup. If confirmation falls through after that rollback, the row again looks like `PrimaryDefault` and removal can write the very `suppress_primary` entry this fix was meant to prevent. The existing preview comparison cannot detect that role difference. `.planning/phases/24-pinned-default-rows/24-04-PLAN.md:266`, `.planning/phases/24-pinned-default-rows/24-06-PLAN.md:218`, `baude/src/app.rs:4841–4854`, `bauded/src/manager.rs:1561–1571`, `baude-core/src/removal.rs:928–934`
+- **C3-06 · MEDIUM · REPEAT C2-8.** The 30-second threshold is now correctly described as eligibility, but the revised “worst-case age” still treats one check as exactly `META_POLL_MS`. Busy repositories can miss turns, Git runs synchronously on the TUI loop, and the daemon sleeps after its work rather than starting each pass at a fixed interval. `baude/src/main.rs:801–813`, `baude/src/app.rs:5653–5657`, `bauded/src/main.rs:246–272`
+- **C3-07 · LOW · NEW.** Task 3 requires 25 `default_row_` tests. The three behavior blocks specify 24 distinct matching tests, and the existing follow test is renamed to `admit_repository_…`, which does not match. `.planning/phases/24-pinned-default-rows/24-04-PLAN.md:271–274`, `baude/src/app.rs:13260`
+
+**Suggestions**
+
+- Keep a restore-local memo separate from the published cache, including for no-op outcomes. Test two active rows in one repository, a pre-replacement failure, and the existing isolated retry.
+- Make confirm-time persistence failure an explicit refusal in both clients. Test a switched worktree with a one-shot save failure and assert that nothing is deleted or suppressed.
+- State the scheduling estimate in completed checks or passes, conditional on the repository becoming runnable. Fix the test floor or add the missing case.
+
+**Risk assessment.** **HIGH.** The nominal paths work on paper, but the failure paths can publish uncommitted state or suppress the wrong default.
+
+## 24-05
+
+**Summary.** The pending-row interaction and rollback cases are substantially clearer. The Enter path needs to carry the transition result through the save, and parent dispatch needs to be verified through the actual key handler.
+
+**Strengths**
+
+- C2-9 landed. Protecting the Main row makes the parent selectable without moving the folder that Enter must discover. C2-10 also landed. The save plan now restores memory and cache for adoption and main-return outcomes and compensates only a worktree this Enter created. `baude/src/hierarchy.rs:213–235`, `baude-core/src/git.rs:556–564`, `baude-core/src/git.rs:2767–2782`, `baude/src/app.rs:3030`
+
+**Concerns**
+
+- **C3-08 · HIGH · NEW.** `OpenedDefault` exposes only the checkout key and optional created path, but 24-05 then calls a recheck that requires `DefaultOutcome`. The plan captures live branches for rollback without saying how it updates them on success. When a running Main checkout returns to the default between the tick and Enter, the save can overwrite the newly observed retained session branch with the stale live branch. `.planning/phases/24-pinned-default-rows/24-03-PLAN.md:118–120`, `.planning/phases/24-pinned-default-rows/24-05-PLAN.md:139–140`, `baude/src/app.rs:2279–2295`
+- **C3-09 · MEDIUM · REPEAT C2-11.** The state-first dispatch landed inside `open_local_target`, but an unavailable repository parent is mapped to `ActionKind::Unavailable` and can be refused by `sidebar_action` before that function runs. Also, the planned protected fixture has no live runtime, so it cannot establish the claimed runtime-focus mutation by itself. `baude/src/hierarchy.rs:94–101`, `baude/src/hierarchy.rs:575–580`, `baude/src/app.rs:404–414`, `baude/src/app.rs:6214–6231`, `baude-core/src/repository.rs:754–773`
+
+**Suggestions**
+
+- Return the outcome from core and use its reobservations and affected keys before saving. Add a successful main-return test with a live session and read the saved branch back from disk.
+- Specify parent behavior at the key-routing boundary. Test an unavailable parent through the real Enter dispatch and test the live-runtime guard separately.
+
+**Risk assessment.** **HIGH.** Creation and rollback are covered, but the successful reuse path can persist stale metadata and some parent actions may never reach the proposed dispatch.
+
+## 24-06
+
+**Summary.** Reserving before Git gathering and keeping `/rows` read-only are good choices. The daemon’s current task instructions split what should be one transition into two observable commits.
+
+**Strengths**
+
+- C2-12’s identity check now compares discovery with the saved paths, not one saved value with itself. This matches the existing reconciliation boundary. A new clone at the exact same path remains the documented residual of path-based durable identity. `baude-core/src/git.rs:596–608`, `baude-core/src/git.rs:746–762`, `bauded/src/api.rs:467–494`
+- C2-14 landed. The paused-removal test requires exactly `Removed` for its still-primary, unsuppressed holder after removal, and uses `POST /removals/preview`. The route and the primary suppression write both match the source. `bauded/src/api.rs:54–55`, `bauded/src/api.rs:184–195`, `baude-core/src/removal.rs:928–934`
+
+**Concerns**
+
+- **C3-10 · HIGH · REPEAT C2-3 and C2-13.** Task 1 saves and publishes in `apply_default_facts`, unlocks for verification, then relocks and saves protection changes separately. `/rows` reads live manager state, and each save serializes the entire workspace. Readers and SSE can see a demoted row before recovery finishes. If the second save fails, the committed demotion can prevent the next pass from selecting that linked row for verification again. The first-save rollback rule landed, but its regression test uses a main switch, which cannot show whether a real PIN-03 event leaked. `.planning/phases/24-pinned-default-rows/24-06-PLAN.md:156–160`, `bauded/src/manager.rs:1342–1356`, `bauded/src/manager.rs:1413–1420`, `bauded/src/manager.rs:2110–2117`
+
+**Suggestions**
+
+- Stage the transition without updating the live manager. Release the lock for verification under the repository reservation, then apply the verified changes to the latest manager state under lock. Save and publish once so writes to unrelated repositories are preserved.
+- Pause a poll during verification and read `/rows`. Inject a pre-replacement failure on a linked demotion that would emit an event, then assert the old rows and no event until the successful retry.
+
+**Risk assessment.** **HIGH.** The proposed ordering can announce a completed move while the row remains protected.
+
+## 24-07
+
+**Summary.** The description now drives the named checkout’s default branch and reason, and the event handler is designed to fetch fresh rows. One contradictory render instruction remains.
+
+**Strengths**
+
+- C2-15 landed. The plan separately handles the plain row, which currently uses `row.branch`, and the live card, which uses `/sessions`. The default tag gets the description’s branch in both cases and the row gets its reason. `bauded/web/removal-controller.js:473–481`, `bauded/web/removal-controller.js:529–534`, `bauded/web/app.js:722–746`
+- C2-16 landed. The pending-line-dependent test now belongs to Task 2, where `defaultLine` is implemented. The event reload also uses `refetchRows`, which waits for an older request before fetching again. `bauded/web/removal-controller.js:135–158`, `bauded/web/removal-controller.js:546–561`
+
+**Concerns**
+
+- **C3-11 · MEDIUM · REPEAT C2-1.** The interface still says every `held` state gets a pending line, while Task 1 labels the retained checkout and Task 2 implements the pending line. The retained-Held Task 1 test runs before that renderer exists, so it can pass even if Task 2 adds a second `default` label. The render loop is where the two paths meet. `.planning/phases/24-pinned-default-rows/24-07-PLAN.md:81`, `.planning/phases/24-pinned-default-rows/24-07-PLAN.md:120`, `.planning/phases/24-pinned-default-rows/24-07-PLAN.md:164`, `bauded/web/removal-controller.js:546–561`
+
+**Suggestions**
+
+- Use one predicate in the 24-05 and 24-07 interface text: pending only for NotCreated, Held, or Unresolved **with no named checkout**. In Task 2, assert exactly one default label, the resolved branch, and the reason for a retained Held payload.
+
+**Risk assessment.** **MEDIUM.** A payload the daemon is planned to produce can still render differently on the phone and in the TUI.
+
+## 24-08
+
+**Summary.** The revised documentation scope and human check are credible. The plan now distinguishes automated cross-shape comparisons from live three-surface verification, and the negative toast check requires evidence of adoption.
+
+**Strengths**
+
+- C2-17 landed. Task 1 names both daemon-admission passages, the eager-creation passage, and the remote-order and detached copy. Those are the stale statements in the current README. `README.md:365–383`, `README.md:403–405`, `README.md:558–562`, `README.md:1098–1101`
+- C2-18 landed. Step 3 requires `/rows` to name the TUI-created worktree before it is switched and records the daemon’s demotion afterward. This matters because SSE has no replay and the foreground phone refresh runs every three seconds. `bauded/src/api.rs:1052–1076`, `bauded/web/app.js:930–935`
+
+**Concerns**
+
+- **C3-12 · LOW · NEW.** Task 1’s shorthand says opening the repository again shows NotCreated after a deleted default. The existing paragraph makes that conditional on first removing the **repository row**, which clears child suppression. Reopening a sibling or the main checkout alone does not clear the deleted worktree’s exact-key entry. Preserve that prerequisite explicitly. `.planning/phases/24-pinned-default-rows/24-08-PLAN.md:108`, `README.md:630–637`, `baude-core/src/suppression.rs:91–120`, `baude-core/src/removal.rs:896`
+
+**Suggestions**
+
+- State both recovery routes plainly. Either remove the repository row and re-add it, or restore and explicitly admit the exact removed checkout path. In the live check, wait for the observed demotion before recording a negative notice result.
+
+**Risk assessment.** **LOW for this plan.** The remaining documentation issue is narrow. The final gates and live check still depend on the implementation plans being executable.
+
+## Cycle‑3 verdict
+
+**Not ready to execute as written.** There are **6 HIGH, 4 MEDIUM, and 2 LOW** findings across all eight plans. The immediate blockers are holder verification, the wave-3 full gate, and the save boundaries for restore, confirmation, Enter, and daemon polling.
+
+| Cycle-2 disposition | Cycle-3 judgment |
+|---|---|
+| C2-1 | **Partial.** Core, TUI, and API description changes landed. The PWA pending-line contract still conflicts for retained Held. |
+| C2-2 | **Partial.** Ordinary suppressed holders are covered. Locked and missing retained rows still need explicit precedence. |
+| C2-3 | **Partial.** The core recheck and TUI wiring landed. The daemon can publish before the recheck commits. |
+| C2-4 | **Closed per ruling.** Both clients are directed to resolve offline over the same recorded refs. Refresh-driven default changes are intended. |
+| C2-5 | **Closed.** Both compensation layers report an uncompensated path. |
+| C2-6 | **Partial.** The admission baseline is correct. Deferred restore can still publish a no-op based on staged state. |
+| C2-7 | **Partial.** Both confirm paths recheck on a normal save. The pre-replacement failure path is unspecified. |
+| C2-8 | **Partial.** The eligibility threshold is fixed. The wall-clock worst-case wording still omits skipped turns and work duration. |
+| C2-9 | **Closed.** The parent-route fixture preserves the checkout folder and Git discovery. |
+| C2-10 | **Closed.** Pre-replacement rollback now covers `created: None` as well as creation. The successful live-branch update is a separate gap. |
+| C2-11 | **Partial.** Both retained shapes and state-first dispatch are specified. The outer key gate and live-focus regression need coverage. |
+| C2-12 | **Closed within saved-path identity.** The gather compares discovered paths with the saved paths. Same-path replacement is explicitly residual. |
+| C2-13 | **Partial.** The first-save rollback is fixed in the text. Publication can still precede the second, verified save. |
+| C2-14 | **Closed.** The test requires exactly `Removed` and names the correct preview endpoint. |
+| C2-15 | **Closed.** The named checkout’s tag, plain branch, and reason are explicitly driven by the description. |
+| C2-16 | **Closed.** The pending-line-dependent test moved with `defaultLine` to Task 2. |
+| C2-17 | **Closed.** The revised edit list covers all four areas identified in cycle 2. |
+| C2-18 | **Closed.** The negative toast check now proves adoption before the switch and observes the daemon’s resulting demotion. |
+
+Reviewed `f82b1bc` against the repository source and the revised validation map. These are plan-review findings, not implementation test results.
+
+---
+
+## Consensus Summary (cycle 3)
+
+Single reviewer (Codex, gpt-6.2-sol, reasoning=high), source-grounded with `file:line` citations against `f82b1bc`. All 8 plans covered. No cross-reviewer consensus is possible; every finding is single-reviewer. Verdict: not ready to execute as written. Codex judged 10 of the 18 cycle-2 dispositions closed (C2-4 closed per the recorded ruling) and 8 partial: C2-1, C2-2, C2-3, C2-6, C2-7, C2-8, C2-11, C2-13.
+
+Counts: 6 HIGH (3 repeat cycle-2 concerns: C3-04 of C2-6, C3-05 of C2-7, C3-10 of C2-3 and C2-13; 3 new: C3-01, C3-03, C3-08), 4 MEDIUM (all repeats: C3-02 of C2-2, C3-06 of C2-8, C3-09 of C2-11, C3-11 of C2-1), 2 LOW (both new: C3-07, C3-12). The 24-02 note is a cross-reference to C3-10, not a separate finding.
+
+### Agreed Strengths
+- (single reviewer) C2-4 closed under the ruling: TUI and daemon both resolve offline over the same recorded refs after a refresh (24-03, 24-04, 24-06).
+- (single reviewer) Core protection survives the transition and lifts only on a verified reconcile (24-02).
+- (single reviewer) The identity gather now compares discovered paths with saved ones (24-06, C2-12).
+- (single reviewer) The PWA named checkout is driven by the description (24-07, C2-15).
+
+### Agreed Concerns
+Not applicable with one reviewer. Highest-priority single-reviewer themes:
+- Commit and publication boundaries are still the weak point: deferred restore can publish a no-op computed over staged state (C3-04), confirm-time save failure can fall through to `suppress_primary` (C3-05), the daemon saves and publishes a demotion before the verified protection lift commits (C3-10), and a successful Enter can persist a stale live branch (C3-08).
+- Holder usability: a linked holder can be advertised as an available Checkout on inventory evidence without verifying it belongs to the repository (C3-01).
+- Execution order: 24-03's full Linux gate in wave 3 cannot pass before 24-04 inverts the TUI tests (C3-03).
+
+### Divergent Views
+None (single reviewer).
