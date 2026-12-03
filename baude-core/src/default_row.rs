@@ -310,25 +310,73 @@ pub struct DefaultTransition {
     pub changes: Vec<RoleChange>,
     pub reobserve: Vec<Reobservation>,
     pub adoption: Option<Adoption>,
+    /// Demoted baude-made default worktrees whose own HEAD moved, each with
+    /// the full ref Git now reports, `None` when detached. The apply turns
+    /// each into a [`DefaultNotice`] once the resulting default is known.
+    pub notify: Vec<Reobservation>,
 }
 
-/// A visible notice a transition asks a surface to show. Emitted from plan
-/// 24-02 on; defined here so the outcome's shape is stable.
+/// The PIN-03 notice: a baude-made default worktree was switched to another
+/// branch or detached, so its row is now an ordinary managed branch row.
+///
+/// Emitted only for a demoted row whose `managed_by_baude` is true and whose
+/// own HEAD moved, that is, the branch Git reports for it differs from the
+/// branch its row recorded. A main-checkout switch, a user's own worktree
+/// and a demotion caused only by the resolved default changing produce none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultNotice {
     pub repository: RepositoryKey,
     pub checkout: CheckoutKey,
+    /// The short branch the worktree is now on, `None` when detached.
     pub branch: Option<String>,
+    /// The resolved default branch, short.
     pub default_branch: String,
+    /// The state of the default row this transition produced.
     pub resulting: DefaultState,
+    /// The default checkout's folder name for `Checkout`, the held reason
+    /// for `Held`, the unresolved reason for `Unresolved`, else `None`.
     pub resulting_detail: Option<String>,
 }
 
 impl DefaultNotice {
-    /// The one wording every surface shows for this notice.
+    /// The one wording every surface shows for this notice: the TUI message,
+    /// the daemon event and the PWA render this text, so they cannot differ.
+    ///
+    /// The closing clause follows [`DefaultNotice::resulting`] and never says
+    /// the default is back. The text has no parentheses of its own, because
+    /// it can reach a commit or release note, where nested parentheses make
+    /// release-please skip the commit.
     pub fn message(&self, repository_name: &str) -> String {
-        let _ = repository_name;
-        String::new()
+        let moved = match &self.branch {
+            Some(branch) => format!("is now on {branch}"),
+            None => "is now detached".to_owned(),
+        };
+        let default = &self.default_branch;
+        let detail = self.resulting_detail.as_deref();
+        let resulting = match self.resulting {
+            DefaultState::Checkout => format!(
+                "the default row is now {} on {default}",
+                detail.unwrap_or("another checkout")
+            ),
+            DefaultState::NotCreated => {
+                format!("the default row on {default} is not created yet")
+            }
+            DefaultState::Held => match detail {
+                Some(detail) => format!("the default branch {default} is held: {detail}"),
+                None => format!("the default branch {default} is held"),
+            },
+            DefaultState::Unresolved => match detail {
+                Some(detail) => format!("the default branch cannot be resolved: {detail}"),
+                None => "the default branch cannot be resolved".to_owned(),
+            },
+            DefaultState::Removed => {
+                format!("the default checkout on {default} was removed from baude")
+            }
+        };
+        format!(
+            "{repository_name}: the default worktree {moved}, so it is an ordinary worktree you \
+             can remove with D; {resulting}"
+        )
     }
 }
 
@@ -419,6 +467,7 @@ pub fn plan_default_transition(
                 changes: Vec::new(),
                 reobserve: Vec::new(),
                 adoption: None,
+                notify: Vec::new(),
             };
         }
     };
@@ -583,9 +632,24 @@ pub fn plan_default_transition(
 
     let mut changes = Vec::new();
     let mut reobserve = Vec::new();
+    let mut notify = Vec::new();
     for row in &rows {
         let at_main = row.observed_path == main_path;
         let demoted = row.role == CheckoutRole::PrimaryDefault && Some(row.key) != retained;
+        let record = facts
+            .snapshot
+            .worktrees
+            .iter()
+            .find(|record| PersistedPath::from_path(&record.path) == row.observed_path);
+        // The branch Git reports for the row's own worktree, `None` when
+        // detached.
+        let record_branch = record.map(|record| {
+            if record.detached {
+                None
+            } else {
+                record.branch.clone()
+            }
+        });
         let role = if Some(row.key) == filled {
             CheckoutRole::PrimaryDefault
         } else if demoted && at_main {
@@ -601,12 +665,38 @@ pub fn plan_default_transition(
             // ordinary branch row on its recorded branch, its ownership and
             // lifecycle kept, so its own reconcile protects it.
             CheckoutRole::ManagedBranch
+        } else if demoted {
+            // Case E (PIN-03): a PrimaryDefault at a linked path Git still
+            // lists that does not fill the slot, because its worktree was
+            // switched to another branch, detached, or the resolved default
+            // moved off its branch. It becomes an ordinary managed branch row
+            // on the branch Git reports. Its ownership and lifecycle are
+            // kept exactly, protections included: only a later verified
+            // reconcile lifts one.
+            CheckoutRole::ManagedBranch
         } else {
-            // A PrimaryDefault at a linked path Git still lists but off the
-            // default branch is demoted by plan 24-02's arm; until then it
-            // is left unchanged.
             row.role
         };
+        // Case E re-observes the row from its own worktree record, and a
+        // baude-made row whose HEAD moved earns the notice. The recorded
+        // branch is still the pre-switch fact here, because reconciliation
+        // never re-observes a PrimaryDefault row
+        // (`lifecycle::BranchBinding::Transitions`).
+        let case_e = demoted
+            && !at_main
+            && role == CheckoutRole::ManagedBranch
+            && !facts.is_suppressed(&row.observed_path.to_path_buf())
+            && record.is_some();
+        if case_e && row.managed_by_baude {
+            if let Some(branch) = &record_branch {
+                if *branch != row.observed_branch {
+                    notify.push(Reobservation {
+                        checkout: row.key,
+                        observed_branch: branch.clone(),
+                    });
+                }
+            }
+        }
         if role != row.role {
             changes.push(RoleChange {
                 checkout: row.key,
@@ -618,6 +708,8 @@ pub fn plan_default_transition(
             Some(Some(default.local_ref.clone()))
         } else if role == CheckoutRole::Main && at_main {
             Some(main_branch.clone())
+        } else if case_e {
+            record_branch.clone()
         } else {
             None
         };
@@ -660,6 +752,7 @@ pub fn plan_default_transition(
         changes,
         reobserve,
         adoption,
+        notify,
     }
 }
 
@@ -769,13 +862,54 @@ pub fn apply_default_transition(
         (None, Some(key)) => DefaultRow::Checkout(key),
         (None, None) => unreachable!("a plan without a default row always adopts"),
     };
+    let notices = match &facts.default {
+        Ok(default) => {
+            let resulting = default_row.state();
+            let resulting_detail = match &default_row {
+                DefaultRow::Checkout(key) => {
+                    row_of(state, *key).map(|row| folder_name(&row.observed_path.to_path_buf()))
+                }
+                DefaultRow::Held { reason, .. } => Some(reason.to_string()),
+                DefaultRow::Unresolved { reason } => Some(reason.clone()),
+                DefaultRow::NotCreated { .. } | DefaultRow::Removed => None,
+            };
+            plan.notify
+                .iter()
+                .map(|moved| DefaultNotice {
+                    repository,
+                    checkout: moved.checkout,
+                    branch: moved
+                        .observed_branch
+                        .as_deref()
+                        .map(|name| short_branch(name).to_owned()),
+                    default_branch: default.local_branch.clone(),
+                    resulting,
+                    resulting_detail: resulting_detail.clone(),
+                })
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
     Ok(DefaultOutcome {
         default_row,
         changes: plan.changes,
         adopted,
         reobserved,
-        notices: Vec::new(),
+        notices,
     })
+}
+
+impl DefaultRow {
+    /// The [`DefaultState`] this default row is in.
+    pub fn state(&self) -> DefaultState {
+        match self {
+            Self::Checkout(_) => DefaultState::Checkout,
+            Self::NotCreated { .. } => DefaultState::NotCreated,
+            Self::Held { .. } => DefaultState::Held,
+            Self::Unresolved { .. } => DefaultState::Unresolved,
+            Self::Removed => DefaultState::Removed,
+        }
+    }
 }
 
 /// The state of a repository's default slot, as every surface names it.
