@@ -727,6 +727,50 @@ fn staged_default_fields(
         .collect()
 }
 
+/// Put row `staged.key` in `state` back to what it was before its staging,
+/// field group by field group, and only the groups the staging changed: the
+/// role, the branch (observed and session), and the lifecycle, active intent
+/// and health the verified re-check records together. A group the staging
+/// did not change keeps whatever the row holds now.
+///
+/// Returns false, having changed nothing for that row, when the row is gone
+/// or no longer holds what the staging left in a group the staging changed,
+/// because something else wrote over it since (review 24 iteration 3 WR-01).
+fn revert_staged_row(state: &mut RepositoryState, staged: &StagedRowFields) -> bool {
+    let (before, after) = (&*staged.before, &*staged.after);
+    let role_changed = before.role != after.role;
+    let branch_changed = before.observed_branch != after.observed_branch
+        || before.session.branch != after.session.branch;
+    let lift_changed = before.lifecycle() != after.lifecycle()
+        || before.active_intent() != after.active_intent()
+        || before.health() != after.health();
+    let Some(row) = state.checkouts.iter().find(|row| row.key == staged.key) else {
+        return false;
+    };
+    if (role_changed && row.role != after.role)
+        || (branch_changed
+            && (row.observed_branch != after.observed_branch
+                || row.session.branch != after.session.branch))
+    {
+        return false;
+    }
+    // Checks the lift group against `after` and puts it back in one step.
+    if lift_changed && !default_row::revert_reverified_lifecycle(state, staged.key, before, after) {
+        return false;
+    }
+    let Some(row) = state.checkouts.iter_mut().find(|row| row.key == staged.key) else {
+        return false;
+    };
+    if role_changed {
+        row.role = staged.role;
+    }
+    if branch_changed {
+        row.observed_branch = staged.observed_branch.clone();
+        row.session.branch = staged.session_branch.clone();
+    }
+    true
+}
+
 pub enum Modal {
     None,
     Help,
@@ -10196,47 +10240,51 @@ impl App {
     /// its verified re-checks recorded, and the rows it adopted, so memory
     /// matches the file again (review 24 WR-06).
     ///
-    /// Each row is reverted whole or not at all (review 24 iteration 2
-    /// IN-01). A row whose lifecycle, active intent or health something else
-    /// changed since the re-check keeps everything the transition gave it,
-    /// role and branch included, because putting the role and branch back
-    /// over the newer lifecycle would pair the old default with a lifted
-    /// protection, a row that never existed. Persistence is then marked
-    /// dirty, so the next save writes that row as a deliberate decision.
+    /// Each repository's staged change is reverted whole or not at all
+    /// (review 24 iteration 2 IN-01, iteration 3 WR-01). One transition can
+    /// demote one row and promote another, so reverting row by row could put
+    /// the demoted row back as `PrimaryDefault` while the promoted one kept
+    /// the role, two defaults that validation refuses. The revert is worked
+    /// out on a copy of the state, every staged row in reverse order, and
+    /// taken only when every row still holds what its staging left in each
+    /// field group that staging changed: the role, the branch, the lifted
+    /// protection. A change since to a group the staging did not touch does
+    /// not count and is kept. When any row fails the check, or is gone, the
+    /// whole staged change stays, adopted rows included, because putting
+    /// part of it back could pair an old default with a newer lifecycle or
+    /// leave two defaults, and persistence is marked dirty so the next save
+    /// writes it as a deliberate decision.
     fn revert_deferred_defaults(&mut self) {
         let deferred = std::mem::take(&mut self.deferred_default_publications);
         for memo in deferred.into_iter().rev() {
+            let mut reverted = self.repository_state.clone();
+            let whole = memo
+                .staged
+                .iter()
+                .rev()
+                .all(|staged| revert_staged_row(&mut reverted, staged));
+            if !whole {
+                self.persistence_dirty = true;
+                continue;
+            }
+            reverted
+                .checkouts
+                .retain(|row| !memo.adopted.contains(&row.key));
+            self.repository_state = reverted;
+            // The live session branch follows its row's branch group: put
+            // back exactly where `revert_staged_row` put the row's back.
             for staged in memo.staged.into_iter().rev() {
-                let reverted = default_row::revert_reverified_lifecycle(
-                    &mut self.repository_state,
-                    staged.key,
-                    &staged.before,
-                    &staged.after,
-                );
-                let Some(row) = self
-                    .repository_state
-                    .checkouts
-                    .iter_mut()
-                    .find(|row| row.key == staged.key)
-                else {
-                    continue;
-                };
-                if !reverted {
-                    self.persistence_dirty = true;
+                if staged.before.observed_branch == staged.after.observed_branch
+                    && staged.before.session.branch == staged.after.session.branch
+                {
                     continue;
                 }
-                row.role = staged.role;
-                row.observed_branch = staged.observed_branch;
-                row.session.branch = staged.session_branch.clone();
                 if let Some(id) = self.runtime_checkouts.get(&staged.key).copied() {
                     if let Some(session) = self.session_mut(id) {
                         session.branch = staged.session_branch;
                     }
                 }
             }
-            self.repository_state
-                .checkouts
-                .retain(|row| !memo.adopted.contains(&row.key));
         }
     }
 
@@ -24287,6 +24335,144 @@ mod tests {
             Some("refs/heads/topic")
         );
         assert!(dirty, "the next save records the kept row");
+    }
+
+    /// A relaunch fixture for one default transition that moves the role
+    /// between two rows: the first App ran the main checkout, then the main
+    /// checkout left `main` for `topic` and the linked worktree switched onto
+    /// `main`, so restore's transition demotes the main row and promotes the
+    /// linked one. With `protect_linked` the linked row's drift is stored as
+    /// a protection first, so the transition's verified re-check also lifts
+    /// it. Returns the main and linked rows' keys.
+    fn relaunch_with_a_default_swap(
+        fx: &RelaunchFixture,
+        protect_linked: bool,
+    ) -> (CheckoutKey, CheckoutKey) {
+        let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        git(&fx.linked, &["switch", "-q", "main"]);
+        if protect_linked {
+            let common = common_dir_of(&fx.repo);
+            let row = checkout_row_by_key(&first, linked).clone();
+            let result = baude_core::git::reconcile_checkout(
+                &common,
+                &row.observed_path.to_path_buf(),
+                row.observed_branch.as_deref(),
+            )
+            .map(|_| ());
+            baude_core::lifecycle::record_checkout_reconciliation(
+                &mut first.repository_state,
+                linked,
+                &result,
+            )
+            .expect("record the reconcile");
+            first.save_durable().expect("save the protection");
+        }
+        kill_all_and_reap(&mut first);
+        drop(first);
+        (main, linked)
+    }
+
+    /// Review 24 iteration 3 WR-01: one transition demoted the main row and
+    /// promoted the linked one, and the promoted row changed since in a
+    /// field that transition touched, here the protection its re-check
+    /// lifted. The failed write keeps the whole transition: the demoted row
+    /// is not reverted alone, so memory never holds two `PrimaryDefault`
+    /// rows and the save the kept transition schedules is one validation
+    /// takes.
+    #[test]
+    fn default_row_restore_failed_write_keeps_a_swap_whole_when_the_promoted_row_changed() {
+        let fx = relaunch_fixture("default-restore-swap-kept");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked) = relaunch_with_a_default_swap(&fx, true);
+        let linked_on_disk = saved_row(&fx.state_root, linked);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            baude_core::lifecycle::mark_checkout_active(state, linked)
+                .expect("the lifted promoted row can become active");
+        }));
+        failing.restore();
+        let main_row = checkout_row_by_key(&failing, main).clone();
+        let linked_row = checkout_row_by_key(&failing, linked).clone();
+        let valid = failing.repository_state.validate_for_save();
+        let dirty = failing.persistence_dirty;
+        kill_all_and_reap(&mut failing);
+
+        assert!(
+            linked_on_disk.lifecycle().is_protected(),
+            "the fixture stores the linked row's protection: {linked_on_disk:?}"
+        );
+        assert_eq!(valid, Ok(()), "memory is a state the save takes");
+        assert_eq!(main_row.role, CheckoutRole::Main, "{main_row:?}");
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/topic")
+        );
+        assert_eq!(
+            linked_row.role,
+            CheckoutRole::PrimaryDefault,
+            "{linked_row:?}"
+        );
+        assert_eq!(
+            linked_row.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(linked_row.lifecycle(), &CheckoutLifecycle::Active);
+        assert!(dirty, "the next save records the kept transition");
+    }
+
+    /// Review 24 iteration 3 WR-01: a change since the re-check to a field
+    /// the transition did not touch does not hold the revert back. The
+    /// promoted row's lifecycle was not part of the transition, so the whole
+    /// swap is reverted, role and branch on both rows, and the newer
+    /// lifecycle is kept, not put back.
+    #[test]
+    fn default_row_restore_failed_write_reverts_a_swap_past_an_untouched_change() {
+        let fx = relaunch_fixture("default-restore-swap-reverted");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked) = relaunch_with_a_default_swap(&fx, false);
+        let main_on_disk = saved_row(&fx.state_root, main);
+        let linked_on_disk = saved_row(&fx.state_root, linked);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            let promoted = state
+                .checkouts
+                .iter()
+                .find(|row| row.key == linked)
+                .expect("the promoted row");
+            assert_eq!(promoted.role, CheckoutRole::PrimaryDefault, "{promoted:?}");
+            assert!(!promoted.lifecycle().is_protected(), "{promoted:?}");
+            baude_core::lifecycle::mark_checkout_active(state, linked)
+                .expect("the promoted row can become active");
+        }));
+        failing.restore();
+        let main_row = checkout_row_by_key(&failing, main).clone();
+        let linked_row = checkout_row_by_key(&failing, linked).clone();
+        let valid = failing.repository_state.validate_for_save();
+        kill_all_and_reap(&mut failing);
+
+        assert_eq!(valid, Ok(()), "memory is a state the save takes");
+        assert_eq!(main_row.role, main_on_disk.role);
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(main_row.observed_branch, main_on_disk.observed_branch);
+        assert_eq!(linked_row.role, linked_on_disk.role);
+        assert_eq!(linked_row.role, CheckoutRole::ManagedBranch);
+        assert_eq!(linked_row.observed_branch, linked_on_disk.observed_branch);
+        assert_eq!(
+            linked_row.lifecycle(),
+            &CheckoutLifecycle::Active,
+            "the change the transition did not make is kept"
+        );
     }
 
     /// Review 24-04 cycle 2 HIGH: restore's transitions are published only
