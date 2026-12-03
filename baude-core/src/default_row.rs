@@ -1610,16 +1610,22 @@ pub fn describe_default(
             branch,
             reason,
             retained,
-        } => DefaultDescription {
-            state: DefaultState::Held,
-            checkout: *retained,
-            path: retained
+        } => {
+            // A retained row a removal has since dropped is named by no
+            // surface: the entry is due, and the next check decides again
+            // (review 24 iteration 2 WR-02).
+            let retained = retained
                 .and_then(|key| row_of(state, key))
-                .map(|row| row.observed_path.to_path_buf()),
-            // The resolved default, never the retained row's saved branch.
-            branch: Some(branch.clone()),
-            reason: Some(reason.to_string()),
-        },
+                .filter(|row| row.repository_key == repository);
+            DefaultDescription {
+                state: DefaultState::Held,
+                checkout: retained.map(|row| row.key),
+                path: retained.map(|row| row.observed_path.to_path_buf()),
+                // The resolved default, never the retained row's saved branch.
+                branch: Some(branch.clone()),
+                reason: Some(reason.to_string()),
+            }
+        }
         DefaultRow::Unresolved { reason } => {
             let retained = primary();
             DefaultDescription {
@@ -1640,6 +1646,24 @@ pub fn describe_default(
         },
     };
     Some(description)
+}
+
+/// Whether `cached`, the entry last decided for `repository`, names a
+/// checkout row `state` no longer holds for it: the default itself, or the
+/// row a held default retains. Such an entry describes a row that is gone,
+/// so a caller about to act on it decides again first (review 24
+/// iteration 2 WR-02).
+pub fn names_a_missing_row(
+    state: &RepositoryState,
+    repository: RepositoryKey,
+    cached: &DefaultRow,
+) -> bool {
+    let named = match cached {
+        DefaultRow::Checkout(key) => Some(*key),
+        DefaultRow::Held { retained, .. } => *retained,
+        DefaultRow::NotCreated { .. } | DefaultRow::Unresolved { .. } | DefaultRow::Removed => None,
+    };
+    named.is_some_and(|key| row_of(state, key).is_none_or(|row| row.repository_key != repository))
 }
 
 /// A usable default checkout: its key, its path and its short branch.

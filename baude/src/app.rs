@@ -9821,10 +9821,14 @@ impl App {
     /// parent, by the description's state. Returns true only for a usable
     /// default checkout, which the caller opens on the ordinary path. A
     /// not-created default is created and opened; held, unresolved and
-    /// removed defaults say why and create nothing. With no cached entry the
-    /// transition runs first, so the answer is never a guess.
+    /// removed defaults say why and create nothing. With no cached entry, or
+    /// one that names a row a removal has since dropped, the transition runs
+    /// first, so the answer is never a guess (review 24 iteration 2 WR-02).
     fn open_default_slot(&mut self, repository: RepositoryKey) -> bool {
-        if self.default_row(repository).is_none() {
+        let stale = self.default_row(repository).is_none_or(|cached| {
+            default_row::names_a_missing_row(&self.repository_state, repository, cached)
+        });
+        if stale {
             // Errors are memoized and shown by `refuse_default`.
             let _ = self.transition_default(repository);
         }
@@ -25962,6 +25966,91 @@ mod tests {
         assert_eq!(before.checkout, Some(retained), "{before:?}");
         assert!(removed, "D removed the user's worktree row");
         assert_eq!(after, Some(before), "still held, with the same reason");
+    }
+
+    /// Review 24 iteration 2 WR-02: D on the repository's default, then
+    /// Enter on its parent before any check has run. The kept entry still
+    /// names the removed row, so Enter checks again first and says the
+    /// default was removed, never that its checkout needs repair.
+    #[test]
+    fn default_row_enter_on_the_parent_right_after_removing_the_default_says_removed() {
+        let BaudeMadeDefault {
+            fixture: _fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-enter-after-removal");
+        press_d(&mut app, key);
+        confirm(&mut app);
+        let gone = !path.exists() && !app.repository_state.checkouts.iter().any(|c| c.key == key);
+        let kept = app.default_row(repository).cloned();
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(gone, "D removed the default's row and folder");
+        assert_eq!(
+            kept,
+            Some(baude_core::default_row::DefaultRow::Checkout(key)),
+            "the removal kept the entry and made it due"
+        );
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("the default checkout was removed from baude"),
+            "{message}"
+        );
+        assert!(!message.contains("repair"), "{message}");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
+    }
+
+    /// Review 24 iteration 2 WR-02: the same for a held default that
+    /// retains a locked worktree. Once D removed that row, neither the
+    /// description nor Enter names it: no key, no path, and Enter checks
+    /// again instead of repeating the lock it no longer has.
+    #[test]
+    fn default_row_held_default_whose_retained_row_was_removed_names_no_checkout() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("default-retained-removed");
+        let (mut app, repository, retained) = locked_retained_default(&fixture);
+        let before = app.default_description(repository).expect("described");
+        press_d(&mut app, retained);
+        confirm(&mut app);
+        let gone = !app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|c| c.key == retained);
+        let after = app.default_description(repository);
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(before.state, DefaultState::Held, "{before:?}");
+        assert_eq!(before.checkout, Some(retained), "{before:?}");
+        assert!(gone, "D removed the retained row");
+        let after = after.expect("still described until the next check");
+        assert_eq!(after.checkout, None, "no removed key is named: {after:?}");
+        assert_eq!(after.path, None, "{after:?}");
+        assert!(
+            message.contains("the default checkout was removed from baude"),
+            "{message}"
+        );
+        assert!(!message.contains("is locked"), "{message}");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
     }
 
     /// Review 24-05 cycle 2 MEDIUM: Enter on the parent of a retained

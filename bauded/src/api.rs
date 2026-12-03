@@ -11538,6 +11538,48 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{body}");
         }
 
+        /// Review 24 iteration 2 WR-02: once a removal drops the row a held
+        /// default retains, GET /rows names no checkout for the default
+        /// until the next pass, never the removed row's key or path.
+        #[tokio::test]
+        async fn default_row_rows_never_serve_a_removed_retained_checkout() {
+            let made = baude_made_default("default-retained-removed").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            git(&clone, &["worktree", "lock", made.path.to_str().unwrap()]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "held", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                made.key.get(),
+                "{parent}"
+            );
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let parent = only_repository(&fixture.app).await;
+            let listed: Vec<u64> = parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|checkout| checkout["checkout_key"].as_u64().unwrap())
+                .collect();
+            assert!(
+                !listed.contains(&made.key.get()),
+                "the row is gone: {parent}"
+            );
+            let default = &parent["default"];
+            assert_eq!(default["checkout_key"], serde_json::Value::Null, "{parent}");
+            assert_eq!(default["path"], serde_json::Value::Null, "{parent}");
+
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+        }
+
         /// Review 24-01 cycle 2 HIGH: a retained default is served held with
         /// the retained checkout, the resolved branch and its reason, never
         /// the row's stale saved branch.
