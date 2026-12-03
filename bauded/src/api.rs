@@ -375,7 +375,6 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
                 (StatusCode::SERVICE_UNAVAILABLE, error.public_message())
             }
             DefaultBranchUnavailable::UnsupportedCommand { .. }
-            | DefaultBranchUnavailable::DetachedMainHead
             | DefaultBranchUnavailable::UnbornMainHead { .. }
             | DefaultBranchUnavailable::NoCandidate { .. }
             | DefaultBranchUnavailable::MalformedMainHead { .. }

@@ -145,6 +145,12 @@ impl DefaultFacts {
     /// Facts for `snapshot` and `default` with the active workspace's scope
     /// and the shared suppression store under `persist::config_dir()`.
     /// Leaves `holder_check` empty; [`gather_default_facts`] fills it.
+    ///
+    /// Convergence contract (PIN-05): `default` must be the offline
+    /// `git::resolve_default_branch` over the refs as recorded at that
+    /// moment, never an online proposal's answer. A proposal only records
+    /// refs; the transition after it resolves offline, so the TUI and the
+    /// daemon decide the default row from the same recorded refs.
     pub fn read(
         snapshot: RepositorySnapshot,
         default: Result<DefaultBranch, DefaultBranchUnavailable>,
@@ -237,7 +243,15 @@ impl std::error::Error for GatherDefaultError {
 ///
 /// The default branch always comes from the offline
 /// `git::resolve_default_branch` over the refs as recorded at that moment, so
-/// two processes reading the same refs resolve the same default.
+/// two processes reading the same refs resolve the same default. This is the
+/// convergence contract (PIN-05, review 24-03 cycle 2): an online add or
+/// refresh records its answer with `git::apply_default_branch_proposal`
+/// first, and the transition that follows gathers here, never from the
+/// proposal, whose answer is the source of the refresh message only. A
+/// refresh that rewrites `refs/remotes/<remote>/HEAD` may change the default,
+/// which is intended, and both clients see the change on their next gather.
+/// A detached main checkout resolves like any other, so its row is re-observed
+/// with no branch and the default row moves (CONTEXT Detached-main).
 ///
 /// When the default branch is held by a linked worktree of this workspace,
 /// that worktree is verified with `git::reconcile_checkout` against the

@@ -1003,7 +1003,6 @@ impl DefaultBranchProposal {
 /// Actionable reasons why local Git metadata cannot authorize a default checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultBranchUnavailable {
-    DetachedMainHead,
     UnbornMainHead {
         head_ref: String,
     },
@@ -1061,10 +1060,6 @@ pub enum DefaultBranchUnavailable {
 impl fmt::Display for DefaultBranchUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DetachedMainHead => write!(
-                f,
-                "the main worktree is detached; check out a local branch and record a remote HEAD"
-            ),
             Self::UnbornMainHead { head_ref } => write!(
                 f,
                 "the main worktree branch {head_ref} is unborn; create its first commit before admission"
@@ -1142,8 +1137,7 @@ impl DefaultBranchUnavailable {
                 remote, lock_held, ..
             } => Self::record_failed_message(remote, *lock_held),
             // These Display texts name only remotes, refs and fixed reasons.
-            Self::DetachedMainHead
-            | Self::UnbornMainHead { .. }
+            Self::UnbornMainHead { .. }
             | Self::NoCandidate { .. }
             | Self::MalformedMainHead { .. }
             | Self::MalformedTarget { .. }
@@ -1219,42 +1213,6 @@ fn unsupported_from_output(operation: &'static str, output: &Output) -> DefaultB
     }
 }
 
-/// Read one `for-each-ref` field for a single ref, rejecting multi-line output.
-fn upstream_field(
-    repo: &Path,
-    field: &str,
-    reference: &str,
-    operation: &'static str,
-) -> std::result::Result<String, DefaultBranchUnavailable> {
-    let format = format!("--format={field}");
-    let output = git_probe(
-        repo,
-        &[
-            OsStr::new("for-each-ref"),
-            OsStr::new(&format),
-            OsStr::new("--"),
-            OsStr::new(reference),
-        ],
-        operation,
-    )?;
-    if !output.status.success() {
-        return Err(unsupported_from_output(operation, &output));
-    }
-    let value = std::str::from_utf8(&output.stdout)
-        .map_err(|error| DefaultBranchUnavailable::UnsupportedCommand {
-            operation,
-            detail: error.to_string(),
-        })?
-        .trim_end_matches(['\r', '\n']);
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(DefaultBranchUnavailable::UnsupportedCommand {
-            operation,
-            detail: "multi-line ref output".into(),
-        });
-    }
-    Ok(value.to_owned())
-}
-
 fn verify_commit(
     repo: &Path,
     reference: &str,
@@ -1319,6 +1277,14 @@ pub fn resolve_default_branch(
 /// against the local tracking refs and returned as a proposal; only
 /// [`apply_default_branch_proposal`] writes, after rechecking the repository.
 /// The remote query is bounded by `query`'s one deadline for the whole resolve.
+///
+/// Convergence contract (PIN-05, review 24-03 cycle 2): an online proposal
+/// only records refs. No default row is ever decided from its answer, which
+/// is the source of the refresh message only. Online add and refresh record
+/// first, and the transition that follows resolves offline with
+/// [`resolve_default_branch`] over the refs as recorded at that moment, so two
+/// processes reading the same refs, the TUI and the daemon, are guaranteed to
+/// agree on their next check.
 pub fn propose_remote_default_branch(
     snapshot: &RepositorySnapshot,
     query: &RemoteQuery,
@@ -1390,14 +1356,21 @@ pub fn apply_default_branch_proposal(
     Ok(proposal.default.clone())
 }
 
-/// The shared resolve. The preamble refuses a detached or unborn main checkout
-/// before any remote is read or asked, online as well as offline: these are
-/// explicit Phase 23 exceptions, and Phase 24 decides the detached case
-/// (STATE.md Blockers, PIN-02). Remotes are then consulted one at a
-/// time, the main branch's upstream remote before origin, and the first remote
-/// that decides ends the loop (the precedence contract in plan 23-01). Only when
-/// no remote has evidence, and none remembered a dangling HEAD, does the name
-/// fallback try `<remote>/main` then `<remote>/master`, remote by remote.
+/// The shared resolve. Remotes are consulted one at a time in the order
+/// [`authority_remotes`] gives, the default local branch's upstream remote
+/// before origin, and the first remote that decides ends the loop (the
+/// precedence contract in plan 23-01). Only when no remote has evidence, and
+/// none remembered a dangling HEAD, does the name fallback try
+/// `<remote>/main` then `<remote>/master`, remote by remote.
+///
+/// No checkout's HEAD picks a remote (review 24-03 HIGH). The main checkout's
+/// HEAD is read only to refuse what Phase 23 refuses before any remote is read
+/// or asked, online as well as offline: an attached main checkout whose
+/// branch has no commit (unborn) or whose symbolic HEAD disagrees with the
+/// inventory (malformed). A detached main checkout is not refused: phase 24
+/// counts it as off the default branch (CONTEXT Detached-main), so it resolves
+/// with the same order, and a `git switch` or `git switch --detach` in it can
+/// never change which remote defines the default.
 fn resolve_with(
     snapshot: &RepositorySnapshot,
     contact: Contact<'_>,
@@ -1414,70 +1387,11 @@ fn resolve_with(
             detail: "the first inventory record is not the recorded main worktree".into(),
         });
     }
-    if main_record.detached {
-        return Err(DefaultBranchUnavailable::DetachedMainHead);
+    if !main_record.detached {
+        check_attached_main(snapshot, main_record)?;
     }
 
-    let symbolic = git_probe(
-        &snapshot.main_worktree,
-        &[
-            OsStr::new("symbolic-ref"),
-            OsStr::new("-q"),
-            OsStr::new("HEAD"),
-        ],
-        "main HEAD symbolic-ref",
-    )?;
-    if !symbolic.status.success() {
-        if symbolic.status.code() == Some(1) {
-            return Err(DefaultBranchUnavailable::DetachedMainHead);
-        }
-        return Err(unsupported_from_output("main HEAD symbolic-ref", &symbolic));
-    }
-    let main_head = utf8_line(&symbolic.stdout, "main HEAD symbolic-ref")?;
-    let branch_name = main_head
-        .strip_prefix("refs/heads/")
-        .filter(|name| !name.is_empty());
-    if branch_name.is_none() || main_record.branch.as_deref() != Some(main_head.as_str()) {
-        return Err(DefaultBranchUnavailable::MalformedMainHead {
-            detail: format!(
-                "symbolic HEAD {main_head} does not match inventory branch {:?}",
-                main_record.branch
-            ),
-        });
-    }
-
-    let verified_main = verify_commit(
-        &snapshot.main_worktree,
-        &main_head,
-        "verify main branch commit",
-    )?;
-    if !verified_main.status.success() {
-        if verified_main.status.code() == Some(1) {
-            return Err(DefaultBranchUnavailable::UnbornMainHead {
-                head_ref: main_head,
-            });
-        }
-        return Err(unsupported_from_output(
-            "verify main branch commit",
-            &verified_main,
-        ));
-    }
-
-    let upstream = upstream_field(
-        &snapshot.main_worktree,
-        "%(upstream:remotename)",
-        &main_head,
-        "resolve main upstream remote",
-    )?;
-    let upstream = upstream.as_str();
-
-    let mut remotes = Vec::with_capacity(2);
-    if !upstream.is_empty() && upstream != "." {
-        remotes.push(upstream.to_owned());
-    }
-    if !remotes.iter().any(|remote| remote == "origin") {
-        remotes.push("origin".into());
-    }
+    let remotes = authority_remotes(snapshot)?;
 
     let mut dangling = None;
     let mut unanswered = Vec::with_capacity(remotes.len());
@@ -1525,6 +1439,209 @@ fn resolve_with(
         return Ok(fallback);
     }
     Err(DefaultBranchUnavailable::NoCandidate { remotes })
+}
+
+/// Phase 23's refusals for an attached main checkout: its symbolic HEAD must
+/// name a local branch that matches the inventory, else MalformedMainHead, and
+/// that branch must have a commit, else UnbornMainHead. A main checkout Git
+/// reports as detached here, `symbolic-ref` exit 1, is not refused: it is off
+/// the default branch like any other detached checkout.
+fn check_attached_main(
+    snapshot: &RepositorySnapshot,
+    main_record: &WorktreeRecord,
+) -> std::result::Result<(), DefaultBranchUnavailable> {
+    let symbolic = git_probe(
+        &snapshot.main_worktree,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new("HEAD"),
+        ],
+        "main HEAD symbolic-ref",
+    )?;
+    if !symbolic.status.success() {
+        if symbolic.status.code() == Some(1) {
+            return Ok(());
+        }
+        return Err(unsupported_from_output("main HEAD symbolic-ref", &symbolic));
+    }
+    let main_head = utf8_line(&symbolic.stdout, "main HEAD symbolic-ref")?;
+    let branch_name = main_head
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty());
+    if branch_name.is_none() || main_record.branch.as_deref() != Some(main_head.as_str()) {
+        return Err(DefaultBranchUnavailable::MalformedMainHead {
+            detail: format!(
+                "symbolic HEAD {main_head} does not match inventory branch {:?}",
+                main_record.branch
+            ),
+        });
+    }
+
+    let verified_main = verify_commit(
+        &snapshot.main_worktree,
+        &main_head,
+        "verify main branch commit",
+    )?;
+    if !verified_main.status.success() {
+        if verified_main.status.code() == Some(1) {
+            return Err(DefaultBranchUnavailable::UnbornMainHead {
+                head_ref: main_head,
+            });
+        }
+        return Err(unsupported_from_output(
+            "verify main branch commit",
+            &verified_main,
+        ));
+    }
+    Ok(())
+}
+
+/// The remotes a resolve consults, in order. A repository-level fact: it reads
+/// only local config and refs, never any worktree's HEAD (review 24-03 HIGH).
+///
+/// This is Phase 23's ratified order, "the main branch's upstream remote,
+/// then origin", with "the main branch" read as the repository's default
+/// local branch rather than whatever the main checkout has checked out:
+///
+/// 1. The anchor is `origin` when it is configured, else the only configured
+///    remote when exactly one exists, else `origin`, which the evidence loop
+///    then reports as not asked, as before.
+/// 2. The anchor's candidate branch is the branch its recorded
+///    `refs/remotes/<anchor>/HEAD` names when that is a symbolic ref inside
+///    the anchor's namespace, else `main`, then `master`, when
+///    `refs/remotes/<anchor>/<name>` exists.
+/// 3. When a local branch of the candidate's name exists and its configured
+///    upstream remote is neither `.` nor the anchor, that remote comes first.
+/// 4. The anchor follows, and `origin` is appended last when not yet listed.
+///
+/// An explicit refresh that rewrites `refs/remotes/<anchor>/HEAD` can change
+/// the candidate, and with it which remote is asked first. That is intended:
+/// the remote is authoritative (Phase 23, orchestrator ruling on review 24-03
+/// cycle 2). A `git switch` alone never changes this list.
+fn authority_remotes(
+    snapshot: &RepositorySnapshot,
+) -> std::result::Result<Vec<String>, DefaultBranchUnavailable> {
+    let repo = &snapshot.main_worktree;
+    let configured = configured_remotes(repo)?;
+    let anchor = if configured.iter().any(|remote| remote == "origin") {
+        "origin".to_owned()
+    } else if let [only] = configured.as_slice() {
+        only.clone()
+    } else {
+        "origin".to_owned()
+    };
+
+    let mut remotes = Vec::with_capacity(3);
+    if let Some(candidate) = anchor_candidate(repo, &anchor)? {
+        if let Some(upstream) = branch_upstream_remote(repo, &candidate)? {
+            if upstream != "." && upstream != anchor {
+                remotes.push(upstream);
+            }
+        }
+    }
+    remotes.push(anchor);
+    if !remotes.iter().any(|remote| remote == "origin") {
+        remotes.push("origin".into());
+    }
+    Ok(remotes)
+}
+
+/// Every configured remote's name, as `git remote` lists them.
+fn configured_remotes(repo: &Path) -> std::result::Result<Vec<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "list configured remotes";
+    let listed = git_probe(repo, &[OsStr::new("remote")], OPERATION)?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    let text = std::str::from_utf8(&listed.stdout).map_err(|error| {
+        DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: format!("non-UTF-8 remote name: {error}"),
+        }
+    })?;
+    Ok(text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The branch `anchor`'s recorded HEAD names, read without verifying it,
+/// else `main`, then `master`, when that tracking ref exists. `None` when
+/// neither gives a name.
+fn anchor_candidate(
+    repo: &Path,
+    anchor: &str,
+) -> std::result::Result<Option<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "read anchor remote HEAD";
+    let remote_head = format!("refs/remotes/{anchor}/HEAD");
+    let symbolic = git_probe(
+        repo,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new(&remote_head),
+        ],
+        OPERATION,
+    )?;
+    if symbolic.status.success() {
+        let target = utf8_line(&symbolic.stdout, OPERATION)?;
+        let prefix = format!("refs/remotes/{anchor}/");
+        if let Some(branch) = target.strip_prefix(&prefix).filter(|name| !name.is_empty()) {
+            return Ok(Some(branch.to_owned()));
+        }
+    } else if symbolic.status.code() != Some(1) {
+        return Err(unsupported_from_output(OPERATION, &symbolic));
+    }
+    for name in ["main", "master"] {
+        let tracking = format!("refs/remotes/{anchor}/{name}");
+        if exact_tracking_ref(repo, &tracking)? == TrackingRef::Present {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// The configured upstream remote of local branch `branch`, read from the
+/// exact ref `refs/heads/<branch>` only, so a branch whose name extends it is
+/// never read. `None` when that branch does not exist or has no upstream.
+fn branch_upstream_remote(
+    repo: &Path,
+    branch: &str,
+) -> std::result::Result<Option<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "resolve default branch upstream remote";
+    let local_ref = format!("refs/heads/{branch}");
+    let listed = git_probe(
+        repo,
+        &[
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)%00%(upstream:remotename)"),
+            OsStr::new("--"),
+            OsStr::new(&local_ref),
+        ],
+        OPERATION,
+    )?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    let Some(field) = exact_ref_field(&listed.stdout, &local_ref) else {
+        return Ok(None);
+    };
+    let remote = std::str::from_utf8(field)
+        .map_err(|error| DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: error.to_string(),
+        })?
+        .trim_end_matches('\r');
+    if remote.contains('\0') {
+        return Err(DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: "malformed upstream output".into(),
+        });
+    }
+    Ok((!remote.is_empty()).then(|| remote.to_owned()))
 }
 
 /// Step 2 of the precedence contract: decide on a remote's recorded HEAD alone.
