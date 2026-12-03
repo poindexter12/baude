@@ -2835,6 +2835,13 @@ pub enum EnsureDefaultWorktreeError {
     },
     Discovery(RepositoryDiscoveryError),
     Verification(String),
+    /// A step after a successful `git worktree add` failed, and the plain
+    /// `git worktree remove` that compensates it failed too, so a worktree
+    /// remains at `path`. `detail` is the original failure's Display.
+    Uncompensated {
+        path: PathBuf,
+        detail: String,
+    },
 }
 
 impl fmt::Display for EnsureDefaultWorktreeError {
@@ -2878,6 +2885,12 @@ impl fmt::Display for EnsureDefaultWorktreeError {
             Self::Verification(detail) => {
                 write!(f, "created worktree failed verification: {detail}")
             }
+            Self::Uncompensated { path, detail } => write!(
+                f,
+                "the default worktree created at {} could not be removed after {detail}; \
+                 remove that folder with git worktree remove",
+                path.display()
+            ),
         }
     }
 }
@@ -2960,6 +2973,19 @@ pub fn ensure_default_worktree(
     managed_path: &Path,
     scope: &ManagedScope,
 ) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
+    ensure_default_worktree_with_post_add_hook(snapshot, default, managed_path, scope, |_| Ok(()))
+}
+
+/// [`ensure_default_worktree`] with `after_add` run right after a successful
+/// `git worktree add`, with the managed path. Its error is treated like a
+/// verification failure. The test seam for compensation at the add boundary.
+pub(crate) fn ensure_default_worktree_with_post_add_hook(
+    snapshot: &RepositorySnapshot,
+    default: &DefaultBranch,
+    managed_path: &Path,
+    scope: &ManagedScope,
+    after_add: impl FnOnce(&Path) -> std::result::Result<(), EnsureDefaultWorktreeError>,
+) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
     match find_default_holder(snapshot, default, scope) {
         DefaultHolder::Main(record) => return Ok(DefaultWorktreeOutcome::Main(record)),
         DefaultHolder::Linked(record) => {
@@ -3039,6 +3065,7 @@ pub fn ensure_default_worktree(
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
+    after_add(managed_path)?;
 
     let fresh = discover_repository(managed_path).map_err(EnsureDefaultWorktreeError::Discovery)?;
     let canonical_managed =
@@ -5560,10 +5587,11 @@ mod tests {
         RepositoryDiscoveryError, RepositorySnapshot,
     };
     use super::{
-        apply_default_branch_proposal, exact_tracking_ref, observe_head, parse_git_version,
-        propose_remote_default_branch, record_remote_head, repository_identity,
-        supports_symref_update, valid_remote_branch, DefaultBranchSource, ObservedHead,
-        RemoteQuery, RemoteSilence, TrackingRef, BETWEEN_HEAD_READS,
+        apply_default_branch_proposal, ensure_default_worktree_with_post_add_hook,
+        exact_tracking_ref, observe_head, parse_git_version, propose_remote_default_branch,
+        record_remote_head, repository_identity, supports_symref_update, valid_remote_branch,
+        DefaultBranchSource, ObservedHead, RemoteQuery, RemoteSilence, TrackingRef,
+        BETWEEN_HEAD_READS,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -9721,6 +9749,98 @@ mod tests {
 
     mod default_worktree {
         use super::*;
+
+        /// A repository whose resolved default `main` is a local branch no
+        /// worktree holds: the main checkout stays on `topic`.
+        fn vacant_main_default(fixture: &GitFixture, name: &str) -> (PathBuf, DefaultBranch) {
+            let repo = fixture.repo(name);
+            git_ok(&repo, &[OsStr::new("branch"), OsStr::new("main")]);
+            fixture.remote_head(&repo, "origin", "main");
+            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(default.local_ref, "refs/heads/main");
+            (repo, default)
+        }
+
+        /// Review 24-03 HIGH: compensation starts at the add boundary. A
+        /// failure injected after `git worktree add` succeeded, before the
+        /// helper returns, removes that worktree with plain `git worktree
+        /// remove` and returns the injected error.
+        #[test]
+        fn ensure_default_compensates_a_failure_inside_the_helper() {
+            let fixture = GitFixture::new();
+            let (repo, default) = vacant_main_default(&fixture, "inner compensation");
+            let snapshot = discover_repository(&repo).unwrap();
+            let managed = fixture.root.join("inner-managed/primary-1");
+            let before = crate::testing::worktree_porcelain(&repo);
+
+            let error = ensure_default_worktree_with_post_add_hook(
+                &snapshot,
+                &default,
+                &managed,
+                &unscoped(),
+                |path| {
+                    assert!(path.is_dir(), "the hook runs after the add");
+                    Err(EnsureDefaultWorktreeError::Verification(
+                        "injected after add".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, EnsureDefaultWorktreeError::Verification(detail)
+                    if detail == "injected after add"),
+                "{error:?}"
+            );
+            assert!(!managed.exists(), "no worktree is left at the managed path");
+            assert_eq!(crate::testing::worktree_porcelain(&repo), before);
+            git_ok(
+                &repo,
+                &[
+                    OsStr::new("rev-parse"),
+                    OsStr::new("--verify"),
+                    OsStr::new("refs/heads/main^{commit}"),
+                ],
+            );
+        }
+
+        /// When the compensating plain removal fails too, here because the
+        /// new worktree holds an untracked file, the helper says so with
+        /// `Uncompensated` naming the managed path, and the worktree stays.
+        #[test]
+        fn ensure_default_compensates_reports_an_uncompensated_worktree() {
+            let fixture = GitFixture::new();
+            let (repo, default) = vacant_main_default(&fixture, "inner uncompensated");
+            let snapshot = discover_repository(&repo).unwrap();
+            let managed = fixture.root.join("inner-stranded/primary-1");
+
+            let error = ensure_default_worktree_with_post_add_hook(
+                &snapshot,
+                &default,
+                &managed,
+                &unscoped(),
+                |path| {
+                    std::fs::write(path.join("untracked"), b"retain me\n").unwrap();
+                    Err(EnsureDefaultWorktreeError::Verification(
+                        "injected after add".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, EnsureDefaultWorktreeError::Uncompensated { path, .. }
+                    if path == &managed),
+                "{error:?}"
+            );
+            let canonical = managed.canonicalize().unwrap();
+            assert!(discover_repository(&repo)
+                .unwrap()
+                .worktrees
+                .iter()
+                .any(|record| record.path == canonical));
+            assert!(managed.join("untracked").is_file());
+        }
 
         #[test]
         fn reuses_main_then_existing_linked_worktree() {

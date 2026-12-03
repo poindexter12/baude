@@ -1130,6 +1130,62 @@ pub fn head_fingerprint(common_dir: &Path) -> HeadFingerprint {
     HeadFingerprint { entries }
 }
 
+/// A default worktree [`open_default_worktree`] created: the main worktree
+/// to run compensation from and the managed path it created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedDefault {
+    pub main_worktree: PathBuf,
+    pub path: PathBuf,
+}
+
+/// What [`open_default_worktree`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedDefault {
+    pub checkout: CheckoutKey,
+    pub created: Option<CreatedDefault>,
+    pub outcome: DefaultOutcome,
+}
+
+/// Why [`open_default_worktree`] opened no default.
+#[derive(Debug)]
+pub enum OpenDefaultError {
+    Unresolved(String),
+    Held(HeldReason),
+    Removed,
+    Ensure(git::EnsureDefaultWorktreeError),
+    Discovery(GatherDefaultError),
+    Verification(String),
+    Transition(DefaultTransitionError),
+    Uncompensated { path: PathBuf, cause: String },
+}
+
+impl fmt::Display for OpenDefaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for OpenDefaultError {}
+
+/// Open the repository's default row, creating its worktree when none exists.
+pub fn open_default_worktree(
+    state: &mut RepositoryState,
+    repository: RepositoryKey,
+    facts: &DefaultFacts,
+) -> Result<OpenedDefault, OpenDefaultError> {
+    open_default_worktree_with_hooks(state, repository, facts, |_| Ok(()), |_, _| {})
+}
+
+pub(crate) fn open_default_worktree_with_hooks(
+    _state: &mut RepositoryState,
+    _repository: RepositoryKey,
+    _facts: &DefaultFacts,
+    _after_add: impl FnOnce(&Path) -> Result<(), git::EnsureDefaultWorktreeError>,
+    _before_commit: impl FnOnce(&Path, &mut RepositoryState),
+) -> Result<OpenedDefault, OpenDefaultError> {
+    Err(OpenDefaultError::Verification("not implemented".into()))
+}
+
 impl DefaultRow {
     /// The [`DefaultState`] this default row is in.
     pub fn state(&self) -> DefaultState {
@@ -1929,6 +1985,332 @@ mod tests {
         assert_fingerprint_changes(&common, "git switch in a plain repository", || {
             git_in(&repo, &["switch", "-q", "-c", "other"]);
         });
+    }
+
+    // ---- plan 24-03 Task 3: creation only on an explicit open ----
+
+    /// A real clone whose main checkout is on `feature`, recorded as Main,
+    /// so the default `main` is not created.
+    fn not_created(f: &Fixture) -> (DefaultRowRepo, RepositoryState, RepositoryKey, CheckoutKey) {
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let (mut state, repository) = saved_state(&repo);
+        let main = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        assert_eq!(
+            plan_default_transition(&state, repository, &gather(&state, repository)).default_row,
+            Some(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        (repo, state, repository, main)
+    }
+
+    /// Worktrees Git lists on `refs/heads/main`.
+    fn on_main(repo: &Path) -> usize {
+        testing::worktree_porcelain(repo)
+            .lines()
+            .filter(|line| *line == "branch refs/heads/main")
+            .count()
+    }
+
+    #[test]
+    fn open_default_creates_a_managed_worktree_on_explicit_open() {
+        let f = Fixture::new("open-create");
+        let (repo, mut state, repository, main) = not_created(&f);
+        let heads = testing::branch_heads(&repo.clone);
+        let facts = gather(&state, repository);
+
+        let opened = open_default_worktree(&mut state, repository, &facts).expect("open creates");
+        let created = opened.created.clone().expect("a worktree was created");
+        let physical = state
+            .physical_key(repository)
+            .expect("physical key")
+            .to_owned();
+        assert_eq!(
+            created.path,
+            git::managed_default_worktree_path(&physical, opened.checkout.get())
+        );
+        assert_eq!(created.main_worktree, repo.clone);
+        assert_eq!(
+            git_in(&created.path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert_eq!(
+            opened.outcome.default_row,
+            DefaultRow::Checkout(opened.checkout)
+        );
+        let default_row = row(&state, opened.checkout);
+        assert_eq!(default_row.role, CheckoutRole::PrimaryDefault);
+        assert!(default_row.managed_by_baude);
+        assert_eq!(default_row.lifecycle(), &CheckoutLifecycle::Inactive);
+        assert_eq!(
+            default_row.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(row(&state, main).role, CheckoutRole::Main);
+        assert_saveable(&state);
+
+        let facts = gather(&state, repository);
+        let outcome =
+            apply_default_transition(&mut state, repository, &facts).expect("apply after creation");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(opened.checkout));
+        assert_eq!(
+            git_in(&repo.clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+        assert_eq!(on_main(&repo.clone), 1);
+    }
+
+    #[test]
+    fn open_default_adopts_a_worktree_another_actor_created() {
+        let f = Fixture::new("open-adopt");
+        let (repo, mut state, repository, _main) = not_created(&f);
+        let stale = gather(&state, repository);
+        let other = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("other-actor"),
+            &[],
+            Some("main"),
+        );
+
+        let opened = open_default_worktree(&mut state, repository, &stale)
+            .expect("open adopts the other actor's worktree");
+        assert_eq!(opened.created, None);
+        let adopted = row(&state, opened.checkout);
+        assert_eq!(adopted.observed_path, PersistedPath::from_path(&other));
+        assert_eq!(adopted.role, CheckoutRole::PrimaryDefault);
+        assert!(!adopted.managed_by_baude);
+        assert_eq!(
+            opened.outcome.default_row,
+            DefaultRow::Checkout(opened.checkout)
+        );
+        assert_eq!(on_main(&repo.clone), 1);
+        assert_saveable(&state);
+    }
+
+    #[test]
+    fn open_default_returns_the_main_row_when_main_is_back_on_default() {
+        let f = Fixture::new("open-main-back");
+        let (repo, mut state, repository, main) = not_created(&f);
+        let stale = gather(&state, repository);
+        git_in(&repo.clone, &["switch", "-q", "main"]);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+
+        let opened = open_default_worktree(&mut state, repository, &stale)
+            .expect("open returns the main row");
+        assert_eq!(opened.created, None);
+        assert_eq!(opened.checkout, main);
+        assert_eq!(row(&state, main).role, CheckoutRole::PrimaryDefault);
+        assert_eq!(opened.outcome.default_row, DefaultRow::Checkout(main));
+        assert!(
+            opened
+                .outcome
+                .reobserved
+                .contains(&(main, Some("main".to_owned()))),
+            "{:?}",
+            opened.outcome.reobserved
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_saveable(&state);
+    }
+
+    #[test]
+    fn open_default_refuses_held_removed_and_unresolved() {
+        let f = Fixture::new("open-refuse");
+        let (repo, state, repository, _main) = not_created(&f);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let facts = gather(&state, repository);
+        let refusals: Vec<(&str, DefaultFacts)> = vec![
+            ("unresolved", {
+                let mut facts = facts.clone();
+                facts.default = Err(DefaultBranchUnavailable::NoCandidate {
+                    remotes: vec!["origin".into()],
+                });
+                facts
+            }),
+            ("removed", {
+                let mut facts = facts.clone();
+                facts.removed_primary = Some(repo.clone.clone());
+                facts
+            }),
+        ];
+        for (label, facts) in refusals {
+            let mut attempt = state.clone();
+            let error = open_default_worktree(&mut attempt, repository, &facts).unwrap_err();
+            match (label, &error) {
+                ("unresolved", OpenDefaultError::Unresolved(reason)) => {
+                    assert_eq!(error.to_string(), *reason);
+                    assert_eq!(
+                        *reason,
+                        facts.default.as_ref().unwrap_err().public_message()
+                    );
+                }
+                ("removed", OpenDefaultError::Removed) => {
+                    assert!(error.to_string().contains("removed from baude"), "{error}");
+                }
+                _ => panic!("{label}: {error:?}"),
+            }
+            assert_eq!(attempt, state, "{label}");
+            assert_eq!(
+                testing::worktree_porcelain(&repo.clone),
+                porcelain,
+                "{label}"
+            );
+        }
+
+        // Held: another workspace's managed worktree has the default.
+        let held_repo = testing::default_row_clone(&f.subdir("held"));
+        git_in(&held_repo.clone, &["switch", "-q", "-c", "feature"]);
+        let base = crate::git::worktrees_base();
+        std::fs::create_dir_all(base.join("other")).expect("create other workspace");
+        add_worktree(
+            &held_repo.clone,
+            &base.join("other").join("default"),
+            &[],
+            Some("main"),
+        );
+        let (mut held_state, held_repository) = saved_state(&held_repo);
+        push_row(
+            &mut held_state,
+            held_repository,
+            CheckoutRole::Main,
+            false,
+            &held_repo.clone,
+            Some("feature"),
+        );
+        let held_porcelain = testing::worktree_porcelain(&held_repo.clone);
+        let mut held_facts = gather(&held_state, held_repository);
+        held_facts.scope = ManagedScope::new(base, "this");
+        let before = held_state.clone();
+        let error =
+            open_default_worktree(&mut held_state, held_repository, &held_facts).unwrap_err();
+        match &error {
+            OpenDefaultError::Held(reason @ HeldReason::OtherWorkspace(held)) => {
+                assert_eq!(held.workspace, "other");
+                assert_eq!(error.to_string(), reason.to_string());
+            }
+            other => panic!("expected Held OtherWorkspace, got {other:?}"),
+        }
+        assert_eq!(held_state, before);
+        assert_eq!(
+            testing::worktree_porcelain(&held_repo.clone),
+            held_porcelain
+        );
+    }
+
+    #[test]
+    fn open_default_compensates_when_its_own_commit_fails() {
+        let f = Fixture::new("open-compensate");
+        let (repo, mut state, repository, _main) = not_created(&f);
+        let before = state.clone();
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let facts = gather(&state, repository);
+
+        let error = open_default_worktree_with_hooks(
+            &mut state,
+            repository,
+            &facts,
+            |_| Ok(()),
+            |_, next| {
+                let duplicate = next.checkouts.last().expect("the new row").clone();
+                next.checkouts.push(duplicate);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OpenDefaultError::Transition(DefaultTransitionError::Refused(_))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(state, before);
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(on_main(&repo.clone), 0);
+    }
+
+    #[test]
+    fn open_default_reports_an_uncompensated_worktree_when_its_own_cleanup_fails() {
+        let f = Fixture::new("open-uncompensated");
+        let (repo, mut state, repository, _main) = not_created(&f);
+        let before = state.clone();
+        let facts = gather(&state, repository);
+        let expected = git::managed_default_worktree_path(
+            state.physical_key(repository).expect("physical key"),
+            state
+                .clone()
+                .allocate_checkout_key()
+                .expect("next checkout key")
+                .get(),
+        );
+
+        // The outer layer: its own validate_for_save refuses after the
+        // untracked file makes the plain removal refuse too.
+        let error = open_default_worktree_with_hooks(
+            &mut state,
+            repository,
+            &facts,
+            |_| Ok(()),
+            |path, next| {
+                std::fs::write(path.join("untracked"), b"retain me\n").expect("write untracked");
+                let duplicate = next.checkouts.last().expect("the new row").clone();
+                next.checkouts.push(duplicate);
+            },
+        )
+        .unwrap_err();
+        let OpenDefaultError::Uncompensated { path, .. } = &error else {
+            panic!("expected Uncompensated, got {error:?}");
+        };
+        assert_eq!(path, &expected);
+        assert!(path.join("untracked").is_file());
+        assert_eq!(state, before);
+        assert_eq!(on_main(&repo.clone), 1);
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("git worktree remove"), "{message}");
+        assert!(!message.contains('('), "{message}");
+
+        // The inner layer: an uncompensated failure inside
+        // ensure_default_worktree passes through as the same variant.
+        let f = Fixture::new("open-uncompensated-inner");
+        let (repo, mut state, repository, _main) = not_created(&f);
+        let before = state.clone();
+        let facts = gather(&state, repository);
+        let expected = git::managed_default_worktree_path(
+            state.physical_key(repository).expect("physical key"),
+            state
+                .clone()
+                .allocate_checkout_key()
+                .expect("next checkout key")
+                .get(),
+        );
+        let error = open_default_worktree_with_hooks(
+            &mut state,
+            repository,
+            &facts,
+            |path| {
+                std::fs::write(path.join("untracked"), b"retain me\n").expect("write untracked");
+                Err(git::EnsureDefaultWorktreeError::Verification(
+                    "injected after add".into(),
+                ))
+            },
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, OpenDefaultError::Uncompensated { path, .. } if path == &expected),
+            "{error:?}"
+        );
+        assert_eq!(state, before);
+        assert_eq!(on_main(&repo.clone), 1);
     }
 
     // ---- Task 2: every holder of the default branch ----
