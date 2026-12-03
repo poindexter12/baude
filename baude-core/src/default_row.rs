@@ -773,6 +773,17 @@ fn folder_name(path: &Path) -> String {
 /// Only the role, the observed branch and the retained session branch of
 /// existing rows are written; a lifecycle and an owned runtime never are.
 ///
+/// Commit contract every caller follows (reviews 24-02 and 24-06 cycle 3),
+/// under one repository reservation: stage the role changes with this
+/// function, verify the affected rows with [`reverify_transitioned_rows`],
+/// record the results with [`record_reverified_rows`], then commit once.
+/// Nothing is published, cached or broadcast until that single final save,
+/// the protection lift included, has written. A caller that committed the
+/// demotion and the lift separately would need a durable pending-recheck
+/// record, because the next scan does not select an already-demoted row
+/// again; no caller does that, and plans 24-04, 24-05 and 24-06 each commit
+/// once.
+///
 /// Concurrency (PIN-05): the same facts give the same roles. A second apply
 /// over the same facts changes nothing and adopts nothing, so a crash
 /// between apply and save recomputes the same result on the next run, and
@@ -899,23 +910,92 @@ pub fn apply_default_transition(
     })
 }
 
-/// Re-check every protected row a transition re-roled or re-observed.
+/// Run the verified reconcile for every row `outcome` re-roled, re-observed
+/// or adopted whose stored lifecycle is a protection a fresh reconcile can
+/// lift: `Protected` with `IdentityChanged`, `BranchChanged` or `Detached`.
+///
+/// Each runs `git::reconcile_checkout` with the repository row's common
+/// directory and the row's path and branch as the transition left them, so a
+/// lift needs the same verified evidence `lifecycle` always requires: the
+/// common directory, the path and the lock state checked before branches.
+/// Changes no state, and runs no Git at all when no affected row is
+/// protected, so an ordinary tick costs nothing.
+///
+/// Split from [`record_reverified_rows`] so the daemon can run this Git half
+/// with its manager lock released (plan 24-06); the TUI calls both in a row
+/// (plan 24-04). The commit contract is on [`apply_default_transition`].
 pub fn reverify_transitioned_rows(
     state: &RepositoryState,
     repository: RepositoryKey,
     outcome: &DefaultOutcome,
 ) -> Vec<(CheckoutKey, Result<(), ReconciliationUnavailable>)> {
-    let _ = (state, repository, outcome);
-    Vec::new()
+    let Some(common_dir) = state
+        .repositories
+        .iter()
+        .find(|saved| saved.key == repository)
+        .map(|saved| saved.observed_common_dir.to_path_buf())
+    else {
+        return Vec::new();
+    };
+    let mut affected: Vec<CheckoutKey> = Vec::new();
+    let keys = outcome
+        .changes
+        .iter()
+        .map(|change| change.checkout)
+        .chain(outcome.reobserved.iter().map(|(key, _)| *key))
+        .chain(outcome.adopted);
+    for key in keys {
+        if !affected.contains(&key) {
+            affected.push(key);
+        }
+    }
+    affected
+        .into_iter()
+        .filter_map(|key| row_of(state, key))
+        .filter(|row| row.repository_key == repository)
+        .filter(|row| crate::lifecycle::lifts_on_reconcile(row))
+        .map(|row| {
+            let result = git::reconcile_checkout(
+                &common_dir,
+                &row.observed_path.to_path_buf(),
+                row.observed_branch.as_deref(),
+            )
+            .map(|_| ());
+            (row.key, result)
+        })
+        .collect()
 }
 
-/// Record the results of [`reverify_transitioned_rows`].
+/// Record each [`reverify_transitioned_rows`] result through
+/// `lifecycle::record_checkout_reconciliation`, on a clone committed only
+/// after `validate_for_save` passes. Returns how many lifecycles changed; a
+/// refusal leaves `state` unchanged.
+///
+/// A result whose reconcile verified lifts a branch-shaped protection; one
+/// that still refuses keeps the row protected with its recovery state, or
+/// relabels a stale `IdentityChanged` to the branch cause Git now shows.
 pub fn record_reverified_rows(
     state: &mut RepositoryState,
     results: &[(CheckoutKey, Result<(), ReconciliationUnavailable>)],
 ) -> Result<usize, DefaultTransitionError> {
-    let _ = (state, results);
-    Ok(0)
+    if results.is_empty() {
+        return Ok(0);
+    }
+    let mut next = state.clone();
+    let mut changed = 0;
+    for (key, result) in results {
+        let before = row_of(&next, *key).map(|row| row.lifecycle().clone());
+        crate::lifecycle::record_checkout_reconciliation(&mut next, *key, result)
+            .map_err(DefaultTransitionError::Refused)?;
+        let after = row_of(&next, *key).map(|row| row.lifecycle().clone());
+        if before != after {
+            changed += 1;
+        }
+    }
+    next.validate_for_save()
+        .map_err(DefaultTransitionError::Refused)?;
+    *state = next;
+    Ok(changed)
 }
 
 impl DefaultRow {
@@ -3137,7 +3217,7 @@ mod tests {
             &repo.clone,
             Some("main"),
         );
-        let mut apply = |state: &mut RepositoryState| {
+        let apply = |state: &mut RepositoryState| {
             let facts = gather(state, repository);
             let outcome = apply_default_transition(state, repository, &facts).expect("apply");
             assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
@@ -3361,7 +3441,7 @@ mod tests {
         );
         // Each step's Git command has already run; the facts read before the
         // apply must equal the facts read after it.
-        let mut step = |state: &mut RepositoryState, label: &str| {
+        let step = |state: &mut RepositoryState, label: &str| {
             let before = git_facts(&repo.clone);
             let facts = gather(state, repository);
             let outcome = apply_default_transition(state, repository, &facts)
