@@ -1,10 +1,10 @@
 ---
 phase: 24-pinned-default-rows
-fixed_at: 2026-12-03T11:20:47Z
+fixed_at: 2026-12-03T11:42:07Z
 review_path: .planning/phases/24-pinned-default-rows/24-REVIEW.md
-iteration: 2
-findings_in_scope: 5
-fixed: 5
+iteration: 3
+findings_in_scope: 2
+fixed: 2
 skipped: 0
 status: all_fixed
 ---
@@ -268,3 +268,72 @@ Both gates ran in the main checkout, on HEAD d2a419a, one after the other. Each 
 _Fixed: 2026-12-03T11:20:47Z_
 _Fixer: Claude (gsd-code-fixer)_
 _Iteration: 2_
+
+---
+
+# Iteration 3
+
+**Fixed at:** 2026-12-03T11:42:07Z
+**Source review:** .planning/phases/24-pinned-default-rows/24-REVIEW.md, the final re-review at 9d934b9
+**Iteration:** 3, the last one
+
+**Summary:**
+- Findings in scope: 2. These are WR-01 and IN-01. The orchestrator asked for IN-01 too.
+- Fixed: 2
+- Skipped: 0
+
+I checked both findings against the code at 9d934b9 and both were real. For each one I wrote the test first and watched it fail on the cause the finding names. Then I fixed it, and the test and fix went into one commit. Fixes ran in the main checkout, because `workflow.use_worktrees` is false.
+
+WR-01 changes how restore handles state. A person should confirm that logic, even though tests guard it. Status: fixed, requires human verification.
+
+## Fixed Issues
+
+### WR-01: The all-or-nothing revert is per row, so a split decision can leave two `PrimaryDefault` rows in one repository
+
+**Files modified:** `baude/src/app.rs`
+**Commit:** 138f5a1
+**Applied fix:** `revert_deferred_defaults` now decides once for each memo, which means once for each repository's staged default change, instead of once per row.
+- It works the revert out on a clone of the state. It walks every staged row in reverse order through a new helper, `revert_staged_row`, and swaps the clone in only when every row reverts.
+- `revert_staged_row` sorts what a staging changed into three field groups: the role, the branch (observed branch and session branch), and the lift (lifecycle, active intent and health). It checks only the groups that staging actually changed (`before != after`), and puts only those back. The lift group still goes through `default_row::revert_reverified_lifecycle`. A group the staging did not change keeps whatever the row holds now, so a role-only row no longer blocks on an unrelated lifecycle change.
+- When any row fails the check, or is gone, the whole change stays as it is and `persistence_dirty` is set.
+- The live session branch is reverted only for rows whose branch group was reverted. The transition moves the live branch and the row's `session.branch` together, so the two stay in step.
+
+Working on a clone keeps a memo that `defer_default` merged from two transitions correct. Walking in reverse order puts the later staging's `before` back before the earlier staging's `after` is compared.
+
+**Where I departed from the review's snippet:** when the change is kept, its adopted rows are kept too. The review's sketch drops them in both branches. Dropping them would keep part of a transition that the guard has just decided to keep whole. Validation does not refuse either result. Keeping them is what "keep the whole transition" says, and it is what the next save writes. In the revert branch, adopted rows are dropped as before.
+
+**Tests:** I added a fixture, `relaunch_with_a_default_swap`. In it the main checkout moves from `main` to `topic` and the linked worktree switches onto `main`, so restore's single transition demotes the main row and promotes the linked one.
+- `default_row_restore_failed_write_keeps_a_swap_whole_when_the_promoted_row_changed`: the linked row's drift is stored as a protection, so the transition's re-check lifts it. The hook marks the promoted row active, which changes a group the transition touched. The assertions are that `validate_for_save` is `Ok`, main stays `Main` on `topic`, linked stays `PrimaryDefault` on `main` and `Active`, and persistence is dirty.
+- `default_row_restore_failed_write_reverts_a_swap_past_an_untouched_change`: there is no stored protection, so the transition touches only role and branch. The hook marks the promoted row active. The assertions are that `validate_for_save` is `Ok`, both rows get back their on-disk role and branch, which are `PrimaryDefault` and `ManagedBranch`, and the linked row keeps its newer `Active` lifecycle.
+- Before the fix, both tests failed with `Err(DuplicateRole { repository_key: RepositoryKey(1), role: PrimaryDefault })`. The existing restore tests still pass, including `..._keeps_a_row_changed_since_whole` and `..._reverts_the_lifted_protection`.
+
+### IN-01: The PWA names the removed default without its branch, unlike the row above it and the remote TUI
+
+**Files modified:** `bauded/web/removal.js`, `bauded/web/sw.js`, `bauded/src/web.rs`, `bauded/web/tests/removal.test.js`
+**Commit:** e07b668
+**Applied fix:** `confirmationView` now names rows through one `withBranch` mapping, label then `⎇` then branch. "rows dropped" and "default checkout removed" both use it. The lines are still raw text, and `renderConfirmation` escapes each one through `escapeHtml`. A row the index cannot resolve keeps its bare label. `sw.js` CACHE is now `baude-v11`, and the parity test in `bauded/src/web.rs` pins `baude-v11` and checks that `baude-v10` is gone.
+
+**Tests:**
+- `confirmation_view_names_a_removed_default_checkout` now expects `repo:topic ⎇ refs/heads/topic`, the same line "rows dropped" shows, and expects that line in the rendered HTML.
+- The new test `confirmation_view_escapes_the_removed_default_branch` gives the row a hostile branch. The view must keep the branch as raw text, and the HTML must hold only its `escapeHtml` form, with no `<img`. A row the index cannot name must render as `checkout 99`.
+- Before the fix, both tests failed on the missing branch.
+
+## Verification
+
+Both gates ran in the main checkout, on HEAD e07b668, one after the other. Each exit code was captured directly, with no pipe.
+
+- `scripts/gate.sh`: exit 0, log `/private/tmp/claude-503/-Users-joese-Code-github-com-poindexter12-baude/c627b286-f55c-47ca-9a70-76a8fb72a32f/scratchpad/gate-fix3.log`.
+  - 1497 nextest tests passed and 1 was skipped.
+  - The PWA node suites ran 98 tests and all passed.
+  - The real-roots check passed.
+- `scripts/gate.sh --linux`: exit 0, log `/private/tmp/claude-503/-Users-joese-Code-github-com-poindexter12-baude/c627b286-f55c-47ca-9a70-76a8fb72a32f/scratchpad/gate-fix3-linux.log`.
+  - Ran in `rust:1-bookworm` as uid 1000.
+  - 1497 nextest tests passed and 1 was skipped.
+  - The PWA node suites ran 98 tests and all passed.
+  - The real-roots check passed.
+
+---
+
+_Fixed: 2026-12-03T11:42:07Z_
+_Fixer: Claude (gsd-code-fixer)_
+_Iteration: 3_
