@@ -10352,6 +10352,165 @@ mod tests {
             assert_eq!(recorded_origin_head(&fixture.repo_path), None);
         }
     }
+
+    /// The default row in the daemon (phase 24 plan 06): the shared
+    /// default-row rule runs in the daemon's poll pass, at admission, reopen
+    /// and removal, and `GET /rows` serves its description.
+    mod default_row_api {
+        use super::*;
+
+        /// One real repository behind a persisting daemon. Fields drop in
+        /// declaration order, so the root directory goes last, after the
+        /// redirects and the manager.
+        pub(super) struct DefaultRowFixture {
+            pub(super) app: Router,
+            pub(super) shared: Shared,
+            pub(super) topology: baude_core::testing::DefaultRowRepo,
+            pub(super) workspace: Workspace,
+            pub(super) _repo: FixtureRepo,
+            pub(super) root: FixtureRoot,
+        }
+
+        impl Drop for DefaultRowFixture {
+            fn drop(&mut self) {
+                removal_teardown(&self.shared, &self.root);
+            }
+        }
+
+        impl DefaultRowFixture {
+            /// The main checkout, as discovery reports it.
+            pub(super) fn clone_path(&self) -> PathBuf {
+                self.topology.clone.clone()
+            }
+        }
+
+        /// Build `build`'s repository under a fresh isolated root and the
+        /// literal `claude` workspace, then a persisting daemon over it. No
+        /// session is admitted yet.
+        pub(super) fn default_row_fixture_with(
+            label: &str,
+            build: impl FnOnce(&Path) -> baude_core::testing::DefaultRowRepo,
+        ) -> DefaultRowFixture {
+            let root = removal_root(label);
+            let redirect = baude_core::testing::TestRedirect::new(&root);
+            let identity = baude_core::workspace::override_for_test(
+                &baude_core::persist::Config {
+                    workspace: Some("claude".to_string()),
+                    ..baude_core::persist::Config::default()
+                },
+                None,
+            );
+            let topology = build(&root);
+            let repo = FixtureRepo {
+                repo: topology.clone.clone(),
+                _identity: identity,
+                _redirect: redirect,
+            };
+            let (workspace, shared, app) = removal_daemon(&root);
+            DefaultRowFixture {
+                app,
+                shared,
+                topology,
+                workspace,
+                _repo: repo,
+                root,
+            }
+        }
+
+        /// A real clone on `main` with `origin/HEAD` recorded.
+        pub(super) fn default_row_fixture(label: &str) -> DefaultRowFixture {
+            default_row_fixture_with(label, baude_core::testing::default_row_clone)
+        }
+
+        /// The only repository parent `GET /rows` serves.
+        pub(super) async fn only_repository(app: &Router) -> serde_json::Value {
+            let rows = rows_body(app).await;
+            let repositories = rows["repositories"].as_array().unwrap();
+            assert_eq!(repositories.len(), 1, "{rows}");
+            repositories[0].clone()
+        }
+
+        /// The checkout entry of `parent` whose key is `key`.
+        pub(super) fn checkout_entry(
+            parent: &serde_json::Value,
+            key: CheckoutKey,
+        ) -> serde_json::Value {
+            parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["checkout_key"] == key.get())
+                .cloned()
+                .unwrap_or_else(|| panic!("no checkout {} in {parent}", key.get()))
+        }
+
+        /// The `GET /sessions` entry whose id is `id`.
+        pub(super) async fn session_entry(app: &Router, id: u64) -> serde_json::Value {
+            let response = app.clone().oneshot(get("/sessions")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let sessions = body_json(response).await;
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no session {id}: {sessions}"))
+        }
+
+        /// One daemon default-row poll pass, as the poll thread runs it.
+        pub(super) fn poll(shared: &Shared) -> usize {
+            crate::manager::poll_default_rows(shared)
+        }
+
+        /// PIN-01, PIN-02, PIN-05 tracer: a real `git switch` in a
+        /// daemon-admitted main checkout moves the default in `GET /rows`
+        /// after one unlocked poll pass, the running session kept and no
+        /// worktree created.
+        #[tokio::test]
+        async fn default_row_rows_follow_a_main_checkout_switch() {
+            let fixture = default_row_fixture("default-follow");
+            let clone = fixture.clone_path();
+            let (id, key, _) = admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // The admission transition is Task 2's; one pass establishes it here.
+            poll(&fixture.shared);
+
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(
+                parent["default"],
+                serde_json::json!({
+                    "state": "checkout",
+                    "checkout_key": key.get(),
+                    "branch": "main",
+                    "path": clone.display().to_string(),
+                    "reason": null,
+                }),
+                "{parent}"
+            );
+
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            assert_eq!(poll(&fixture.shared), 1, "one pass applies the switch");
+
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "feature", "{parent}");
+            assert_eq!(entry["session_id"], id, "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], serde_json::Value::Null);
+            assert_eq!(session_entry(&fixture.app, id).await["branch"], "feature");
+            assert_eq!(
+                baude_core::testing::worktree_porcelain(&clone),
+                porcelain,
+                "no worktree was created"
+            );
+            assert_eq!(poll(&fixture.shared), 0, "nothing changed since the pass");
+        }
+    }
 }
 
 #[cfg(test)]

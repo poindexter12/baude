@@ -610,6 +610,11 @@ pub enum RefreshCommitRefusal {
     Busy,
 }
 
+/// One default-row poll pass. Compile-only seam until plan 24-06 Task 1.
+pub fn poll_default_rows(_shared: &Shared) -> usize {
+    0
+}
+
 /// Lock the manager, recovering from poisoning (a panicked handler must not
 /// take the whole daemon's session list with it).
 pub fn lock(shared: &Shared) -> MutexGuard<'_, Manager> {
