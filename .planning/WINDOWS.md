@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 12
+open_count: 10
 waived_count: 0
-fixed_count: 5
+fixed_count: 7
 total_count: 17
-last_updated: 2026-12-03T05:56:45.710Z
+last_updated: 2026-12-03T06:26:09.115Z
 ---
 
 # Broken Windows Ledger
@@ -30,8 +30,8 @@ last_updated: 2026-12-03T05:56:45.710Z
 | 13 | 18 | unmet-truth | scripts/gate.sh |  | scripts/gate.sh --linux exits 1 on this macOS host: cargo test after cargo clippy in the same bind-mounted target dir hits E0463 can't find crate for already-built dependency crates, a Docker Desktop bind-mount visibility race; the same gate script passes with CARGO_TARGET_DIR on container-local disk, exit 0 on f1351d2 | open |  | 2026-11-04T01:17:56.062Z |  |
 | 14 | 18 | unmet-truth | scripts/gate.sh |  | scripts/gate.sh --linux exits 1 on a macOS host: cargo test step hits E0463 for already-built crates, a Docker Desktop bind-mount visibility race in the container target dir; fix is CARGO_TARGET_DIR off the bind mount | open |  | 2026-11-04T01:19:42.031Z |  |
 | 15 | 21 | deviation | bauded/web/app.js | 715 | 21-05: renderRowsList options.keyless is tested but app.js does not pass it; unclaimed sessions are listed by app.js with no other sessions heading | open |  | 2026-11-12T17:08:47.780Z |  |
-| 16 | 24 | stub | baude-core/src/default_row.rs | 318 | DefaultNotice is defined but never emitted; notices is always empty until plan 24-02 | open |  | 2026-12-03T05:56:45.342Z |  |
-| 17 | 24 | stub | baude-core/src/default_row.rs | 598 | A PrimaryDefault at a linked path Git still lists but off the default branch is left unchanged until plan 24-02 demotes it | open |  | 2026-12-03T05:56:45.710Z |  |
+| 16 | 24 | stub | baude-core/src/default_row.rs | 318 | DefaultNotice is defined but never emitted; notices is always empty until plan 24-02 | fixed |  | 2026-12-03T05:56:45.342Z | 2026-12-03T06:26:06.975Z |
+| 17 | 24 | stub | baude-core/src/default_row.rs | 598 | A PrimaryDefault at a linked path Git still lists but off the default branch is left unchanged until plan 24-02 demotes it | fixed |  | 2026-12-03T05:56:45.710Z | 2026-12-03T06:26:09.115Z |
 
 ````json
 [
@@ -237,10 +237,10 @@ last_updated: 2026-12-03T05:56:45.710Z
     "file": "baude-core/src/default_row.rs",
     "line": 318,
     "description": "DefaultNotice is defined but never emitted; notices is always empty until plan 24-02",
-    "status": "open",
+    "status": "fixed",
     "reason": "",
     "recorded_at": "2026-12-03T05:56:45.342Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-03T06:26:06.975Z",
     "milestone": "v3.0"
   },
   {
@@ -250,10 +250,10 @@ last_updated: 2026-12-03T05:56:45.710Z
     "file": "baude-core/src/default_row.rs",
     "line": 598,
     "description": "A PrimaryDefault at a linked path Git still lists but off the default branch is left unchanged until plan 24-02 demotes it",
-    "status": "open",
+    "status": "fixed",
     "reason": "",
     "recorded_at": "2026-12-03T05:56:45.710Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-03T06:26:09.115Z",
     "milestone": "v3.0"
   }
 ]

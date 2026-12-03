@@ -150,7 +150,7 @@ Plans:
   4. No transition switches, resets or deletes anything in any checkout or worktree; when the default branch is checked out where baude cannot use it (for example another workspace's managed worktree, per #149), the default row shows that reason instead of a guessed branch
   5. For every repository and after each of the switches above, the TUI sidebar, the daemon `GET /rows` response and the PWA name the same default row on the same branch
 
-**Plans:** 1/8 plans executed
+**Plans:** 2/8 plans executed
 **UI hint**: yes
 
 Plans:
@@ -158,7 +158,7 @@ Plans:
 - [x] 24-01-PLAN.md — baude-core default_row: one shared rule and clone-validated apply; main-checkout switches, reuse, adoption, held, suppressed, removed, unresolved and missing defaults; describe_default and TUI/daemon parity
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 24-02-PLAN.md — baude-made default worktree switched away becomes a removable managed row with a notice; no-Git-mutation invariant; BranchBinding::Transitions and the inverted follow tests
+- [x] 24-02-PLAN.md — baude-made default worktree switched away becomes a removable managed row with a notice; no-Git-mutation invariant; BranchBinding::Transitions and the inverted follow tests
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 24-03-PLAN.md — detached main checkout resolves from origin; stat-only HEAD fingerprint proven on both Git versions; open_default_worktree creates only on open and adopts on a race
@@ -215,7 +215,7 @@ Plans:
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
-| 24. Pinned Default Rows | v3.0 | 1/8 | In Progress | - |
+| 24. Pinned Default Rows | v3.0 | 2/8 | In Progress | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 

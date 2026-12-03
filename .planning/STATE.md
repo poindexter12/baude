@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 24-01-PLAN.md
-last_updated: "2026-12-03T05:57:18.933Z"
+stopped_at: Completed 24-02-PLAN.md
+last_updated: "2026-12-03T06:29:38.638Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: ecb9511dd6578c8cb2af8eb7a8668e6232bb74cb
+state_head: c638ec5d5a50aac3b5b87f532b5b7eaa76826e93
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 15
-  completed_plans: 8
+  completed_plans: 9
   percent: 25
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 24 — Pinned Default Rows
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-03 — Executing 24-01
@@ -144,6 +144,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 23 P06 | 26 min | 3 tasks | 4 files |
 | Phase 23 P07 | 13 min | 2 tasks | 2 files |
 | Phase 24 P01 | 16min | 3 tasks | 5 files |
+| Phase 24 P02 | 27min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -364,6 +365,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: 24-01: holder arms run suppression first, then verified usability, then retention; a linked holder is usable only on an Ok reconcile_checkout of its path
 - [Phase 24]: 24-01: a missing PrimaryDefault is retained as Held Unusable only while its saved branch is the resolved default and nothing else holds it; otherwise it is demoted to ManagedBranch
 - [Phase 24]: 24-01: PIN requirements left Pending after the core rule; surfaces in 24-03 to 24-08 complete them
+- [Phase 24]: 24-02: DefaultNotice is emitted only for a demoted baude-made row whose own HEAD moved; notices are planned as DefaultTransition.notify and filled in by the apply once the resulting default is known
+- [Phase 24]: 24-02: BranchBinding::Transitions for PrimaryDefault - reconciliation and plan_reopen never re-observe a default row's drift; callers run apply_default_transition first, then reverify_transitioned_rows and record_reverified_rows, then save once
+- [Phase 24]: 24-02: a Detached refusal on a row recorded detached is consistent on every binding; record_checkout_reconciliation never writes Protected beside Launching, Running or Stopping
 
 ### Pending Todos
 
@@ -469,8 +473,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T05:57:08.526Z
-Stopped at: Completed 24-01-PLAN.md
+Last session: 2026-12-03T06:29:38.513Z
+Stopped at: Completed 24-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
