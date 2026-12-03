@@ -13783,12 +13783,14 @@ mod tests {
         kill_all_and_reap(&mut app);
     }
 
-    /// SQ-5, end to end: the user runs `git switch` in their own primary
-    /// checkout and reopens the repository. Before, re-admission marked the
-    /// repository "identity changed" and refused its topology; now the
-    /// primary follows the branch and nothing new is created under it.
+    /// SQ-5 under Phase 24 (PIN-02): the user runs `git switch` in their
+    /// own primary checkout and reopens the repository. The same row stays
+    /// the main checkout's row, now Main on the branch the user chose, and
+    /// available; nothing is created under it and the default row, on main,
+    /// is not created yet. Inverted from
+    /// `admit_repository_follows_a_git_switch_in_the_unmanaged_primary`.
     #[test]
-    fn admit_repository_follows_a_git_switch_in_the_unmanaged_primary() {
+    fn admit_repository_keeps_a_switched_main_checkout_as_main_and_moves_the_default() {
         let fixture = admission_repo("primary-follows-switch");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
@@ -13827,8 +13829,10 @@ mod tests {
         let rows_before = app.repository_state.checkouts.len();
 
         git(&repo, &["switch", "-q", "-c", "chore/other"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
         app.admit_repository(&repo)
             .expect("re-admission after a git switch is not an error");
+        let repository = app.repository_state.repositories[0].key;
 
         assert_eq!(
             app.repository_state.repositories[0].health,
@@ -13840,7 +13844,8 @@ mod tests {
             .checkouts
             .iter()
             .find(|checkout| checkout.key == primary_key)
-            .expect("the same primary row");
+            .expect("the same row");
+        assert_eq!(primary.role, CheckoutRole::Main, "the main checkout's row");
         assert_eq!(
             primary.observed_branch.as_deref(),
             Some("refs/heads/chore/other")
@@ -13850,8 +13855,14 @@ mod tests {
         assert_eq!(
             app.repository_state.checkouts.len(),
             rows_before,
-            "no managed default worktree is created under the user's primary"
+            "no row is added"
         );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree is created"
+        );
+        assert_eq!(app.default_row(repository), Some(&not_created("main")));
         assert!(app
             .repository_state
             .checkouts
@@ -14993,12 +15004,14 @@ mod tests {
         (app, state_root, key)
     }
 
-    /// DEFR-05, ROADMAP success criterion 5 on refresh: `r` on a repository
-    /// parent asks the remote in the background, and the answer corrects a
-    /// stale recorded HEAD. Health comes from reconciling the checkout, and
-    /// the existing default row is not moved (Phase 24 moves rows).
+    /// DEFR-05, ROADMAP success criterion 5 on refresh, under Phase 24: `r`
+    /// on a repository parent asks the remote in the background, and the
+    /// answer corrects a stale recorded HEAD. Health comes from reconciling
+    /// the checkout. The corrected default moves the default row: the main
+    /// checkout, still on main, stays at its path as the main row, and the
+    /// default row on release is not created yet (PIN-02).
     #[test]
-    fn refresh_default_corrects_a_stale_recorded_head() {
+    fn refresh_default_corrects_a_stale_recorded_head_and_moves_the_default() {
         let fixture = admission_repo_cloned("refresh-correct");
         let clone = fixture.path().to_path_buf();
         let (mut app, _state_root, key) = refresh_app(&fixture);
@@ -15010,6 +15023,7 @@ mod tests {
             .find(|checkout| checkout.key == primary_before)
             .map(|checkout| checkout.observed_path.clone());
         move_remote_default_to_fetched_release(&fixture, &clone);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         let pending = app.default_resolution_pending(key);
@@ -15023,13 +15037,16 @@ mod tests {
             .repository_state
             .checkouts
             .iter()
-            .find(|checkout| Some(checkout.key) == primary_after)
+            .find(|checkout| checkout.key == primary_before)
             .map(|checkout| {
                 (
+                    checkout.role,
                     checkout.observed_path.clone(),
                     checkout.observed_branch.clone(),
                 )
             });
+        let default = app.default_row(key).cloned();
+        let after = baude_core::testing::worktree_porcelain(&clone);
         kill_all_and_reap(&mut app);
 
         assert!(
@@ -15048,19 +15065,18 @@ mod tests {
             "message: {message:?}"
         );
         assert_eq!(health, Some(RepositoryHealth::Available));
-        assert_eq!(
-            primary_after,
-            Some(primary_before),
-            "the default row is kept"
-        );
+        assert_eq!(primary_after, None, "no row is the default any more");
         assert_eq!(
             row_after,
             Some((
+                CheckoutRole::Main,
                 path_before.expect("primary path"),
                 Some("refs/heads/main".to_string())
             )),
-            "the default row stays on main at the same path"
+            "the main checkout stays on main at the same path as the main row"
         );
+        assert_eq!(default, Some(not_created("release")));
+        assert_eq!(after, porcelain, "the refresh created no worktree");
     }
 
     /// The binding named for review: `r` on any repository parent,
@@ -15540,63 +15556,54 @@ mod tests {
         );
     }
 
-    /// T-23-49 and T-23-57: after the user repairs a failed add, r derives
-    /// the default row and saves it, Inactive, with no session started and
-    /// no reservation left behind, so Enter then opens it.
+    /// T-23-49 and T-23-57 under Phase 24: after the user repairs a failed
+    /// add, `r` admits the repository and saves its rows, Inactive, with no
+    /// session started and no reservation left behind. The main checkout is
+    /// on `trunk`, off the default branch, so no worktree is created and the
+    /// default row on main is not created yet (CONTEXT Creation); Enter on
+    /// the parent then opens the main row.
     #[test]
-    fn refresh_default_derives_the_default_row_after_a_failed_add() {
+    fn refresh_default_repairs_a_failed_add_without_creating_the_default() {
         let fixture = admission_repo("refresh-repair");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
         repair_remote(&fixture, &repo);
         let sessions_before = app.sessions.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&repo);
         let health = repository_health(&app, key);
-        let primary = app
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| {
-                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| {
-                (
-                    checkout.key,
-                    checkout.observed_branch.clone(),
-                    baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
-                )
-            });
+        let main_row = row_at_path(&app, &repo).map(|checkout| {
+            (
+                checkout.key,
+                checkout.role,
+                checkout.observed_branch.clone(),
+                baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
+            )
+        });
+        let default = app.default_row(key).cloned();
         let saved = saved_state_at(&state_root);
         let saved_health = saved
             .repositories
             .iter()
             .find(|repository| repository.key == key)
             .map(|repository| repository.health.clone());
-        let saved_primary = saved
+        let main_key = main_row.as_ref().map(|(key, ..)| *key);
+        let saved_main = saved
             .checkouts
             .iter()
-            .find(|checkout| {
-                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| {
-                (
-                    checkout.key,
-                    checkout.observed_branch.clone(),
-                    checkout.lifecycle().clone(),
-                )
-            });
-        let primary_key = primary.as_ref().map(|(key, _, _)| *key);
+            .find(|checkout| Some(checkout.key) == main_key)
+            .map(|checkout| (checkout.role, checkout.lifecycle().clone()));
         let runtime_after_refresh =
-            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+            main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
         let sessions_after_refresh = app.sessions.len();
+        let after = baude_core::testing::worktree_porcelain(&repo);
 
         press_on_repository(&mut app, key, KeyCode::Enter);
-        let runtime_after_enter =
-            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let runtime_after_enter = main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
         let enter_message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
 
@@ -15605,19 +15612,21 @@ mod tests {
             Some(RepositoryHealth::Available),
             "message: {message:?}"
         );
-        let (_, branch, capability) =
-            primary.unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
-        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        let (_, role, branch, capability) =
+            main_row.unwrap_or_else(|| panic!("the main row is admitted; message: {message:?}"));
+        assert_eq!(role, CheckoutRole::Main);
+        assert_eq!(branch.as_deref(), Some("refs/heads/trunk"));
         assert_eq!(
             capability,
             Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
-            "the derived row is authorized to reopen"
+            "the admitted row is authorized to reopen"
         );
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("default checkout ready, press enter to open it")),
+                .is_some_and(|m| m.contains("not created yet")),
             "message: {message:?}"
         );
         assert_eq!(
@@ -15626,14 +15635,11 @@ mod tests {
             "durable health"
         );
         assert_eq!(
-            saved_primary,
-            Some((
-                primary_key.expect("primary key"),
-                Some("refs/heads/main".to_string()),
-                CheckoutLifecycle::Inactive
-            )),
-            "the state file holds the derived default row, Inactive"
+            saved_main,
+            Some((CheckoutRole::Main, CheckoutLifecycle::Inactive)),
+            "the state file holds the main row, Inactive"
         );
+        assert_eq!(after, porcelain, "no worktree is created");
         assert_eq!(
             runtime_after_refresh, None,
             "the refresh started no session"
@@ -15644,7 +15650,7 @@ mod tests {
         );
         assert!(
             runtime_after_enter.is_some(),
-            "enter opens the derived row; message: {enter_message:?}"
+            "enter opens the main row; message: {enter_message:?}"
         );
     }
 
@@ -15698,12 +15704,12 @@ mod tests {
         );
     }
 
-    /// T-23-58 (review cycle 3, 23-06 MEDIUM): a save that fails after the
-    /// repair created a managed default worktree removes that worktree
-    /// again, keeping the branch the add created, so a retry creates it
-    /// anew and saves it as baude-managed.
+    /// T-23-58 under Phase 24: the repair creates no worktree, so a save
+    /// that fails rolls memory back with nothing to compensate, and a retry
+    /// saves the rows. The compensation of a created default worktree moves
+    /// to the explicit open, plan 24-05.
     #[test]
-    fn refresh_default_repair_save_failure_removes_the_worktree_it_created() {
+    fn refresh_default_repair_save_failure_creates_no_worktree() {
         let fixture = admission_repo("refresh-repair-save-fails");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
@@ -15713,18 +15719,25 @@ mod tests {
             None,
             "no local main yet"
         );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
 
         app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let dirty = app.persistence_dirty;
-        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
-        let primary_on_disk = saved_state_at(&state_root)
+        let rows_in_memory = app
+            .repository_state
             .checkouts
             .iter()
-            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
-        let worktrees = worktree_list(&repo);
+            .filter(|checkout| checkout.repository_key == key)
+            .count();
+        let rows_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == key)
+            .count();
+        let after = baude_core::testing::worktree_porcelain(&repo);
         let main_branch = rev_parse(&repo, "refs/heads/main");
 
         app.atomic_failure_for_test = None;
@@ -15736,8 +15749,9 @@ mod tests {
         let retried = saved_state_at(&state_root)
             .checkouts
             .into_iter()
-            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
-        let worktrees_after_retry = worktree_list(&repo);
+            .filter(|checkout| checkout.repository_key == key)
+            .collect::<Vec<_>>();
+        let after_retry = baude_core::testing::worktree_porcelain(&repo);
         kill_all_and_reap(&mut app);
 
         assert!(
@@ -15747,28 +15761,22 @@ mod tests {
             "message: {message:?}"
         );
         assert!(dirty, "persistence is marked dirty");
-        assert_eq!(primary_in_memory, None, "no default row in memory");
-        assert!(!primary_on_disk, "no default row in the state file");
-        assert_eq!(
-            worktrees.matches("worktree ").count(),
-            1,
-            "only the main worktree is registered:\n{worktrees}"
-        );
-        assert!(
-            main_branch.is_some(),
-            "the add ran and plain removal kept the branch it created"
-        );
+        assert_eq!(rows_in_memory, 0, "memory rolls back");
+        assert_eq!(rows_on_disk, 0, "no row in the state file");
+        assert_eq!(after, porcelain, "no worktree is created");
+        assert_eq!(main_branch, None, "no branch is created");
         assert!(!dirty_after_save, "the save after repair succeeds");
-        let retried =
-            retried.unwrap_or_else(|| panic!("the retry saves a default row: {retry_message:?}"));
-        assert!(retried.managed_by_baude, "the retried row is baude-managed");
-        let retried_path = retried.observed_path.to_path_buf();
-        assert!(retried_path.is_dir(), "its worktree exists");
         assert!(
-            worktrees_after_retry.contains(&format!("worktree {}", retried_path.display())),
-            "and Git lists it:\n{worktrees_after_retry}"
+            !retried.is_empty(),
+            "the retry saves the rows: {retry_message:?}"
         );
-        assert_eq!(retried.lifecycle(), &CheckoutLifecycle::Inactive);
+        assert!(
+            retried
+                .iter()
+                .all(|row| row.role != CheckoutRole::PrimaryDefault),
+            "the default is not created"
+        );
+        assert_eq!(after_retry, porcelain, "the retry creates no worktree");
     }
 
     /// Review 23 WR-01: the repair's derivation fails before its save, here
@@ -15840,13 +15848,15 @@ mod tests {
         );
     }
 
-    /// Decided (review cycle 2, 23-06 MEDIUM): a refresh reconciles the
-    /// default checkout exactly as startup and reopen do, so a switch made
-    /// outside baude is recorded on the row, which keeps its path. The
-    /// primary is closed first, as it is at startup, so the state file holds
-    /// what the reconciliation recorded rather than a live session's branch.
+    /// Phase 24 restatement of review cycle 2, 23-06 MEDIUM: a refresh runs
+    /// the shared transition before it reconciles, so a switch made outside
+    /// baude in the main checkout makes its row, at the same path, the main
+    /// row on the new branch, and the default row on main is not created
+    /// yet. The primary is closed first, as it is at startup, so the state
+    /// file holds what the transition recorded rather than a live session's
+    /// branch.
     #[test]
-    fn refresh_default_observes_an_external_switch_like_any_reconcile() {
+    fn refresh_default_observes_an_external_switch_through_the_transition() {
         let fixture = admission_repo_cloned("refresh-observes-switch");
         let clone = fixture.path().to_path_buf();
         let (mut app, state_root, key) = refresh_app(&fixture);
@@ -15865,6 +15875,7 @@ mod tests {
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&clone);
+        let default = app.default_row(key).cloned();
         let saved = saved_state_at(&state_root)
             .checkouts
             .into_iter()
@@ -15885,10 +15896,11 @@ mod tests {
                 path_before,
                 Some("refs/heads/feature".to_string()),
                 Some("feature".to_string()),
-                CheckoutRole::PrimaryDefault
+                CheckoutRole::Main
             )),
-            "the row records the switch and keeps its path; message: {message:?}"
+            "the row records the switch, keeps its path and is the main row; message: {message:?}"
         );
+        assert_eq!(default, Some(not_created("main")));
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
         assert!(
             message.as_deref().is_some_and(|m| !m.contains("moved")),
@@ -23248,5 +23260,614 @@ mod tests {
             last_message(&app)
         );
         kill_all_and_reap(&mut app);
+    }
+
+    /// The branch a default row names, when it names one.
+    fn default_row_branch(row: Option<&baude_core::default_row::DefaultRow>) -> Option<String> {
+        use baude_core::default_row::DefaultRow;
+        match row? {
+            DefaultRow::NotCreated { branch } | DefaultRow::Held { branch, .. } => {
+                Some(branch.clone())
+            }
+            DefaultRow::Checkout(_) | DefaultRow::Unresolved { .. } | DefaultRow::Removed => None,
+        }
+    }
+
+    fn not_created(branch: &str) -> baude_core::default_row::DefaultRow {
+        baude_core::default_row::DefaultRow::NotCreated {
+            branch: branch.into(),
+        }
+    }
+
+    /// The row of `repository` at `path`.
+    fn row_at_path(app: &App, path: &Path) -> Option<SavedCheckout> {
+        let persisted = PersistedPath::from_path(&path.canonicalize().unwrap());
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == persisted)
+            .cloned()
+    }
+
+    /// Select checkout `key` and press `code` the way a user does.
+    fn press_on_checkout(app: &mut App, key: CheckoutKey, code: KeyCode) {
+        app.selected_id = Some(SelId::Checkout(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// PIN-01: `n` on a clone whose main checkout is on the default branch
+    /// makes that checkout the default row and creates no worktree.
+    #[test]
+    fn default_row_admission_on_default_creates_no_worktree() {
+        let fixture = admission_repo_cloned("default-admit-on-default");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository row");
+        let row = row_at_path(&app, &clone).expect("the main checkout's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::PrimaryDefault);
+        assert!(!row.managed_by_baude, "the user's own checkout");
+        assert!(runtime.is_some(), "the default row is opened");
+        assert_eq!(after, porcelain, "admission created no worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(row.key))
+        );
+    }
+
+    /// PIN-02, CONTEXT FU-1, review 24-04 HIGH: with the main checkout off
+    /// the default branch, admission opens the admitted path's row, which
+    /// needs admission to release its reservation before reopen reserves,
+    /// and creates no worktree.
+    #[test]
+    fn default_row_admission_off_default_opens_the_admitted_path() {
+        let fixture = admission_repo_cloned("default-admit-off-default");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let runtime = app.admit_repository(&clone).expect("admission");
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let row = row_at_path(&app, &clone).expect("the main checkout's row");
+        let live = app.runtime_checkouts.get(&row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(runtime.is_some(), "admission opened a row");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(live, runtime, "the main row has the live session");
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(after, porcelain, "admission created no worktree");
+    }
+
+    /// Review 24-04 HIGH: a re-admission whose transition changes nothing
+    /// still saves the rows its sweep added.
+    #[test]
+    fn default_row_admission_saves_swept_rows_when_the_default_is_unchanged() {
+        let fixture = admission_repo_cloned("default-admit-swept");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("first admission");
+        let extra = fixture.root().join("wt-extra");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "extra",
+                extra.to_str().unwrap(),
+            ],
+        );
+        app.admit_repository(&clone).expect("second admission");
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        let extra = PersistedPath::from_path(&extra.canonicalize().unwrap());
+        let swept = saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == extra)
+            .expect("the swept row is in the state file");
+        assert_eq!(swept.role, CheckoutRole::ManagedBranch);
+        assert_eq!(swept.observed_branch.as_deref(), Some("refs/heads/extra"));
+    }
+
+    /// Review 24-04 cycle 2 HIGH: admission saves once against the baseline
+    /// taken before the repository row was inserted, so a save that fails
+    /// before replacement rolls the new parent back too.
+    #[test]
+    fn default_row_admission_save_failure_rolls_back_the_new_repository_row() {
+        let fixture = admission_repo_cloned("default-admit-save-fails");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let file_before = std::fs::read(&state_file).ok();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        let result = app.admit_repository(&clone);
+        let repositories = app.repository_state.repositories.len();
+        let checkouts = app.repository_state.checkouts.len();
+        let sessions = app.sessions.len();
+        let defaults = app.default_rows.len();
+        let file_after = std::fs::read(&state_file).ok();
+
+        app.atomic_failure_for_test = None;
+        let retry = app.admit_repository(&clone);
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        assert!(result.is_err(), "the failed save is reported");
+        assert_eq!(repositories, 0, "the new repository row is rolled back");
+        assert_eq!(checkouts, 0, "no checkout row is left");
+        assert_eq!(sessions, 0, "no session started");
+        assert_eq!(defaults, 0, "no default is cached");
+        assert_eq!(file_after, file_before, "the state file is unchanged");
+        assert!(retry.is_ok(), "the retry admits: {retry:?}");
+        assert_eq!(saved.repositories.len(), 1, "the retry saves the parent");
+        assert!(!saved.checkouts.is_empty(), "and its rows");
+    }
+
+    /// A relaunch fixture whose first App ran the PrimaryDefault main
+    /// checkout and, when `linked` is set, the linked worktree too, both
+    /// left active in the state file. Returns the main row's key, the
+    /// linked row's key and the repository key.
+    fn relaunch_with_active_rows(
+        fx: &RelaunchFixture,
+        linked: bool,
+    ) -> (
+        CheckoutKey,
+        Option<CheckoutKey>,
+        baude_core::repository::RepositoryKey,
+    ) {
+        let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+        let main_runtime = first.admit_repository(&fx.repo).expect("admission");
+        assert!(main_runtime.is_some(), "the default row is opened");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked_key = linked.then(|| {
+            let key = row_at_path(&first, &fx.linked).expect("linked row").key;
+            first.ensure_primary(key).expect("open the linked row");
+            assert!(first.runtime_checkouts.contains_key(&key));
+            key
+        });
+        let repository = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+        assert_eq!(
+            checkout_row_by_key(&first, main).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+        (main, linked_key, repository)
+    }
+
+    /// Review 24-04 cycle 2 HIGH: restore's transitions are published only
+    /// after Phase A's one write.
+    #[test]
+    fn default_row_restore_publishes_only_after_the_restore_write() {
+        let fx = relaunch_fixture("default-restore-publish");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, _, repository) = relaunch_with_active_rows(&fx, false);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let failed_default = failing.default_row(repository).cloned();
+        let failed_message = last_message(&failing).map(str::to_owned);
+        let failed_role = checkout_row_by_key(&failing, main).role;
+        kill_all_and_reap(&mut failing);
+        drop(failing);
+
+        let mut restored = relaunch_app(&fx, fx.root.join("outside"));
+        restored.restore();
+        let default = restored.default_row(repository).cloned();
+        let saved = saved_row(&fx.state_root, main);
+        kill_all_and_reap(&mut restored);
+
+        assert_eq!(
+            failed_default, None,
+            "nothing is published before the write"
+        );
+        assert!(
+            !is_default_notice(failed_message.as_deref()),
+            "no default message: {failed_message:?}"
+        );
+        assert_eq!(
+            failed_role,
+            CheckoutRole::PrimaryDefault,
+            "the staged role is reverted with the failed write"
+        );
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/topic"));
+    }
+
+    /// Review 24-04 cycle 3 HIGH: with two active rows in one repository the
+    /// second reopen computes over the first one's staged change, so
+    /// nothing is published when the one write fails, and the App's state
+    /// describes the same default as the file.
+    #[test]
+    fn default_row_restore_two_active_rows_publish_nothing_until_the_write() {
+        let fx = relaunch_fixture("default-restore-two-rows");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked, repository) = relaunch_with_active_rows(&fx, true);
+        assert!(linked.is_some());
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let default = failing.default_row(repository).cloned();
+        let message = last_message(&failing).map(str::to_owned);
+        let described = baude_core::default_row::describe_default(
+            &failing.repository_state,
+            repository,
+            failing.default_row(repository),
+        );
+        let saved = saved_state_at(&fx.state_root);
+        let on_disk = baude_core::default_row::describe_default(&saved, repository, None);
+        kill_all_and_reap(&mut failing);
+
+        assert_eq!(default, None, "nothing is published");
+        assert!(
+            !is_default_notice(message.as_deref()),
+            "no default message: {message:?}"
+        );
+        let main_on_disk = saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == main)
+            .expect("main row on disk");
+        assert_eq!(main_on_disk.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            main_on_disk.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(described, on_disk, "memory describes what the file holds");
+    }
+
+    /// Review 24-04 cycle 3 HIGH: a restore write refused for one row is
+    /// retried after that row is isolated, and the memo is published only
+    /// after the retry writes.
+    #[test]
+    fn default_row_restore_isolated_retry_publishes_after_the_retry_write() {
+        let fx = relaunch_fixture("default-restore-isolated");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked, repository) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut restored = relaunch_app(&fx, fx.root.join("outside"));
+        restored.atomic_failure_for_test = Some(persist::AtomicFailure::RefusedRow(
+            ValidationRow::Checkout(linked),
+        ));
+        restored.restore();
+        let attempts = restored.save_attempts_for_test.get();
+        let default = restored.default_row(repository).cloned();
+        let saved = saved_row(&fx.state_root, main);
+        kill_all_and_reap(&mut restored);
+
+        assert_eq!(attempts, 2, "one refused write, then the isolated retry");
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/topic"));
+    }
+
+    /// Review 24-03 cycle 2 HIGH, orchestrator ruling: after `r` records the
+    /// remote's answer, the TUI resolves the default offline over the refs as
+    /// recorded, which is what the daemon's next pass resolves, and the
+    /// message names both when they differ.
+    #[test]
+    fn default_row_refresh_converges_with_the_offline_resolution() {
+        let fixture = admission_repo_cloned("default-refresh-converges");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let origin = root.join("origin.git");
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+
+        let fork = root.join("fork.git");
+        std::fs::create_dir_all(&fork).unwrap();
+        git(&fork, &["init", "--bare", "-q", "-b", "develop"]);
+        let fork_url = fork.to_str().unwrap();
+        git(&clone, &["push", "-q", fork_url, "HEAD:refs/heads/develop"]);
+        git(&clone, &["push", "-q", fork_url, "HEAD:refs/heads/release"]);
+        git(&clone, &["remote", "add", "fork", fork_url]);
+        git(&clone, &["fetch", "-q", "fork"]);
+        git(&clone, &["remote", "set-head", "fork", "develop"]);
+        git(&clone, &["branch", "-q", "release"]);
+        git(
+            &clone,
+            &[
+                "branch",
+                "-q",
+                "--set-upstream-to",
+                "fork/release",
+                "release",
+            ],
+        );
+        git(
+            &clone,
+            &["push", "-q", "origin", "release:refs/heads/release"],
+        );
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(key).cloned();
+        let snapshot = baude_core::git::discover_repository(&clone).unwrap();
+        let independent = baude_core::default_row::gather_default_facts(
+            &snapshot.main_worktree,
+            &snapshot.common_dir,
+        )
+        .expect("gather after the refresh")
+        .default
+        .expect("resolves after the refresh");
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            default_row_branch(default.as_ref()).as_deref(),
+            Some(independent.local_branch.as_str()),
+            "the TUI's default row follows the offline resolution; message: {message:?}"
+        );
+        let message = message.expect("a refresh message");
+        assert!(
+            message.contains("release"),
+            "the refresh summary: {message}"
+        );
+        if independent.local_branch != "release" {
+            assert!(
+                message.contains(&format!(
+                    "the default row follows {} from {}",
+                    independent.local_branch, independent.remote
+                )),
+                "the message names the branch the default row follows: {message}"
+            );
+        }
+    }
+
+    /// CONTEXT FU-1, review 24-08 LOW: with the default removed, a
+    /// launch-directory admission of a sibling worktree still opens that
+    /// worktree's row, shows the removed message, creates nothing and lifts
+    /// no suppression.
+    #[test]
+    fn default_row_admission_with_a_removed_default_opens_the_admitted_path() {
+        let fixture = admission_repo_cloned("default-admit-removed");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let kept = root.join("wt-kept");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/kept",
+                kept.to_str().unwrap(),
+            ],
+        );
+        git(&clone, &["switch", "-q", "-c", "other"]);
+        let removed = root.join("old-default");
+        std::fs::create_dir_all(&removed).unwrap();
+        let common_dir = common_dir_of(&clone);
+        baude_core::suppression::suppress_primary(
+            &baude_core::persist::config_dir(),
+            &removed,
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let mut app = App::new(kept.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root);
+        app.restore();
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let row = row_at_path(&app, &kept).expect("the sibling's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let message = last_message(&app).map(str::to_owned);
+        let still_removed = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            runtime.is_some(),
+            "the admitted path's row is opened; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("was removed; open that folder to bring it back")),
+            "message: {message:?}"
+        );
+        assert_eq!(after, porcelain, "no worktree is created");
+        assert!(still_removed.is_some(), "no suppression is lifted");
+    }
+
+    /// CONTEXT FU-1: launch-directory admission with the main checkout off
+    /// the default branch creates no worktree, on the first start and on the
+    /// next.
+    #[test]
+    fn default_row_launch_directory_admission_creates_no_worktree() {
+        let fixture = admission_repo_cloned("default-launch-no-worktree");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let state_root = fixture.root().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let launch = |state_root: &Path| {
+            let mut app = App::new(clone.clone());
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.to_path_buf());
+            app
+        };
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let mut first = launch(&state_root);
+        first.restore();
+        let after_first = baude_core::testing::worktree_porcelain(&clone);
+        let first_rows = first.repository_state.checkouts.len();
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let mut second = launch(&state_root);
+        second.restore();
+        let after_second = baude_core::testing::worktree_porcelain(&clone);
+        let second_rows = second.repository_state.checkouts.len();
+        kill_all_and_reap(&mut second);
+
+        assert_eq!(
+            after_first, porcelain,
+            "the first start created no worktree"
+        );
+        assert_eq!(after_second, porcelain, "the second start created none");
+        assert_eq!(first_rows, 1, "only the main checkout's row");
+        assert_eq!(second_rows, 1);
+    }
+
+    /// PIN-02 reuse: the user's own worktree on the default branch becomes
+    /// the default row at admission, and the admitted main path's row opens.
+    #[test]
+    fn default_row_admission_reuses_a_worktree_on_default() {
+        let fixture = admission_repo_cloned("default-admit-reuse");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let runtime = app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let reused = row_at_path(&app, &wt_main).expect("the reused row");
+        let main_row = row_at_path(&app, &clone).expect("the main row");
+        let main_runtime = app.runtime_checkouts.get(&main_row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(reused.role, CheckoutRole::PrimaryDefault);
+        assert!(!reused.managed_by_baude, "the user's own worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(reused.key))
+        );
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert!(runtime.is_some());
+        assert_eq!(main_runtime, runtime, "the admitted main path's row opens");
+    }
+
+    /// CONTEXT Creation: repairing a failed add with `r` while the main
+    /// checkout is off the default branch saves the rows Inactive, starts
+    /// no session and creates no worktree; the default is not created.
+    #[test]
+    fn default_row_refresh_repair_creates_no_worktree() {
+        let fixture = admission_repo("default-refresh-repair");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let sessions = app.sessions.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let after = baude_core::testing::worktree_porcelain(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(key).cloned();
+        let sessions_after = app.sessions.len();
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            after, porcelain,
+            "no worktree is created; message: {message:?}"
+        );
+        assert_eq!(sessions_after, sessions, "no session starts");
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        let rows: Vec<_> = saved
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == key)
+            .collect();
+        assert!(!rows.is_empty(), "the repair saves the rows");
+        assert!(
+            rows.iter()
+                .all(|row| row.lifecycle() == &CheckoutLifecycle::Inactive),
+            "every row is saved Inactive: {rows:?}"
+        );
+    }
+
+    /// Reopen runs the shared transition before it reconciles, so a closed
+    /// default row whose main checkout was switched reopens as the main row.
+    #[test]
+    fn default_row_reopen_runs_the_transition() {
+        let fixture = admission_repo_cloned("default-reopen-transition");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, _key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        close_primary(&mut app, primary);
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        press_on_checkout(&mut app, primary, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned);
+        let row = checkout_row_by_key(&app, primary).clone();
+        let runtime = app.runtime_checkouts.get(&primary).copied();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(row.health(), &CheckoutHealth::Available);
+        assert!(
+            !matches!(row.lifecycle(), CheckoutLifecycle::Protected(_)),
+            "not protected: {:?}",
+            row.lifecycle()
+        );
+        assert!(runtime.is_some(), "the row reopened; message: {message:?}");
+    }
+
+    /// CONTEXT Detached-main: a main checkout detached at first admission is
+    /// admitted as its Main row with no branch and opened; the default is
+    /// not created.
+    #[test]
+    fn default_row_admission_of_a_detached_main_opens_its_main_row() {
+        let fixture = admission_repo_cloned("default-admit-detached");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "--detach"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let result = app.admit_repository(&clone);
+        let message = last_message(&app).map(str::to_owned);
+        let repository = repository_key_of(&app, &common_dir_of(&clone));
+        let row = row_at_path(&app, &clone);
+        let runtime = row
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        kill_all_and_reap(&mut app);
+
+        let runtime_result = result.unwrap_or_else(|error| panic!("admission: {error}"));
+        let row = row.unwrap_or_else(|| panic!("a Main row; message: {message:?}"));
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(row.observed_branch, None);
+        assert_eq!(row.session.branch, None);
+        assert!(runtime.is_some(), "the main row is opened");
+        assert_eq!(runtime, runtime_result);
+        assert_eq!(default, Some(not_created("main")));
     }
 }
