@@ -933,7 +933,14 @@ mod tests {
                 archived: false,
             },
         )]);
-        let rows = project_local(&state, &decorations);
+        // The default a transition decided: since review 24 WR-02 a role
+        // alone names no default.
+        let defaults = HashMap::from([(
+            project_a,
+            baude_core::default_row::DefaultRow::Checkout(default),
+        )]);
+        let rows =
+            super::project_local_with_standalones(&state, &decorations, &HashMap::new(), &defaults);
         let ids: Vec<_> = rows.iter().map(LocalRow::id).collect();
 
         assert_eq!(

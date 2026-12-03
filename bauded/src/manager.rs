@@ -963,7 +963,7 @@ pub struct Manager {
     /// The default-branch refreshes running now, by repository.
     default_refreshes: DefaultRefreshSlots,
     /// Each repository's published default row (phase 24). Written only by
-    /// `publish_default` and the failure memo, dropped by
+    /// `publish_default` and the failure memo, made due by
     /// `forget_default_row`; `rows()` reads it and nothing else.
     default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
     /// Test-only: where the next poll passes park, and the gate they wait on.
@@ -2814,7 +2814,7 @@ impl Manager {
         };
         if let Some(failure) = failure {
             // The admission stays committed; the next pass retries, because
-            // no entry is left for a failed or skipped transition.
+            // the entry of a failed or skipped transition is left due.
             self.forget_default_row(repository);
             eprintln!(
                 "default row {}: the admission transition did not apply: {failure}",
@@ -5420,11 +5420,23 @@ impl Manager {
             .collect()
     }
 
-    /// Drop `repository`'s cache entry, so the next pass gathers it afresh.
+    /// Make `repository`'s cache entry due, so the next pass gathers it
+    /// afresh, while keeping the row it last published, so `GET /rows`
+    /// never falls back to an unverified role in between (review 24 WR-02).
     /// Called where the daemon writes or lifts the repository's suppression
-    /// entries, commits a removal in it, or finishes a refresh of it.
+    /// entries, commits a removal in it, or finishes a refresh of it. A
+    /// repository no longer in state loses its entry.
     pub fn forget_default_row(&mut self, repository: RepositoryKey) {
-        self.default_rows.remove(&repository);
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if known {
+            self.mark_default_due(repository);
+        } else {
+            self.default_rows.remove(&repository);
+        }
     }
 
     /// Make `repository`'s cache entry due for the next pass, keeping the
@@ -5693,8 +5705,8 @@ impl Manager {
     ///
     /// `held` is the caller's reservation of `repository`, as reopen and
     /// removal pass theirs, so nothing re-reserves. With none, one is taken
-    /// here; a busy repository is logged and gets no cache entry, so the
-    /// next pass retries.
+    /// here; a busy repository is logged and its cache entry is left due,
+    /// so the next pass retries.
     pub(crate) fn transition_default_locked(
         &mut self,
         repository: RepositoryKey,

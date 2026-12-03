@@ -1539,8 +1539,12 @@ fn short_branch(branch: &str) -> &str {
 /// Describe `repository`'s default row for every surface.
 ///
 /// `cached` is the [`DefaultRow`] the last transition returned. With none,
-/// the description derives from roles: the `PrimaryDefault` row when one
-/// exists, otherwise `None`; a `Main` row is never the default.
+/// nothing is described and no row is labelled default until a transition
+/// has run: a `PrimaryDefault` role alone cannot tell a usable default from
+/// one the transition retains for a locked, prunable or missing holder,
+/// which must never read as a usable checkout on its saved branch (review
+/// 24-01 cycle 2 HIGH, review 24 WR-02). Callers therefore keep a decided
+/// row while they wait for a recheck rather than dropping it.
 ///
 /// - `Checkout`: that row's key, path and short observed branch, which the
 ///   transition has just re-observed to the resolved default, `None` when
@@ -1562,23 +1566,22 @@ pub fn describe_default(
             checkout.repository_key == repository && checkout.role == CheckoutRole::PrimaryDefault
         })
     };
-    let description = match cached {
-        None => checkout_description(primary()?),
-        Some(DefaultRow::Checkout(key)) => checkout_description(
+    let description = match cached? {
+        DefaultRow::Checkout(key) => checkout_description(
             row_of(state, *key).filter(|row| row.repository_key == repository)?,
         ),
-        Some(DefaultRow::NotCreated { branch }) => DefaultDescription {
+        DefaultRow::NotCreated { branch } => DefaultDescription {
             state: DefaultState::NotCreated,
             checkout: None,
             path: None,
             branch: Some(branch.clone()),
             reason: None,
         },
-        Some(DefaultRow::Held {
+        DefaultRow::Held {
             branch,
             reason,
             retained,
-        }) => DefaultDescription {
+        } => DefaultDescription {
             state: DefaultState::Held,
             checkout: *retained,
             path: retained
@@ -1588,7 +1591,7 @@ pub fn describe_default(
             branch: Some(branch.clone()),
             reason: Some(reason.to_string()),
         },
-        Some(DefaultRow::Unresolved { reason }) => {
+        DefaultRow::Unresolved { reason } => {
             let retained = primary();
             DefaultDescription {
                 state: DefaultState::Unresolved,
@@ -1599,7 +1602,7 @@ pub fn describe_default(
                 reason: Some(reason.clone()),
             }
         }
-        Some(DefaultRow::Removed) => DefaultDescription {
+        DefaultRow::Removed => DefaultDescription {
             state: DefaultState::Removed,
             checkout: None,
             path: None,
@@ -3763,8 +3766,12 @@ mod tests {
         (state, repository, repo)
     }
 
+    /// Review 24 WR-02, replacing the derive-from-roles rule: with no
+    /// transition decided, nothing is described, not even a PrimaryDefault
+    /// row, because a role alone cannot tell a usable default from one the
+    /// transition retains for a locked, prunable or missing holder.
     #[test]
-    fn parity_describe_default_from_roles_before_first_transition() {
+    fn parity_describe_default_names_nothing_before_first_transition() {
         let (mut state, repository, repo) = described_state();
         let main = push_row(
             &mut state,
@@ -3780,7 +3787,7 @@ mod tests {
             "a Main row is never the default"
         );
         state.checkouts.retain(|checkout| checkout.key != main);
-        let primary = push_row(
+        push_row(
             &mut state,
             repository,
             CheckoutRole::PrimaryDefault,
@@ -3790,13 +3797,8 @@ mod tests {
         );
         assert_eq!(
             describe_default(&state, repository, None),
-            Some(DefaultDescription {
-                state: DefaultState::Checkout,
-                checkout: Some(primary),
-                path: Some(repo.clone.clone()),
-                branch: Some("main".into()),
-                reason: None,
-            })
+            None,
+            "an unverified PrimaryDefault role is not a usable default"
         );
     }
 

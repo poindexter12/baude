@@ -1490,9 +1490,21 @@ impl App {
             .and_then(|entry| entry.row.as_ref())
     }
 
-    /// Drop `repository`'s cached default, so the next check gathers it.
+    /// Make `repository`'s cached default due, so the next check gathers it
+    /// again, while keeping the row last decided for it, so the sidebar
+    /// never falls back to an unverified role in between (review 24 WR-02).
+    /// A repository no longer in state loses its entry.
     pub(crate) fn forget_default_row(&mut self, repository: RepositoryKey) {
-        self.default_rows.remove(&repository);
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if !known {
+            self.default_rows.remove(&repository);
+        } else if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = 0;
+        }
     }
 
     pub fn visible_hierarchy_rows(&self) -> Vec<LocalRow> {
@@ -1837,6 +1849,20 @@ impl App {
     ) {
         self.repository_state = state;
         self.runtime_checkouts = runtime_checkouts;
+    }
+
+    /// Test-only: publish `row` as `repository`'s decided default, the way
+    /// a transition would, with a fingerprint of nothing.
+    #[cfg(test)]
+    pub(crate) fn set_default_row_for_test(&mut self, repository: RepositoryKey, row: DefaultRow) {
+        self.default_rows.insert(
+            repository,
+            DefaultCacheEntry {
+                fingerprint: default_row::head_fingerprint(Path::new("/nonexistent-common-dir")),
+                row: Some(row),
+                checked_at_ms: now_unix_ms(),
+            },
+        );
     }
 
     /// Freshest account rate-limit windows across all sessions (they're
@@ -2869,10 +2895,15 @@ impl App {
         let key_path = suppression::lift_key(path);
         match suppression::lift(&persist::config_dir(), &key_path) {
             // The entry recorded its repository by common directory, which
-            // this App does not read back, so every cached default is
-            // dropped: a lift is rare, and each repository is gathered again
-            // on its turn (review 24-03 MEDIUM).
-            Ok(true) => self.default_rows.clear(),
+            // this App does not read back, so every cached default is made
+            // due, each keeping its decided row: a lift is rare, and each
+            // repository is gathered again on its turn (review 24-03 MEDIUM,
+            // review 24 WR-02).
+            Ok(true) => {
+                for entry in self.default_rows.values_mut() {
+                    entry.checked_at_ms = 0;
+                }
+            }
             Ok(false) => {}
             Err(error) => self.set_message(format!("suppression lift failed: {error}")),
         }
@@ -25514,6 +25545,53 @@ mod tests {
         git(&clone, &["worktree", "lock", path.to_str().unwrap()]);
         tick_now(&mut app);
         (app, repository, key)
+    }
+
+    /// Review 24 WR-02: D on another worktree of the repository makes its
+    /// default due again but keeps what was decided, so before the next
+    /// check the retained, locked default is still described as held with
+    /// its reason, never as a usable checkout on its saved branch.
+    #[test]
+    fn default_row_removal_elsewhere_keeps_describing_a_retained_default_as_held() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("default-retained-after-removal");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, repository, retained) = locked_retained_default(&fixture);
+        let before = app.default_description(repository).expect("described");
+        let topic = fixture.root.join("wt-topic");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                topic.to_str().unwrap(),
+            ],
+        );
+        app.admit_repository(&topic)
+            .expect("admit the user's worktree");
+        let topic_key = row_at_path(&app, &topic.canonicalize().unwrap())
+            .expect("the user's worktree has a row")
+            .key;
+        press_d(&mut app, topic_key);
+        confirm(&mut app);
+        let removed = row_at_path(&app, &topic.canonicalize().unwrap()).is_none();
+        let after = app.default_description(repository);
+        let retained_path = checkout_row_by_key(&app, retained)
+            .observed_path
+            .to_path_buf();
+        git(
+            &clone,
+            &["worktree", "unlock", retained_path.to_str().unwrap()],
+        );
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(before.state, DefaultState::Held, "{before:?}");
+        assert_eq!(before.checkout, Some(retained), "{before:?}");
+        assert!(removed, "D removed the user's worktree row");
+        assert_eq!(after, Some(before), "still held, with the same reason");
     }
 
     /// Review 24-05 cycle 2 MEDIUM: Enter on the parent of a retained

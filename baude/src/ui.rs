@@ -4062,9 +4062,16 @@ mod tests {
         }
 
         let selected = state.checkouts[0].key;
+        let default = state.checkouts[1].key;
         let _fixture = UiFixture::new("tracer-render");
         let mut app = App::new(Path::new("/tmp/not-a-repository").to_path_buf());
         app.install_hierarchy_state_for_test(state, HashMap::new());
+        // The default a transition decided: since review 24 WR-02 a role
+        // alone names no default.
+        app.set_default_row_for_test(
+            repository,
+            baude_core::default_row::DefaultRow::Checkout(default),
+        );
         app.selected_id = Some(SelId::Checkout(selected));
 
         let backend = TestBackend::new(100, 24);

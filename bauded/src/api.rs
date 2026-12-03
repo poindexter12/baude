@@ -11519,6 +11519,44 @@ mod tests {
             git(&clone, &["worktree", "unlock", made.path.to_str().unwrap()]);
         }
 
+        /// Review 24 WR-02: committing a removal elsewhere in the repository
+        /// makes its default due again but never drops what was decided, so
+        /// until the next pass `GET /rows` still serves the retained default
+        /// as held with its reason, never as a usable checkout on the row's
+        /// stale saved branch.
+        #[tokio::test]
+        async fn default_row_removal_elsewhere_keeps_serving_a_retained_default_as_held() {
+            let made = baude_made_default("default-retained-after-removal").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            let (_topic_id, topic_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, Some("topic")).await;
+            git(&fixture.topology.origin, &["branch", "release"]);
+            git(&clone, &["fetch", "-q", "origin"]);
+            git(&clone, &["remote", "set-head", "origin", "release"]);
+            git(
+                &made.path,
+                &["switch", "-q", "-c", "release", "origin/release"],
+            );
+            git(&clone, &["worktree", "lock", made.path.to_str().unwrap()]);
+            poll(&fixture.shared);
+            let before = only_repository(&fixture.app).await["default"].clone();
+            assert_eq!(before["state"], "held", "{before}");
+            assert_eq!(before["checkout_key"], made.key.get(), "{before}");
+
+            let report = preview_report(&fixture.app, topic_key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let parent = only_repository(&fixture.app).await;
+            git(&clone, &["worktree", "unlock", made.path.to_str().unwrap()]);
+
+            assert_eq!(parent["default"], before, "{parent}");
+            assert!(
+                checkout_at(&parent, &made.path).is_some(),
+                "the retained row stands: {parent}"
+            );
+        }
+
         /// Review 24-06 HIGH and MEDIUM: on both admission routes the POST
         /// response agrees with the following GET /sessions entry, and
         /// GET /rows serves the default straight after POST.
