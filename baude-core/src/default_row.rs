@@ -1038,6 +1038,35 @@ pub fn record_reverified_rows(
     Ok(changed)
 }
 
+/// Undo what [`record_reverified_rows`] did to row `key`'s lifecycle, its
+/// active intent and its health, for a caller whose save of that record
+/// failed for good, as the TUI's restore does when its one deferred write
+/// fails (review 24 WR-06). `before` and `after` are the row as it was
+/// before the transition and right after the record. The row is put back
+/// to `before`'s values only while it still holds `after`'s, so a lifecycle
+/// something else changed since, a runtime attached for example, is kept.
+/// Returns whether the row was put back.
+pub fn revert_reverified_lifecycle(
+    state: &mut RepositoryState,
+    key: CheckoutKey,
+    before: &SavedCheckout,
+    after: &SavedCheckout,
+) -> bool {
+    let Some(row) = state.checkouts.iter_mut().find(|row| row.key == key) else {
+        return false;
+    };
+    let unchanged_since = row.lifecycle == after.lifecycle
+        && row.active_intent == after.active_intent
+        && row.health == after.health;
+    if !unchanged_since {
+        return false;
+    }
+    row.lifecycle = before.lifecycle.clone();
+    row.active_intent = before.active_intent;
+    row.health = before.health.clone();
+    true
+}
+
 /// The age after which a cached default becomes eligible for a fresh
 /// [`gather_default_facts`] even when its [`HeadFingerprint`] is unchanged.
 ///
@@ -3764,6 +3793,47 @@ mod tests {
         };
         let (state, repository) = saved_state(&repo);
         (state, repository, repo)
+    }
+
+    /// Review 24 WR-06: a lift is put back only while the row still holds
+    /// the lifecycle the record left; a later change is kept.
+    #[test]
+    fn revert_reverified_lifecycle_puts_back_only_an_unchanged_lift() {
+        let (mut state, repository, repo) = described_state();
+        let key = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::ManagedBranch,
+            true,
+            &repo.clone,
+            Some("other"),
+        );
+        let index = state
+            .checkouts
+            .iter()
+            .position(|row| row.key == key)
+            .unwrap();
+        state.checkouts[index].set_lifecycle(CheckoutLifecycle::Protected(
+            UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/main".into()),
+                observed: Some("refs/heads/other".into()),
+            },
+        ));
+        let before = state.checkouts[index].clone();
+        state.checkouts[index].set_lifecycle(CheckoutLifecycle::Inactive);
+        let after = state.checkouts[index].clone();
+        let mut moved = state.clone();
+
+        assert!(revert_reverified_lifecycle(
+            &mut state, key, &before, &after
+        ));
+        assert_eq!(state.checkouts[index], before);
+        moved.checkouts[index].set_lifecycle(CheckoutLifecycle::Active);
+        let active = moved.checkouts[index].clone();
+        assert!(!revert_reverified_lifecycle(
+            &mut moved, key, &before, &after
+        ));
+        assert_eq!(moved.checkouts[index], active);
     }
 
     /// Review 24 WR-02, replacing the derive-from-roles rule: with no

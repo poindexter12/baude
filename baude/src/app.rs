@@ -633,13 +633,17 @@ struct DefaultCacheEntry {
 }
 
 /// The default-row fields of one row as they were before a transition
-/// staged under restore's deferred write changed them.
+/// staged under restore's deferred write changed them, with the whole row
+/// before and right after, so the lifecycle the verified re-check lifted is
+/// reverted too (review 24 WR-06).
 #[derive(Clone, Debug)]
 struct StagedRowFields {
     key: CheckoutKey,
     role: CheckoutRole,
     observed_branch: Option<String>,
     session_branch: Option<String>,
+    before: Box<SavedCheckout>,
+    after: Box<SavedCheckout>,
 }
 
 /// A transition restore Phase A staged: published by
@@ -685,8 +689,10 @@ struct DefaultApplied {
     changed: bool,
 }
 
-/// The rows of `repository` whose default-row fields differ between
-/// `before` and `after`, with their `before` values.
+/// The rows of `repository` whose default-row fields, lifecycle, active
+/// intent or health differ between `before` and `after`, with their
+/// `before` values. `after` is the state once the verified re-check is
+/// recorded, so a row only that record touched is covered too.
 fn staged_default_fields(
     before: &RepositoryState,
     after: &RepositoryState,
@@ -700,13 +706,18 @@ fn staged_default_fields(
             let new = after.checkouts.iter().find(|row| row.key == old.key)?;
             (new.role != old.role
                 || new.observed_branch != old.observed_branch
-                || new.session.branch != old.session.branch)
-                .then(|| StagedRowFields {
-                    key: old.key,
-                    role: old.role,
-                    observed_branch: old.observed_branch.clone(),
-                    session_branch: old.session.branch.clone(),
-                })
+                || new.session.branch != old.session.branch
+                || new.lifecycle() != old.lifecycle()
+                || new.active_intent() != old.active_intent()
+                || new.health() != old.health())
+            .then(|| StagedRowFields {
+                key: old.key,
+                role: old.role,
+                observed_branch: old.observed_branch.clone(),
+                session_branch: old.session.branch.clone(),
+                before: Box::new(old.clone()),
+                after: Box::new(new.clone()),
+            })
         })
         .collect()
 }
@@ -10162,8 +10173,10 @@ impl App {
     }
 
     /// Restore Phase A's write failed for good: drop the memo and revert, in
-    /// reverse order, the default-row fields it staged and the rows it
-    /// adopted. Lifecycles are left to the existing failure path.
+    /// reverse order, the default-row fields it staged, the protection lifts
+    /// its verified re-checks recorded, and the rows it adopted, so memory
+    /// matches the file again (review 24 WR-06). A lifecycle something else
+    /// changed since the lift is left to the existing failure path.
     fn revert_deferred_defaults(&mut self) {
         let deferred = std::mem::take(&mut self.deferred_default_publications);
         for memo in deferred.into_iter().rev() {
@@ -10178,6 +10191,12 @@ impl App {
                     row.observed_branch = staged.observed_branch;
                     row.session.branch = staged.session_branch.clone();
                 }
+                default_row::revert_reverified_lifecycle(
+                    &mut self.repository_state,
+                    staged.key,
+                    &staged.before,
+                    &staged.after,
+                );
                 if let Some(id) = self.runtime_checkouts.get(&staged.key).copied() {
                     if let Some(session) = self.session_mut(id) {
                         session.branch = staged.session_branch;
@@ -24052,6 +24071,73 @@ mod tests {
         kill_all_and_reap(&mut first);
         drop(first);
         (main, linked_key, repository)
+    }
+
+    /// Review 24 WR-06: when restore's transition demotes a protected,
+    /// switched default checkout and its verified re-check lifts that
+    /// protection, a Phase A write that fails for good reverts the lift with
+    /// the role and branch, so memory holds the row exactly as the file
+    /// does and a later unrelated save cannot persist a combination that
+    /// never existed on disk.
+    #[test]
+    fn default_row_restore_failed_write_reverts_the_lifted_protection() {
+        let fx = relaunch_fixture("default-restore-lift-revert");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        first.ensure_primary(linked).expect("open the linked row");
+        close_row_session(&mut first, main);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        // The reconcile a reopen runs stores the drift as a protection.
+        let common = common_dir_of(&fx.repo);
+        let row = checkout_row_by_key(&first, main).clone();
+        let result = baude_core::git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        baude_core::lifecycle::record_checkout_reconciliation(
+            &mut first.repository_state,
+            main,
+            &result,
+        )
+        .expect("record the reconcile");
+        first.save_durable().expect("save the protection");
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let on_disk = saved_row(&fx.state_root, main);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let in_memory = checkout_row_by_key(&failing, main).clone();
+        let message = last_message(&failing).map(str::to_owned);
+        kill_all_and_reap(&mut failing);
+
+        assert!(
+            matches!(
+                on_disk.lifecycle(),
+                CheckoutLifecycle::Protected(UnavailableCause::BranchChanged { .. })
+            ),
+            "the fixture stores the protection: {:?}",
+            on_disk.lifecycle()
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|message| message.contains("restore save failed")),
+            "{message:?}"
+        );
+        assert_eq!(in_memory.role, on_disk.role);
+        assert_eq!(in_memory.observed_branch, on_disk.observed_branch);
+        assert_eq!(in_memory.lifecycle(), on_disk.lifecycle());
+        assert_eq!(in_memory.health(), on_disk.health());
+        assert_eq!(in_memory.active_intent(), on_disk.active_intent());
     }
 
     /// Review 24-04 cycle 2 HIGH: restore's transitions are published only
