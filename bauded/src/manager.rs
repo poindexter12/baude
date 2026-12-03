@@ -5499,6 +5499,70 @@ impl Manager {
         DefaultCommit::Published { changed }
     }
 
+    /// Test-only: park every poll pass from now on at `point` until the
+    /// returned gate is released. Once released the gate stays open.
+    #[cfg(test)]
+    pub(crate) fn pause_default_poll_for_test(
+        &mut self,
+        point: DefaultPollPoint,
+    ) -> RemovalPauseForTest {
+        let pause = RemovalPauseForTest::default();
+        self.default_poll_pause_for_test = Some((point, pause.clone()));
+        pause
+    }
+
+    /// Test-only: every default-row failure logged so far.
+    #[cfg(test)]
+    pub(crate) fn default_row_log_for_test(&self) -> Vec<String> {
+        self.default_row_log_for_test.clone()
+    }
+
+    /// Test-only: when `repository`'s cache entry was last checked.
+    #[cfg(test)]
+    pub(crate) fn default_checked_at_for_test(&self, repository: RepositoryKey) -> Option<u64> {
+        self.default_rows
+            .get(&repository)
+            .map(|entry| entry.checked_at_ms)
+    }
+
+    /// Test-only: make `repository`'s cache entry `by_ms` older.
+    #[cfg(test)]
+    pub(crate) fn age_default_row_for_test(&mut self, repository: RepositoryKey, by_ms: u64) {
+        if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = entry.checked_at_ms.saturating_sub(by_ms);
+        }
+    }
+
+    /// Test-only: run the reconcile a reopen would run for the runtime-less
+    /// row `key`, record it through core lifecycle authority and save, so
+    /// a test can store the protection a switched row carries.
+    #[cfg(test)]
+    pub(crate) fn protect_checkout_for_test(&mut self, key: CheckoutKey) {
+        let row = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|row| row.key == key)
+            .cloned()
+            .expect("the checkout exists");
+        let common = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == row.repository_key)
+            .map(|saved| saved.observed_common_dir.to_path_buf())
+            .expect("its repository exists");
+        let result = git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        lifecycle::record_checkout_reconciliation(&mut self.repository_state, key, &result)
+            .expect("record the reconcile");
+        self.save_checked().expect("save the protection");
+    }
+
     /// The one place a cache entry and its notices become visible. Called
     /// only by [`Self::commit_default_facts`], after its save rule allowed it.
     fn publish_default(
