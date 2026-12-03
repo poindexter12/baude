@@ -1012,6 +1012,19 @@ pub fn record_reverified_rows(
     Ok(changed)
 }
 
+/// A stat-only fingerprint of every Git file the default rule reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadFingerprint {
+    entries: Vec<(PathBuf, Option<(u64, u64, i128, u64)>)>,
+}
+
+/// Fingerprint the Git inputs of the default rule under `common_dir`.
+pub fn head_fingerprint(_common_dir: &Path) -> HeadFingerprint {
+    HeadFingerprint {
+        entries: Vec::new(),
+    }
+}
+
 impl DefaultRow {
     /// The [`DefaultState`] this default row is in.
     pub fn state(&self) -> DefaultState {
@@ -1668,6 +1681,149 @@ mod tests {
         )
         .expect("offline resolve");
         assert_eq!(tui, offline);
+    }
+
+    // ---- plan 24-03 Task 2: the stat-only HEAD fingerprint ----
+
+    /// Run `change`, then assert the fingerprint of `common_dir` differs from
+    /// the one read just before it.
+    fn assert_fingerprint_changes(common_dir: &Path, label: &str, change: impl FnOnce()) {
+        let before = head_fingerprint(common_dir);
+        change();
+        let after = head_fingerprint(common_dir);
+        assert_ne!(before, after, "{label} must change the fingerprint");
+    }
+
+    #[test]
+    fn fingerprint_changes_on_every_switch_and_worktree_change() {
+        let f = Fixture::new("fingerprint-switch");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let common = repo.common_dir.clone();
+        let linked = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("fp-linked"),
+            &["-b", "linked"],
+            None,
+        );
+        git_in(&repo.origin, &["branch", "other"]);
+        git_in(&repo.clone, &["fetch", "-q", "origin"]);
+        let added = testing::managed_worktree_dir("fp-added");
+        let added_text = added.to_str().expect("utf-8 worktree path").to_owned();
+
+        assert_fingerprint_changes(&common, "git switch in the main checkout", || {
+            git_in(&repo.clone, &["switch", "-q", "-c", "a"]);
+        });
+        assert_fingerprint_changes(&common, "git switch in a linked worktree", || {
+            git_in(&linked, &["switch", "-q", "-c", "b"]);
+        });
+        assert_fingerprint_changes(&common, "git switch --detach in main", || {
+            git_in(&repo.clone, &["switch", "-q", "--detach"]);
+        });
+        assert_fingerprint_changes(&common, "git worktree add", || {
+            git_in(
+                &repo.clone,
+                &["worktree", "add", "-q", "--detach", &added_text],
+            );
+        });
+        assert_fingerprint_changes(&common, "git worktree lock", || {
+            git_in(&repo.clone, &["worktree", "lock", &added_text]);
+        });
+        assert_fingerprint_changes(&common, "git worktree unlock", || {
+            git_in(&repo.clone, &["worktree", "unlock", &added_text]);
+        });
+        assert_fingerprint_changes(&common, "git worktree remove", || {
+            git_in(&repo.clone, &["worktree", "remove", &added_text]);
+        });
+        assert_fingerprint_changes(&common, "git remote set-head", || {
+            git_in(&repo.clone, &["remote", "set-head", "origin", "other"]);
+        });
+    }
+
+    #[test]
+    fn fingerprint_changes_on_every_ref_and_config_input_of_the_default_rule() {
+        let f = Fixture::new("fingerprint-refs");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let common = repo.common_dir.clone();
+        let fork = repo.root.join("fork.git");
+        std::fs::create_dir_all(&fork).expect("create fork directory");
+        git_in(&fork, &["init", "--bare", "-q"]);
+        git_in(
+            &repo.clone,
+            &[
+                "remote",
+                "add",
+                "fork",
+                fork.to_str().expect("utf-8 fork path"),
+            ],
+        );
+        // A branch on origin only, so the fetch below adds a tracking ref.
+        git_in(&repo.origin, &["branch", "fresh"]);
+
+        assert_fingerprint_changes(&common, "a fetch that adds a tracking ref", || {
+            git_in(&repo.clone, &["fetch", "-q", "origin"]);
+        });
+        assert!(
+            common.join("refs/remotes/origin/fresh").is_file(),
+            "the fetched tracking ref must be loose for the pack-refs step"
+        );
+        assert_fingerprint_changes(&common, "git branch -dr of a tracking ref", || {
+            git_in(&repo.clone, &["branch", "-q", "-dr", "origin/fresh"]);
+        });
+        assert_fingerprint_changes(&common, "a change to a branch's upstream remote", || {
+            git_in(&repo.clone, &["config", "branch.main.remote", "fork"]);
+        });
+        git_in(&repo.clone, &["branch", "-q", "loose"]);
+        assert!(
+            common.join("refs/heads/loose").is_file(),
+            "a loose ref must exist before pack-refs"
+        );
+        assert_fingerprint_changes(&common, "git pack-refs --all", || {
+            git_in(&repo.clone, &["pack-refs", "--all"]);
+        });
+    }
+
+    #[test]
+    fn fingerprint_is_stable_without_change() {
+        let f = Fixture::new("fingerprint-stable");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("fp-stable"),
+            &["-b", "stable"],
+            None,
+        );
+        let first = head_fingerprint(&repo.common_dir);
+        let second = head_fingerprint(&repo.common_dir);
+        assert_eq!(first, second);
+        assert!(
+            !first.entries.is_empty(),
+            "a clone with a linked worktree has files to fingerprint"
+        );
+    }
+
+    #[test]
+    fn fingerprint_of_a_repository_without_linked_worktrees_or_remotes() {
+        let f = Fixture::new("fingerprint-plain");
+        let repo = f.root.join("plain");
+        testing::committed_repo(
+            &repo,
+            &CommittedRepo {
+                branch: Some("main"),
+                file: "tracked.txt",
+                contents: b"plain\n",
+                name: "Baude Test",
+                email: "baude@example.invalid",
+                message: "plain",
+            },
+        );
+        let snapshot = git::discover_repository(&repo).expect("discover plain repository");
+        let common = snapshot.common_dir;
+        assert!(!common.join("worktrees").exists());
+        assert!(!common.join("refs/remotes").exists());
+        assert_eq!(head_fingerprint(&common), head_fingerprint(&common));
+        assert_fingerprint_changes(&common, "git switch in a plain repository", || {
+            git_in(&repo, &["switch", "-q", "-c", "other"]);
+        });
     }
 
     // ---- Task 2: every holder of the default branch ----
