@@ -687,7 +687,21 @@ pub fn project_local_with_standalones(
                 default_capability,
             ),
         }));
-        let _ = pending;
+        if let Some(pending) = pending {
+            result.push(LocalRow::PendingDefault(LocalPendingDefaultRow {
+                repository_key: repository.key,
+                state: pending.state,
+                branch: pending.branch.clone(),
+                reason: pending.reason.clone(),
+                actions: action_view(
+                    ActionSelection::PendingDefault {
+                        creatable: pending.state == DefaultState::NotCreated,
+                    },
+                    false,
+                    None,
+                ),
+            }));
+        }
         result.extend(child_rows.into_iter().map(LocalRow::Checkout));
     }
 

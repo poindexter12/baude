@@ -287,6 +287,10 @@ pub enum SelId {
     PendingDefault(RepositoryKey),
 }
 
+/// The plan 24-05 test seam run on a default worktree Enter just created.
+#[cfg(test)]
+type CreatedDefaultHook = Box<dyn FnOnce(&Path)>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SidebarRefusal {
     RepositoryClose,
@@ -1059,6 +1063,10 @@ pub struct App {
     save_attempts_for_test: std::cell::Cell<usize>,
     #[cfg(test)]
     atomic_failure_for_test: Option<persist::AtomicFailure>,
+    /// Runs on the path of a default worktree Enter just created, between
+    /// its creation and the save (plan 24-05 compensation-failure seam).
+    #[cfg(test)]
+    created_default_hook_for_test: Option<CreatedDefaultHook>,
     #[cfg(test)]
     spawn_error_for_test: Option<String>,
     #[cfg(test)]
@@ -1369,6 +1377,8 @@ impl App {
             save_attempts_for_test: std::cell::Cell::new(0),
             #[cfg(test)]
             atomic_failure_for_test: None,
+            #[cfg(test)]
+            created_default_hook_for_test: None,
             #[cfg(test)]
             spawn_error_for_test: None,
             #[cfg(test)]
@@ -6367,6 +6377,10 @@ impl App {
             }
             return;
         }
+        if let Some(SelId::PendingDefault(repository)) = self.selected_id {
+            self.open_slot_default(repository);
+            return;
+        }
         let Some(checkout) = self.action_checkout() else {
             let repository = self.selected_target_label();
             self.set_message(format!(
@@ -9716,6 +9730,185 @@ impl App {
                     saved.observed_common_dir.to_path_buf(),
                 )
             })
+    }
+
+    /// Enter on a pending default: create and open a not-created default.
+    fn open_slot_default(&mut self, repository: RepositoryKey) {
+        let name = self.repository_name(repository);
+        if let Err(error) = self.open_pending_default(repository) {
+            self.set_message(format!(
+                "{name}: the default worktree was created but its session did not start: {error}"
+            ));
+        }
+    }
+
+    /// Create `repository`'s not-created default worktree and open it, the
+    /// TUI half of PIN-02's creation on open (plan 24-05).
+    ///
+    /// Refused before any Git command while persistence is blocked or dirty,
+    /// a restore is deferring its saves or an activation is pending, with
+    /// the persistence refusal message (review 24-05 HIGH). Otherwise, under
+    /// the repository reservation: gather the facts, run core's
+    /// `open_default_worktree`, sync the live session branches it
+    /// re-observed, run the verified re-check, then save once. Nothing is
+    /// published, cached or broadcast until that save has written.
+    ///
+    /// A save failure before replacement rolls memory and the live branches
+    /// back for every outcome, a created worktree, one another actor made
+    /// and this adopted, or the main checkout that returned to the default
+    /// branch, and starts no session. Only a worktree this call created is
+    /// removed again, with plain `git worktree remove`; when that removal
+    /// fails the row stays in memory so baude keeps owning the worktree,
+    /// and persistence is marked dirty. A failure after replacement keeps
+    /// memory, marks persistence dirty, publishes the entry and starts no
+    /// session (review 24-05 cycle 2 HIGH).
+    ///
+    /// The reservation is dropped before `ensure_primary`, whose reopen
+    /// reservation would otherwise meet it and return Busy.
+    pub(crate) fn open_pending_default(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> Result<Option<u64>> {
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.deferring_saves
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
+            return Ok(None);
+        }
+        let name = self.repository_name(repository);
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            self.set_message(format!("{name}: the repository is no longer known"));
+            return Ok(None);
+        };
+        let checkout = {
+            let Ok(_reservation) = self.repository_reservations.reserve(repository) else {
+                self.set_message(format!(
+                    "{name}: the repository is busy; press enter again in a moment"
+                ));
+                return Ok(None);
+            };
+            let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    self.set_message(format!("{name}: {error}; nothing was created"));
+                    return Ok(None);
+                }
+            };
+            let state_before = self.repository_state.clone();
+            let live_before = self.live_branches(repository);
+            let opened = match default_row::open_default_worktree(
+                &mut self.repository_state,
+                repository,
+                &facts,
+            ) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    self.set_message(format!("{name}: {error}"));
+                    return Ok(None);
+                }
+            };
+            #[cfg(test)]
+            if let (Some(hook), Some(created)) = (
+                self.created_default_hook_for_test.take(),
+                opened.created.as_ref(),
+            ) {
+                hook(&created.path);
+            }
+            // `save_durable_status` writes each live session's branch over
+            // its row, so a stale live branch would overwrite the one the
+            // transition re-observed (review 24-05 cycle 3 HIGH).
+            for (key, branch) in &opened.outcome.reobserved {
+                if let Some(id) = self.runtime_checkouts.get(key).copied() {
+                    if let Some(session) = self.session_mut(id) {
+                        session.branch = branch.clone();
+                    }
+                }
+            }
+            let results = default_row::reverify_transitioned_rows(
+                &self.repository_state,
+                repository,
+                &opened.outcome,
+            );
+            let staged = default_row::record_reverified_rows(&mut self.repository_state, &results)
+                .map_err(|error| error.to_string());
+            let saved = match staged {
+                Err(error) => Err(error),
+                Ok(_) if self.repository_state == state_before => Ok(()),
+                Ok(_) => match self.save_durable_status() {
+                    Ok(()) => {
+                        self.persistence_dirty = false;
+                        Ok(())
+                    }
+                    Err(error) if error.replacement_committed() => {
+                        // The durable file holds the new state.
+                        self.persistence_dirty = true;
+                        self.publish_opened_default(repository, &common_dir, &opened.outcome);
+                        self.set_message(format!(
+                            "{name}: the default worktree was saved but the state file may not be durable: {error}; repair persistence, then press enter to open it"
+                        ));
+                        return Ok(None);
+                    }
+                    Err(error) => Err(format!("state not saved: {error}")),
+                },
+            };
+            if let Err(error) = saved {
+                if let Some(created) = &opened.created {
+                    if git::compensate_created_default_worktree(
+                        &created.main_worktree,
+                        &created.path,
+                    )
+                    .is_err()
+                    {
+                        // Keep the row so baude keeps owning the worktree.
+                        self.persistence_dirty = true;
+                        self.set_message(format!(
+                            "{name}: {error}; the default worktree at {} could not be removed again and is kept, repair persistence and save",
+                            created.path.display()
+                        ));
+                        return Ok(None);
+                    }
+                }
+                self.repository_state = state_before;
+                self.restore_live_branches(live_before);
+                self.set_message(format!(
+                    "{name}: {error}; the default worktree was not opened"
+                ));
+                return Ok(None);
+            }
+            self.publish_opened_default(repository, &common_dir, &opened.outcome);
+            opened.checkout
+        };
+        let runtime = self.ensure_primary(checkout)?;
+        self.selected_id = Some(SelId::Checkout(checkout));
+        self.record_context_use(SelId::Checkout(checkout));
+        Ok(runtime)
+    }
+
+    /// Publish what `open_pending_default` saved, with a fresh fingerprint,
+    /// through the one publication point.
+    fn publish_opened_default(
+        &mut self,
+        repository: RepositoryKey,
+        common_dir: &Path,
+        outcome: &DefaultOutcome,
+    ) {
+        let name = self.repository_name(repository);
+        let messages = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.message(&name))
+            .collect();
+        self.publish_default(
+            repository,
+            DefaultCacheEntry {
+                fingerprint: default_row::head_fingerprint(common_dir),
+                row: Some(outcome.default_row.clone()),
+                checked_at_ms: now_unix_ms(),
+            },
+            messages,
+        );
     }
 
     /// The name messages use for `repository`: its main worktree's folder.

@@ -19,8 +19,8 @@ use crate::app::{
     RemovalOrigin, SelId,
 };
 use crate::hierarchy::{
-    ActionKind, ActionView, LocalCheckoutRow, LocalRepositoryRow, LocalRow, LocalStandaloneRow,
-    LocalStatus,
+    ActionKind, ActionView, LocalCheckoutRow, LocalPendingDefaultRow, LocalRepositoryRow, LocalRow,
+    LocalStandaloneRow, LocalStatus,
 };
 use crate::remote::{RemoteInfo, REMOVAL_TIMEOUT};
 use crate::usage::human_cost;
@@ -495,7 +495,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                     selected_line = Some((lines.len(), lines.len()));
                     selected_parent_line = current_parent_line;
                 }
-                let _ = (pending, focused, width);
+                pending_default_row(&mut lines, pending, selected, focused, width);
             }
             LocalRow::Standalone(standalone) => {
                 current_parent_line = None;
@@ -683,6 +683,61 @@ fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, wi
         Style::default().fg(Color::DarkGray),
     ));
     lines.push(Line::from(spans));
+}
+
+/// The text after `default · ` on a pending default line: the dim state
+/// text for a not-created default, else the held or unresolved reason.
+const PENDING_NOT_CREATED: &str = "not created · enter to create";
+
+/// A repository's pending default line (plan 24-05): the gutter, `default`
+/// in the default role's style, the default branch when one is known, then
+/// dim state text, `not created · enter to create` for a not-created default
+/// or the reason for a held or unresolved one. The reason keeps its head when
+/// the line truncates it; `i` shows it whole.
+fn pending_default_row(
+    lines: &mut Vec<Line<'static>>,
+    row: &LocalPendingDefaultRow,
+    selected: bool,
+    focused: bool,
+    width: usize,
+) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let label_style = if selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    let mut spans = vec![
+        gutter(selected, focused),
+        Span::styled("default", label_style),
+        Span::styled(" · ", dim),
+    ];
+    if let Some(branch) = &row.branch {
+        let room = width.saturating_sub(Line::from(spans.clone()).width() + 4);
+        spans.push(Span::styled(
+            truncate(branch, room.max(1)),
+            Style::default().fg(Color::White),
+        ));
+        spans.push(Span::styled(" · ", dim));
+    }
+    let state = match row.state {
+        baude_core::default_row::DefaultState::NotCreated => PENDING_NOT_CREATED.to_string(),
+        _ => row.reason.clone().unwrap_or_default(),
+    };
+    let room = width.saturating_sub(Line::from(spans.clone()).width());
+    if let Some(text) = head_of(&state, room) {
+        spans.push(Span::styled(text, dim));
+    }
+    let mut line = Line::from(spans);
+    if selected {
+        let used = line.width();
+        line.spans
+            .push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        line = line.style(selection_bg());
+    }
+    lines.push(line);
 }
 
 /// `text` cut to `room` cells keeping its head, with `…` marking the cut;
@@ -1619,6 +1674,14 @@ fn action_status_hint(focus: Focus, view: Option<ActionView>, width: usize) -> &
             };
             if view.kind == ActionKind::Remote {
                 return "enter attach · r restart · x close · D remove* · ? help";
+            }
+            if view.kind == ActionKind::PendingDefault {
+                return match (view.creatable_default, width < 80) {
+                    (true, false) => "enter create default · ? help",
+                    (true, true) => "enter create · ? more",
+                    (false, false) => "i why · ? help",
+                    (false, true) => "i why · ? more",
+                };
             }
             // `r` on a repository parent, available or not, refreshes the
             // default branch (plan 23-06), ahead of any retry capability an
