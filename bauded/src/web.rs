@@ -153,6 +153,32 @@ mod tests {
         assert!(controller < app_js, "the controller must precede app.js");
     }
 
+    /// The PWA words a removed default and a recheck the way the TUI does:
+    /// the served view model carries core's text for each, so the two
+    /// clients cannot drift apart (review 24 iteration 2 WR-01).
+    #[tokio::test]
+    async fn removal_script_carries_the_shared_default_wording() {
+        use baude_core::removal::{
+            PRIMARY_SUPPRESSED_HEADING, PRIMARY_SUPPRESSED_NOTE, RECHECK_NOTICE,
+            RECHECK_NOW_DEFAULT_NOTICE, RECHECK_NO_LONGER_DEFAULT_NOTICE,
+        };
+        let (_scope, app) = app("shared-default-wording");
+        let (status, _, script) = fetch(&app, "/removal.js").await;
+        assert_eq!(status, StatusCode::OK);
+        for words in [
+            PRIMARY_SUPPRESSED_HEADING,
+            PRIMARY_SUPPRESSED_NOTE,
+            RECHECK_NOTICE,
+            RECHECK_NOW_DEFAULT_NOTICE,
+            RECHECK_NO_LONGER_DEFAULT_NOTICE,
+        ] {
+            assert!(
+                script.contains(&format!("\"{words}\"")),
+                "/removal.js does not say {words:?}"
+            );
+        }
+    }
+
     /// Every `src` of a `<script>` tag in the served page, in page order.
     fn script_sources(page: &str) -> Vec<String> {
         let open = "<script src=\"";
@@ -180,13 +206,13 @@ mod tests {
             "/sw.js served as {content_type:?}"
         );
         // A new cache name is what makes an installed page drop the shell it
-        // cached before the default row labels and toast existed.
+        // cached before the confirmation named a removed default.
         assert!(
-            worker.contains("\"baude-v9\""),
-            "cache name is not baude-v9"
+            worker.contains("\"baude-v10\""),
+            "cache name is not baude-v10"
         );
         assert!(
-            !worker.contains("baude-v8"),
+            !worker.contains("baude-v9"),
             "the old cache name is still served"
         );
 

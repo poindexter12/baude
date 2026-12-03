@@ -685,9 +685,10 @@ test("conflict_refetches_rows_before_rerender_and_names_new_child", async () => 
     && change.html !== htmlBefore && change.html !== "");
   assert.ok(firstRedraw, "the confirmation was redrawn");
   assert.ok(firstRedraw.calls > refetchIndex, "GET /rows was recorded before the html changed");
-  // A conflict removes nothing.
+  // A conflict removes nothing, and says why the confirmation came back in
+  // the words the TUI uses.
   assert.deepEqual(checkoutKeys(h.controller.getRows()), [5, 7, 9]);
-  assert.deepEqual(h.notices, []);
+  assert.deepEqual(h.notices, ["rows changed since the preview; review the refreshed confirmation"]);
   assert.deepEqual(h.gone, []);
 
   // The re-render never confirms on the user's behalf: one POST so far, and
@@ -696,6 +697,34 @@ test("conflict_refetches_rows_before_rerender_and_names_new_child", async () => 
   h.controller.confirm();
   assert.equal(h.count("POST", "/removals"), 2);
   assert.deepEqual(sentBody(h.pending("POST", "/removals")), driftReport());
+});
+
+// Review 24 iteration 2 WR-01: a daemon poll made the previewed worktree the
+// repository's default, so the 409 report differs from the preview only in
+// the removed default. The redrawn confirmation shows it and the notice says
+// so; Confirm is still the user's to press.
+test("drift_to_the_default_names_it_and_says_so", async () => {
+  const h = harness();
+  await execute(h, { report: previewReport({ primary_suppressed: [] }) });
+  assert.ok(!h.controller.getModal().html.includes("default checkout removed"));
+
+  const fresh = previewReport({ primary_suppressed: [{ checkout: 7 }] });
+  await h.fail("POST", "/removals", 409, JSON.stringify(fresh));
+  await h.reply("GET", "/rows", rowsBody());
+  await h.confirming;
+
+  const modal = h.controller.getModal();
+  assert.equal(modal.phase, "preview");
+  assert.deepEqual(modal.report, fresh);
+  assert.ok(modal.html.includes("default checkout removed (1)"), modal.html);
+  assert.ok(
+    modal.html.includes("baude will not recreate it until its folder is opened again"),
+    modal.html,
+  );
+  assert.deepEqual(h.notices, [
+    "this row is now the repository's default; review the refreshed confirmation",
+  ]);
+  assert.equal(h.count("POST", "/removals"), 1, "the re-render confirms nothing");
 });
 
 test("drift_refresh_retitles_when_a_folder_will_be_deleted", async () => {

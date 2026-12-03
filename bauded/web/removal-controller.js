@@ -273,6 +273,7 @@
       }
       // Back to loading with the old plan still drawn: Confirm is off, Cancel
       // works, and a frame naming the target closes it as removed elsewhere.
+      const previewed = modal.report;
       setModal({ ...modal, phase: "loading", errorText: null });
       return refetchRows().catch(() => {}).then(() => {
         if (modal === null || modal.seq !== mine) return;
@@ -284,6 +285,9 @@
           errorText: null,
           drift: true,
         });
+        // Why it came back, in the TUI's words: a default the run now
+        // removes would otherwise look like the plan on screen before.
+        say(removal.recheckNotice(drift.report, previewed));
       });
     }
 

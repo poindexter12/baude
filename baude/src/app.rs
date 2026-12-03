@@ -861,11 +861,6 @@ impl RemoteRemovalWait {
     }
 }
 
-/// The footer a refreshed confirmation gets when the row set changed between
-/// the preview and the confirm. The local recheck says the same words.
-const REMOVAL_RECHECK_NOTICE: &str =
-    "rows changed since the preview; review the refreshed confirmation";
-
 /// One remote removal round trip in flight; polled from `tick`.
 struct PendingRemoteRemoval {
     wait: RemoteRemovalWait,
@@ -4884,6 +4879,8 @@ impl App {
             }
             // D-14: the daemon removed nothing and sent its fresh preview.
             RemovalReply::Drift(fresh) => {
+                // The footer the local recheck sets for the same change.
+                let notice = fresh.recheck_notice(&previewed);
                 self.install_remote_confirmation(
                     target,
                     fresh,
@@ -4894,7 +4891,7 @@ impl App {
                         unknown_outcome: false,
                     },
                 );
-                self.set_message(REMOVAL_RECHECK_NOTICE.into());
+                self.set_message(notice.into());
             }
             // D-15: the daemon's own words, and the same report held for a
             // retry on Enter.
@@ -6884,6 +6881,10 @@ impl App {
                                     self.set_message(Self::removal_notice(&report));
                                 }
                                 Ok(RemoveProjectOutcome::Recheck(fresh)) => {
+                                    // Says why the confirmation came back,
+                                    // the default it now removes first
+                                    // (review 24 iteration 2 WR-01).
+                                    let notice = fresh.recheck_notice(&report);
                                     self.modal = Modal::ConfirmRemove {
                                         target,
                                         report: fresh,
@@ -6891,10 +6892,7 @@ impl App {
                                         error: None,
                                         origin: RemovalOrigin::Local,
                                     };
-                                    self.set_message(
-                                    "rows changed since the preview; review the refreshed confirmation"
-                                        .into(),
-                                );
+                                    self.set_message(notice.into());
                                 }
                                 Err(error) => {
                                     // D-09: rows and handles are intact; keep the
@@ -19331,6 +19329,59 @@ mod tests {
         end_remote_remove(app, &fx);
     }
 
+    /// Review 24 iteration 2 WR-01: a 409 whose fresh report differs only
+    /// in the removed default, because a daemon poll made the row the
+    /// repository's default after the preview, says so in the footer and
+    /// shows the default's removal in the refreshed confirmation.
+    #[test]
+    fn remote_remove_drift_to_the_default_says_so_and_shows_it() {
+        use crate::remote::test_double::Reply;
+
+        let now_default = |previewed: &baude_core::removal::RemovalReport| {
+            let mut fresh = previewed.clone();
+            fresh.primary_suppressed = vec![crate::ui::removal_target_row_key(previewed.target)];
+            fresh
+        };
+        let RemoteRemove {
+            fx,
+            mut app,
+            double: _double,
+            previewed,
+            ..
+        } = remote_remove_app("d-remote-now-default", |previewed, rows_body| {
+            removal_routes(
+                vec![Reply::json(200, wire(previewed))],
+                vec![Reply::json(409, wire(&now_default(previewed)))],
+                vec![rows_body, rows_body],
+            )
+        });
+
+        open_remote_confirmation(&mut app);
+        let before = render_frame(&app, 120, 40).join("\n");
+        confirm_and_settle(&mut app);
+        let (report, _, _) = remote_confirmation(&app);
+        assert_eq!(report, &now_default(&previewed));
+        let screen = render_frame(&app, 120, 40).join("\n");
+
+        assert!(
+            !before.contains("default checkout removed"),
+            "the preview removed an ordinary worktree:\n{before}"
+        );
+        assert_eq!(
+            last_message(&app),
+            Some("this row is now the repository's default; review the refreshed confirmation")
+        );
+        assert!(
+            screen.contains("default checkout removed (1)"),
+            "the refreshed modal names the removed default:\n{screen}"
+        );
+        assert!(
+            screen.contains("baude will not recreate it until its folder is opened again"),
+            "{screen}"
+        );
+        end_remote_remove(app, &fx);
+    }
+
     /// D-15: a 500 and a 503 keep the confirmation open with the daemon's
     /// own words, and Enter sends the same held report again.
     #[test]
@@ -25012,8 +25063,11 @@ mod tests {
         git(&path, &["switch", "-q", "-c", "other"]);
         press_d(&mut app, key);
         let stale_role = checkout_row_by_key(&app, key).role;
+        let stale_screen = render_frame(&app, 120, 40).join("\n");
         confirm(&mut app);
         let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let notice = last_message(&app).map(str::to_owned);
+        let screen = render_frame(&app, 120, 40).join("\n");
         let role = checkout_row_by_key(&app, key).role;
         let branch = checkout_row_by_key(&app, key).observed_branch.clone();
         confirm(&mut app);
@@ -25031,6 +25085,20 @@ mod tests {
             "the modal opened stale"
         );
         assert!(rechecked, "the first confirm asks again");
+        assert!(
+            stale_screen.contains("default checkout removed (1)"),
+            "the stale preview promised a default removal:\n{stale_screen}"
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "this row is no longer the repository's default; review the refreshed confirmation"
+            )
+        );
+        assert!(
+            !screen.contains("default checkout removed"),
+            "the refreshed modal no longer promises it:\n{screen}"
+        );
         assert_eq!(role, CheckoutRole::ManagedBranch);
         assert_eq!(branch.as_deref(), Some("refs/heads/other"));
         assert!(gone, "the second confirm removes the directory");
@@ -25066,6 +25134,8 @@ mod tests {
         let promoted = checkout_row_by_key(&app, key).role;
         confirm(&mut app);
         let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let notice = last_message(&app).map(str::to_owned);
+        let screen = render_frame(&app, 120, 40).join("\n");
         let kept = path.is_dir();
         let removed_after_first = removed_primary_fact(&common_dir_of(&clone));
         confirm(&mut app);
@@ -25086,6 +25156,21 @@ mod tests {
             "the tick promoted it"
         );
         assert!(rechecked, "the first confirm asks again");
+        // Review 24 iteration 2 WR-01: the refreshed confirmation says why it
+        // came back and shows the removal as the default's, so the second
+        // confirm is an informed one.
+        assert_eq!(
+            notice.as_deref(),
+            Some("this row is now the repository's default; review the refreshed confirmation")
+        );
+        assert!(
+            screen.contains("default checkout removed (1)"),
+            "the modal names the removed default:\n{screen}"
+        );
+        assert!(
+            screen.contains("baude will not recreate it until its folder is opened again"),
+            "the modal says what that means:\n{screen}"
+        );
         assert!(kept, "nothing is deleted by the first confirm");
         assert_eq!(removed_after_first, None, "suppress_primary is not written");
         assert!(gone, "the second confirm removes it");

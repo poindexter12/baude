@@ -3035,6 +3035,22 @@ pub(crate) fn remove_project_confirmation_lines(
         lines.push(entry(&format!("+{hidden} more")));
     }
 
+    // Removing the repository's default writes `suppress_primary`, which
+    // the rows and paths above cannot tell apart from an ordinary worktree
+    // removal, so it is said in its own section (review 24 iteration 2
+    // WR-01). `removal.js` shows the same words.
+    if !report.primary_suppressed.is_empty() {
+        heading(
+            &mut lines,
+            baude_core::removal::PRIMARY_SUPPRESSED_HEADING,
+            report.primary_suppressed.len(),
+        );
+        for key in &report.primary_suppressed {
+            lines.push(entry(&row_name(key)));
+        }
+        lines.push(entry(baude_core::removal::PRIMARY_SUPPRESSED_NOTE));
+    }
+
     heading(&mut lines, "runtimes killed", report.runtimes_killed.len());
     if report.runtimes_killed.is_empty() {
         lines.push(entry("none"));

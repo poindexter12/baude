@@ -239,6 +239,58 @@ test("confirmation_view_mirrors_the_tui_section_order", () => {
   assert.equal(titled({ standalone: 2 }), "Remove this standalone session?");
 });
 
+// Review 24 iteration 2 WR-01: a report that removes the repository's
+// default checkout says so, in the TUI's words, right after the rows it
+// drops, and the escaped HTML carries the row name and the explanation.
+test("confirmation_view_names_a_removed_default_checkout", () => {
+  const { confirmationView, renderConfirmation, rowsIndex } = BaudeRemoval;
+  const view = confirmationView(
+    checkoutReport({ primary_suppressed: [{ checkout: 7 }] }),
+    rowsIndex(rowsBody()),
+  );
+  assert.deepStrictEqual(
+    view.sections.map((s) => s.label),
+    ["rows dropped", "default checkout removed", "runtimes killed", "paths deleted", "paths kept"],
+  );
+  assert.equal(view.sections[1].count, 1);
+  assert.deepStrictEqual(view.sections[1].lines, [
+    "repo:topic",
+    "baude will not recreate it until its folder is opened again",
+  ]);
+  const html = renderConfirmation(view);
+  assert.ok(html.includes("default checkout removed (1)"), html);
+
+  // An ordinary removal, and a report from a daemon too old to send the
+  // field, show no such section.
+  for (const report of [checkoutReport({ primary_suppressed: [] }), checkoutReport()]) {
+    const plain = confirmationView(report, rowsIndex(rowsBody()));
+    assert.ok(!plain.sections.some((s) => s.label === "default checkout removed"));
+  }
+});
+
+test("recheck_notice_says_when_the_row_became_or_stopped_being_the_default", () => {
+  const { recheckNotice } = BaudeRemoval;
+  const ordinary = checkoutReport({ primary_suppressed: [] });
+  const asDefault = checkoutReport({ primary_suppressed: [{ checkout: 7 }] });
+  assert.equal(
+    recheckNotice(asDefault, ordinary),
+    "this row is now the repository's default; review the refreshed confirmation",
+  );
+  assert.equal(
+    recheckNotice(ordinary, asDefault),
+    "this row is no longer the repository's default; review the refreshed confirmation",
+  );
+  // An older daemon's report has no field, which reads as none.
+  assert.equal(
+    recheckNotice(asDefault, checkoutReport()),
+    "this row is now the repository's default; review the refreshed confirmation",
+  );
+  assert.equal(
+    recheckNotice(checkoutReport({ paths_deleted: [] }), ordinary),
+    "rows changed since the preview; review the refreshed confirmation",
+  );
+});
+
 // repositoryReport and standaloneReport are the Task 2 factories below; a
 // function declaration is hoisted, so they are in scope here.
 test("confirmation_title_says_when_a_folder_is_deleted", () => {

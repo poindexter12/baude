@@ -11460,6 +11460,20 @@ mod tests {
 
             let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
             assert_eq!(status, StatusCode::CONFLICT, "drift: {body}");
+            // The fresh report a client redraws names the default it now
+            // removes, which is what its confirmation shows.
+            let fresh: baude_core::removal::RemovalReport =
+                serde_json::from_str(&body).expect("a 409 body is a report");
+            assert_eq!(
+                fresh.primary_suppressed,
+                vec![baude_core::removal::RowKey::Checkout(made.key)]
+            );
+            let previewed: baude_core::removal::RemovalReport =
+                serde_json::from_value(report.clone()).expect("the preview is a report");
+            assert_eq!(
+                fresh.recheck_notice(&previewed),
+                baude_core::removal::RECHECK_NOW_DEFAULT_NOTICE
+            );
             assert!(made.path.is_dir(), "nothing deleted");
             let config = baude_core::persist::config_dir();
             assert_eq!(

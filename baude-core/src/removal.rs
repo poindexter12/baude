@@ -204,7 +204,54 @@ pub struct RemovalReport {
     pub primary_suppressed: Vec<RowKey>,
 }
 
+/// The confirmation section heading for [`RemovalReport::primary_suppressed`].
+/// The TUI and the PWA's `removal.js` both show these words.
+pub const PRIMARY_SUPPRESSED_HEADING: &str = "default checkout removed";
+
+/// The line under that section, saying what removing the default means.
+pub const PRIMARY_SUPPRESSED_NOTE: &str =
+    "baude will not recreate it until its folder is opened again";
+
+/// The notice for a confirm that was asked again because what the run would
+/// do changed since the preview.
+pub const RECHECK_NOTICE: &str =
+    "rows changed since the preview; review the refreshed confirmation";
+
+/// The notice for a confirm asked again because the row became the
+/// repository's default after the preview.
+pub const RECHECK_NOW_DEFAULT_NOTICE: &str =
+    "this row is now the repository's default; review the refreshed confirmation";
+
+/// The notice for a confirm asked again because the row stopped being the
+/// repository's default after the preview.
+pub const RECHECK_NO_LONGER_DEFAULT_NOTICE: &str =
+    "this row is no longer the repository's default; review the refreshed confirmation";
+
 impl RemovalReport {
+    /// The notice a client shows when `self`, recomputed at confirm time,
+    /// replaced `previewed` on screen. A removed default the preview did not
+    /// promise comes first, because it is the change the user cannot see
+    /// from the rows and paths alone (review 24 iteration 2 WR-01); then one
+    /// the preview promised and the run no longer performs; otherwise the
+    /// rows changed. `removal.js` `recheckNotice` decides the same way.
+    pub fn recheck_notice(&self, previewed: &RemovalReport) -> &'static str {
+        let gained = self
+            .primary_suppressed
+            .iter()
+            .any(|key| !previewed.primary_suppressed.contains(key));
+        let lost = previewed
+            .primary_suppressed
+            .iter()
+            .any(|key| !self.primary_suppressed.contains(key));
+        if gained {
+            RECHECK_NOW_DEFAULT_NOTICE
+        } else if lost {
+            RECHECK_NO_LONGER_DEFAULT_NOTICE
+        } else {
+            RECHECK_NOTICE
+        }
+    }
+
     /// Whether `self`, recomputed at confirm time, promises what `previewed`
     /// promised (D-08): the same rows, the same runtimes killed, the same
     /// paths deleted and the same removed primaries. A difference means the
@@ -1849,6 +1896,19 @@ mod tests {
         ordinary.primary_suppressed.clear();
         assert!(default.same_action(&default.clone()));
         assert!(!default.same_action(&ordinary));
+        assert_eq!(
+            default.recheck_notice(&ordinary),
+            super::RECHECK_NOW_DEFAULT_NOTICE
+        );
+        assert_eq!(
+            ordinary.recheck_notice(&default),
+            super::RECHECK_NO_LONGER_DEFAULT_NOTICE
+        );
+        assert_eq!(
+            branch.recheck_notice(&default),
+            super::RECHECK_NO_LONGER_DEFAULT_NOTICE
+        );
+        assert_eq!(parent.recheck_notice(&branch), super::RECHECK_NOTICE);
         // A report from a version without the field reads as none.
         let mut wire = serde_json::to_value(&default).unwrap();
         wire.as_object_mut().unwrap().remove("primary_suppressed");
