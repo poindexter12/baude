@@ -171,6 +171,10 @@ header .iconbtn.danger { color: var(--red); }
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+/* A default that names no checkout: one display-only line, tag first. */
+.pendingdefault .line1 { display: flex; align-items: baseline; gap: 8px; }
+.pendingdefault .role { padding: 0; }
+.pendingdefault .line2 { overflow-wrap: anywhere; }
 .rowwrap.archived .rowline,
 .rowwrap.archived .role { opacity: 0.5; }
 /* 44px is the smallest target a thumb hits reliably. */

@@ -401,6 +401,25 @@
       deps.onChange();
     }
 
+    // One default_row_moved frame from GET /events: a baude-made default
+    // worktree was switched to another branch and is now an ordinary
+    // worktree. The daemon sends it only then (PIN-03), with the notice the
+    // TUI shows too as `message`. The toast shows that text, and the list
+    // reloads through refetchRows, since a GET /rows already in flight left
+    // before the move and its body may predate it. A frame that cannot be
+    // read, or carries no message, does nothing.
+    function onDefaultRowMoved(data) {
+      let event = null;
+      try {
+        event = JSON.parse(data);
+      } catch (_) {
+        event = null;
+      }
+      if (!isRecord(event) || typeof event.message !== "string" || event.message === "") return;
+      deps.notify(event.message);
+      refetchRows().catch(() => {});
+    }
+
     function unsubscribe() {
       if (events === null) return;
       const source = events;
@@ -409,8 +428,8 @@
     }
 
     // Open GET /events, replacing any source already open, and return it.
-    // Listeners are registered by name: the daemon sends the named event
-    // rows_removed, which never reaches onmessage. The stream has no replay,
+    // Listeners are registered by name: the daemon sends the named events
+    // rows_removed and default_row_moved, which never reach onmessage. The stream has no replay,
     // so an open that follows an error, or a source replacing an earlier one,
     // reconciles through GET /rows.
     function subscribe() {
@@ -421,6 +440,9 @@
       everSubscribed = true;
       source.addEventListener("rows_removed", (event) => {
         if (events === source) onRowsRemoved(event.data);
+      });
+      source.addEventListener("default_row_moved", (event) => {
+        if (events === source) onDefaultRowMoved(event.data);
       });
       source.addEventListener("open", () => {
         if (events !== source || !missedFrames) return;
@@ -456,6 +478,9 @@
   function asArray(value) {
     return Array.isArray(value) ? value : [];
   }
+
+  // The default states that draw a line of their own when no checkout is named.
+  const PENDING_DEFAULT_STATES = ["not_created", "held", "unresolved"];
 
   // A remove control for one durable row key, or nothing when the key is not
   // a safe integer. It is a sibling of the card, never a descendant of it: a
@@ -549,6 +574,28 @@
     return archivedLast(asArray(sessions).filter((session) => isRecord(session) && !claimed.has(session.id)));
   }
 
+  // The repository's default as a line of its own, or nothing. Drawn only
+  // when the description names no checkout and the default is not_created,
+  // held or unresolved: the one predicate the TUI's pending row follows too.
+  // A description that names a checkout labels that checkout instead, and a
+  // removed default draws nothing. The line is display only in Phase 24: it
+  // has no remove control and no create control, since creating the default
+  // stays indirect, through POST /sessions.
+  function defaultLine(removal, repository) {
+    const view = repository.default;
+    if (!isRecord(view)) return "";
+    if (view.checkout_key !== null && view.checkout_key !== undefined) return "";
+    if (!PENDING_DEFAULT_STATES.includes(view.state)) return "";
+    const esc = removal.escapeHtml;
+    const branch = nonEmptyString(view.branch) ? `<span class="name">⎇ ${esc(view.branch)}</span>` : "";
+    const status = view.state === "not_created"
+      ? "not created"
+      : nonEmptyString(view.reason) ? esc(view.reason) : "";
+    return `<div class="rowwrap pendingdefault"><div class="rowline">`
+      + `<div class="line1"><span class="role">default</span>${branch}</div>`
+      + `${status !== "" ? `<div class="line2">${status}</div>` : ""}</div></div>`;
+  }
+
   // One row: its card when it has a live session the page knows, else its
   // name and path, then what it is, then its remove control.
   //
@@ -596,6 +643,7 @@
         + `<span class="path">${esc(repository.path)}</span></div>`
         + `${removeControl(removal, "repository", repository.repository_key, repository.display_name)}`
         + `</div>`;
+      html += defaultLine(removal, repository);
       const described = isRecord(repository.default);
       for (const checkout of archivedLast(repository.checkouts)) {
         const label = described ? describedLabel(repository, checkout) : roleLabel(checkout.role);
