@@ -11,7 +11,8 @@ use ratatui::layout::Rect;
 use baude_core::backend;
 use baude_core::breadcrumbs::{FolderContext, LastSelected};
 use baude_core::default_row::{
-    self, DefaultFacts, DefaultOutcome, DefaultRow, DefaultTransitionError, HeadFingerprint,
+    self, DefaultDescription, DefaultFacts, DefaultOutcome, DefaultRow, DefaultTransitionError,
+    HeadFingerprint,
 };
 use baude_core::git;
 use baude_core::lifecycle::{self, LifecycleOutcome, RepositoryReservations};
@@ -9911,6 +9912,19 @@ impl App {
         );
     }
 
+    /// `repository`'s default as every surface describes it: the shared
+    /// `describe_default` over this App's state and its published cache.
+    pub(crate) fn default_description(
+        &self,
+        repository: RepositoryKey,
+    ) -> Option<DefaultDescription> {
+        default_row::describe_default(
+            &self.repository_state,
+            repository,
+            self.default_row(repository),
+        )
+    }
+
     /// The name messages use for `repository`: its main worktree's folder.
     fn repository_name(&self, repository: RepositoryKey) -> String {
         self.repository_paths(repository)
@@ -11645,6 +11659,48 @@ mod tests {
                     SidebarAction::Activity,
                     SidebarAction::Gsd,
                     SidebarAction::Refuse(SidebarRefusal::UnavailableArchive),
+                ],
+            ),
+            (
+                "pending default",
+                action_view(
+                    ActionSelection::PendingDefault { creatable: true },
+                    false,
+                    None,
+                ),
+                [
+                    SidebarAction::Open,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove),
+                    SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
+                    SidebarAction::None,
+                    SidebarAction::Info,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                ],
+            ),
+            (
+                "held default",
+                action_view(
+                    ActionSelection::PendingDefault { creatable: false },
+                    false,
+                    None,
+                ),
+                [
+                    SidebarAction::Open,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove),
+                    SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
+                    SidebarAction::None,
+                    SidebarAction::Info,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
                 ],
             ),
             (
@@ -18521,6 +18577,15 @@ mod tests {
                 );
             }
         }
+        // A not-created default has nothing to remove (CONTEXT FU-4).
+        let pending = view(ActionKind::PendingDefault, false, None);
+        for key in keys {
+            assert_eq!(
+                sidebar_action(pending, key),
+                SidebarAction::Refuse(super::SidebarRefusal::PendingDefaultRemove),
+                "{pending:?} with {key:?}"
+            );
+        }
         // Plain `d` is unbound: only the shifted key is destructive.
         assert_eq!(
             sidebar_action(
@@ -25101,5 +25166,580 @@ mod tests {
             Some("refs/heads/feature"),
             "the main checkout's branch is unchanged"
         );
+    }
+
+    /// Make `clone`'s default branch unresolvable offline: no
+    /// `origin/HEAD`, and no `origin/main` or `origin/master` to fall back on.
+    fn break_default_resolution(clone: &Path) {
+        git(clone, &["remote", "set-head", "origin", "-d"]);
+        git(clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    }
+
+    /// Store row `key` Protected the way an earlier refusal left it, with
+    /// its folder and Git untouched and no reconcile run, so the row is
+    /// unavailable and its parent selectable.
+    fn store_protected(app: &mut App, key: CheckoutKey) {
+        let index = app
+            .repository_state
+            .checkouts
+            .iter()
+            .position(|checkout| checkout.key == key)
+            .expect("the row");
+        let saved = app.repository_state.checkouts[index].clone();
+        app.repository_state.checkouts[index] = SavedCheckout::new(
+            saved.key,
+            saved.repository_key,
+            saved.role,
+            saved.managed_by_baude,
+            saved.observed_path,
+            saved.observed_branch,
+            saved.first_seen_order,
+            CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged),
+            saved.session,
+        );
+        assert!(app.repository_state.validate_for_save().is_ok());
+    }
+
+    /// Close the live session row `key` runs, keeping the row.
+    fn close_row_session(app: &mut App, key: CheckoutKey) {
+        let id = *app.runtime_checkouts.get(&key).expect("a live session");
+        app.close_retained_session(id).expect("close the session");
+        assert!(!app.runtime_checkouts.contains_key(&key));
+    }
+
+    /// The first rendered line that carries `needle`, on a wide frame.
+    fn frame_line_with(app: &App, needle: &str) -> Option<String> {
+        render_frame(app, 160, 30)
+            .into_iter()
+            .find(|line| line.contains(needle))
+    }
+
+    /// PIN-04: a default branch checked out in another workspace's managed
+    /// worktree shows a `default` row on main whose text is the HeldBranch
+    /// reason naming that workspace; Enter shows that reason and creates
+    /// nothing.
+    #[test]
+    fn pending_default_held_by_another_workspace_renders_its_reason() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-held-elsewhere");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let held = managed_root().join("smoke/repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(
+            &clone,
+            &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let pending = pending_row_of(&app, repository).expect("a pending default row");
+        let reason = pending.reason.clone().unwrap_or_default();
+        let line = frame_line_with(&app, "default ·");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let rows_before = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending.state, DefaultState::Held);
+        assert_eq!(pending.branch.as_deref(), Some("main"));
+        assert!(reason.contains("workspace smoke"), "{reason}");
+        let line = line.expect("the pending line renders");
+        assert!(
+            line.contains("default · main · branch main is"),
+            "the line shows the reason's head: {line}"
+        );
+        assert!(
+            message.contains(&reason),
+            "Enter shows the reason: {message}"
+        );
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+        assert_eq!(rows_after, rows_before);
+    }
+
+    /// PIN-04, CONTEXT FU-3: a suppressed linked worktree on the default
+    /// branch makes a held default whose text says it was removed from
+    /// baude; Enter creates nothing.
+    #[test]
+    fn pending_default_suppressed_worktree_renders_removed_from_baude() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-suppressed");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt = fixture.root().join("wt-default");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        baude_core::suppression::suppress(
+            &baude_core::persist::config_dir(),
+            &wt.canonicalize().unwrap(),
+            &common_dir_of(&clone),
+            1,
+        )
+        .unwrap();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let pending = pending_row_of(&app, repository).expect("a pending default row");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let rows_before = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending.state, DefaultState::Held);
+        let reason = pending.reason.unwrap_or_default();
+        assert!(reason.contains("removed from baude"), "{reason}");
+        assert!(message.contains("removed from baude"), "{message}");
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+        assert_eq!(rows_after, rows_before);
+    }
+
+    /// PIN-04: a default that cannot be resolved, with no default checkout,
+    /// shows a pending row carrying the public reason and no branch.
+    #[test]
+    fn pending_default_unresolved_without_a_default_checkout_renders_its_reason() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-unresolved");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let pending = pending_row_of(&app, repository);
+        let primary = primary_key_of(&app, &common_dir_of(&clone));
+        let line = frame_line_with(&app, "default ·");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(primary, None, "no default checkout");
+        let pending = pending.expect("a pending default row");
+        assert_eq!(pending.state, DefaultState::Unresolved);
+        assert_eq!(pending.branch, None, "no branch is guessed");
+        let reason = pending.reason.unwrap_or_default();
+        assert!(!reason.is_empty());
+        let line = line.expect("the pending line renders");
+        let head: String = reason.chars().take(12).collect();
+        assert!(
+            line.contains(&format!("default · {head}")),
+            "the line shows the reason: {line}"
+        );
+        assert!(message.contains(&reason), "{message}");
+        assert_eq!(porcelain_after, porcelain);
+    }
+
+    /// CONTEXT FU-4: D, and X too, on a not-created default is refused with
+    /// a message; no modal opens and nothing is suppressed or removed.
+    #[test]
+    fn pending_default_d_is_refused() {
+        use super::{sidebar_action, SidebarAction, SidebarRefusal};
+        let fixture = admission_repo_cloned("pending-d-refused");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let view = pending_row_of(&app, repository)
+            .expect("a pending default row")
+            .actions;
+        let config = baude_core::persist::config_dir();
+        let suppressed_before = baude_core::suppression::paths_for(&config, &common_dir_of(&clone));
+        let state_before = app.repository_state.clone();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let mut outcomes = Vec::new();
+        for key in [
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ] {
+            let action = sidebar_action(view, key);
+            app.message = None;
+            app.selected_id = Some(SelId::PendingDefault(repository));
+            app.focus = Focus::Sidebar;
+            app.handle_key(key);
+            flush_sidebar_gate(&mut app);
+            outcomes.push((
+                action,
+                last_message(&app).map(str::to_owned),
+                matches!(app.modal, Modal::None),
+            ));
+        }
+        let suppressed_after = baude_core::suppression::paths_for(&config, &common_dir_of(&clone));
+        let state_after = app.repository_state.clone();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        for (action, message, no_modal) in outcomes {
+            assert_eq!(
+                action,
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            );
+            let message = message.unwrap_or_default();
+            assert!(
+                message.contains("not created yet") && message.contains("nothing to remove"),
+                "{message}"
+            );
+            assert!(no_modal, "no modal opens");
+        }
+        assert_eq!(suppressed_after, suppressed_before, "nothing is suppressed");
+        assert_eq!(state_after, state_before);
+        assert_eq!(porcelain_after, porcelain);
+    }
+
+    /// Assumption-delta decision, review 24-05 MEDIUM and cycle 2 MEDIUM:
+    /// with the Main row available the parent is not selectable and
+    /// `default_checkout` is None; with the Main row stored Protected, its
+    /// folder and Git intact, the parent is selectable, and Enter on it
+    /// creates the default at the managed path instead of opening the Main
+    /// row.
+    #[test]
+    fn pending_default_parent_enter_never_opens_the_main_row() {
+        use crate::hierarchy::LocalRowId;
+        let fixture = admission_repo_cloned("pending-parent-enter");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        assert_eq!(app.repository_state.checkouts.len(), 1, "only the Main row");
+        let selectable = crate::hierarchy::selectable_local_ids(&app.hierarchy_rows());
+        assert!(!selectable.contains(&LocalRowId::Repository(repository)));
+        assert_eq!(app.default_checkout(repository), None);
+
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        let selectable = crate::hierarchy::selectable_local_ids(&app.hierarchy_rows());
+        assert!(selectable.contains(&LocalRowId::Repository(repository)));
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+
+        let physical_key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .expect("repository row")
+            .physical_key
+            .clone();
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let main_runtime = app.runtime_checkouts.get(&main_key).copied();
+        let default_path = key.map(|key| checkout_row_by_key(&app, key).observed_path.clone());
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let key = key.unwrap_or_else(|| panic!("a default was created: {message:?}"));
+        let expected = baude_core::git::managed_default_worktree_path(&physical_key, key.get());
+        assert_eq!(
+            default_path.unwrap().to_path_buf().canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+        assert_eq!(main_runtime, None, "the Main row gains no runtime");
+    }
+
+    /// A clone whose main checkout is on `feature`, with a baude-made
+    /// default worktree on main opened by core and then locked, after a
+    /// tick: the default is Held with that row retained.
+    fn locked_retained_default(
+        fixture: &AdmissionRepo,
+    ) -> (App, baude_core::repository::RepositoryKey, CheckoutKey) {
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        git(&clone, &["worktree", "lock", path.to_str().unwrap()]);
+        tick_now(&mut app);
+        (app, repository, key)
+    }
+
+    /// Review 24-05 cycle 2 MEDIUM: Enter on the parent of a retained
+    /// default, Unresolved with a retained checkout or Held at a retained
+    /// locked worktree, each row stored Protected, sets the description's
+    /// reason, starts nothing, does not move the selection to the retained
+    /// row and changes no worktree.
+    #[test]
+    fn pending_default_parent_enter_on_a_retained_default_shows_the_reason() {
+        use baude_core::default_row::DefaultState;
+        // Unresolved, the main checkout retained as the PrimaryDefault row.
+        let fixture = admission_repo_cloned("pending-retained-unresolved");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        close_row_session(&mut app, retained);
+        store_protected(&mut app, retained);
+        let description = app.default_description(repository).expect("described");
+        // Held, a baude-made default worktree locked and retained.
+        let held_fixture = admission_repo_cloned("pending-retained-held");
+        let held_clone = held_fixture.path().to_path_buf();
+        let (mut held_app, held_repository, held_key) = locked_retained_default(&held_fixture);
+        store_protected(&mut held_app, held_key);
+        let held_description = held_app
+            .default_description(held_repository)
+            .expect("described");
+
+        let mut outcomes = Vec::new();
+        for (app, repository, retained, clone) in [
+            (&mut app, repository, retained, clone.clone()),
+            (&mut held_app, held_repository, held_key, held_clone.clone()),
+        ] {
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            app.message = None;
+            press_on_repository(app, repository, KeyCode::Enter);
+            outcomes.push((
+                last_message(app).map(str::to_owned).unwrap_or_default(),
+                app.runtime_checkouts.get(&retained).copied(),
+                app.selected_id,
+                baude_core::testing::worktree_porcelain(&clone) == porcelain,
+                repository,
+            ));
+        }
+        kill_all_and_reap(&mut app);
+        kill_all_and_reap(&mut held_app);
+
+        assert_eq!(description.state, DefaultState::Unresolved);
+        assert_eq!(description.checkout, Some(retained));
+        assert_eq!(held_description.state, DefaultState::Held);
+        assert_eq!(held_description.checkout, Some(held_key));
+        for ((message, runtime, selected, unchanged, repository), description) in
+            outcomes.into_iter().zip([description, held_description])
+        {
+            let reason = description.reason.expect("a reason");
+            assert!(message.contains(&reason), "{message}");
+            assert_eq!(runtime, None, "no runtime starts");
+            assert_eq!(selected, Some(SelId::Repository(repository)));
+            assert!(unchanged, "no worktree changes");
+        }
+    }
+
+    /// Review 24-05 cycle 3 MEDIUM: a parent whose repository is unavailable
+    /// keeps the existing refusal before any Git, with a not-created default.
+    #[test]
+    fn pending_default_unavailable_repository_parent_keeps_the_existing_refusal() {
+        use super::{sidebar_action, SidebarAction, SidebarRefusal};
+        let fixture = admission_repo_cloned("pending-parent-unavailable");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        if let Some(saved) = app
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|saved| saved.key == repository)
+        {
+            saved.health = RepositoryHealth::Unavailable(UnavailableCause::Other("test".into()));
+        }
+        let view = app
+            .hierarchy_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                LocalRow::Repository(parent) if parent.key == repository => Some(parent.actions),
+                _ => None,
+            })
+            .expect("the parent");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let rows = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let heads_after = baude_core::testing::branch_heads(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            sidebar_action(view, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            SidebarAction::Refuse(SidebarRefusal::UnavailableReopen)
+        );
+        assert!(
+            message.starts_with("Cannot open “clone”: its default checkout is unavailable"),
+            "the existing unavailable-parent refusal: {message}"
+        );
+        assert_eq!(porcelain_after, porcelain);
+        assert_eq!(heads_after, heads);
+        assert_eq!(rows_after, rows, "no row is added");
+    }
+
+    /// Review 24-05 cycle 3 MEDIUM, the live-runtime guard on its own: an
+    /// Unresolved default whose retained PrimaryDefault row runs a session,
+    /// so the row is available. Enter on the remembered parent selection
+    /// sets the reason; the selection stays on the parent, no pane is
+    /// focused and the runtime is left as it was.
+    #[test]
+    fn pending_default_parent_enter_does_not_focus_a_retained_live_runtime() {
+        let fixture = admission_repo_cloned("pending-retained-live");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let runtime = app
+            .admit_repository(&clone)
+            .expect("admission")
+            .expect("the default row runs");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let description = app.default_description(repository).expect("described");
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let still = app.runtime_checkouts.get(&retained).copied();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(description.checkout, Some(retained));
+        let reason = description.reason.expect("a reason");
+        assert!(message.contains(&reason), "{message}");
+        assert_eq!(selected, Some(SelId::Repository(repository)));
+        assert_eq!(focus, Focus::Sidebar, "no pane is focused");
+        assert_eq!(still, Some(runtime));
+    }
+
+    /// Reviews 24-01 and 24-07 cycle 2 HIGH: a retained locked default whose
+    /// saved branch is main, after origin's default moved to release, shows
+    /// exactly one `default` label, on that row, with release and the locked
+    /// reason, never main. An Unresolved retained row shows `default`, no
+    /// branch and its reason.
+    #[test]
+    fn pending_default_retained_default_shows_the_description_branch_and_reason() {
+        let fixture = admission_repo_cloned("pending-stale-branch");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        git(
+            &clone,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/release",
+            ],
+        );
+        git(&path, &["switch", "-q", "release"]);
+        git(&clone, &["worktree", "lock", path.to_str().unwrap()]);
+        tick_now(&mut app);
+        let saved_branch = checkout_row_by_key(&app, key).session.branch.clone();
+        let description = app.default_description(repository).expect("described");
+        let frame = render_frame(&app, 160, 30);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(description.checkout, Some(key));
+        assert_eq!(description.branch.as_deref(), Some("release"));
+        assert_eq!(
+            saved_branch.as_deref(),
+            Some("main"),
+            "the saved branch is stale"
+        );
+        let labelled: Vec<_> = frame
+            .iter()
+            .filter(|line| line.contains("default ·"))
+            .collect();
+        assert_eq!(
+            labelled.len(),
+            1,
+            "one default label:\n{}",
+            frame.join("\n")
+        );
+        let line = labelled[0];
+        let reason = description.reason.expect("the locked reason");
+        let head: String = reason.chars().take(12).collect();
+        assert!(line.contains("default · release · "), "{line}");
+        assert!(line.contains(&head), "the reason shows: {line}");
+        assert!(!line.contains("main"), "never main on that line: {line}");
+
+        // Unresolved with a retained row: default, no branch, the reason.
+        let unresolved = admission_repo_cloned("pending-unresolved-retained");
+        let clone = unresolved.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&unresolved);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let description = app.default_description(repository).expect("described");
+        let frame = render_frame(&app, 160, 30);
+        kill_all_and_reap(&mut app);
+        let labelled: Vec<_> = frame
+            .iter()
+            .filter(|line| line.contains("default ·"))
+            .collect();
+        assert_eq!(
+            labelled.len(),
+            1,
+            "one default label:\n{}",
+            frame.join("\n")
+        );
+        let reason = description.reason.expect("the public reason");
+        let head: String = reason.chars().take(12).collect();
+        assert!(
+            labelled[0].contains(&format!("default · {head}")),
+            "{}",
+            labelled[0]
+        );
+    }
+
+    /// Review 24-05 MEDIUM: the pending row is always selectable; the parent
+    /// is selectable only while the repository has no available checkout,
+    /// and j and k follow that order. The pending row survives folder
+    /// scoping when its repository is in context.
+    #[test]
+    fn pending_default_navigation_reaches_the_pending_row() {
+        use crate::hierarchy::LocalRowId;
+        let fixture = admission_repo_cloned("pending-navigation");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        app.focus = Focus::Sidebar;
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            flush_sidebar_gate(app);
+            app.selected_id
+        };
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        let down = press(&mut app, KeyCode::Char('j'));
+        let up = press(&mut app, KeyCode::Char('k'));
+        let top = press(&mut app, KeyCode::Char('k'));
+        let rows = app.hierarchy_rows();
+        let context: std::collections::HashSet<_> =
+            [LocalRowId::Checkout(main_key)].into_iter().collect();
+        let scoped = crate::hierarchy::scoped_rows(&rows, false, Some(&context));
+
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        let up_to_parent = press(&mut app, KeyCode::Char('k'));
+        let back = press(&mut app, KeyCode::Char('j'));
+        let to_main = press(&mut app, KeyCode::Char('j'));
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(down, Some(SelId::Checkout(main_key)));
+        assert_eq!(up, Some(SelId::PendingDefault(repository)));
+        assert_eq!(
+            top,
+            Some(SelId::PendingDefault(repository)),
+            "never the parent"
+        );
+        assert!(scoped
+            .iter()
+            .any(|row| row.id() == LocalRowId::PendingDefault(repository)));
+        assert_eq!(up_to_parent, Some(SelId::Repository(repository)));
+        assert_eq!(back, Some(SelId::PendingDefault(repository)));
+        assert_eq!(to_main, Some(SelId::Checkout(main_key)));
     }
 }
