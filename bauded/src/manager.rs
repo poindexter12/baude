@@ -682,7 +682,7 @@ pub enum RefreshCommitRefusal {
 /// nothing it decided could be saved.
 ///
 /// An eligible repository whose reservation is free is gathered in every
-/// completed pass. The poll thread sleeps after its work rather than on a
+/// completed pass. The default-row thread sleeps after its work rather than on a
 /// fixed beat, so no wall-clock bound is promised.
 pub fn poll_default_rows(shared: &Shared) -> usize {
     let candidates = {
@@ -950,6 +950,9 @@ pub struct Manager {
     /// Test-only: every default-row failure the daemon logged, in order.
     #[cfg(test)]
     default_row_log_for_test: Vec<String>,
+    /// Test-only: how many metadata passes `poll` has run.
+    #[cfg(test)]
+    meta_polls_for_test: usize,
 }
 
 #[derive(Serialize)]
@@ -1441,6 +1444,8 @@ impl Manager {
             default_poll_pause_for_test: None,
             #[cfg(test)]
             default_row_log_for_test: Vec::new(),
+            #[cfg(test)]
+            meta_polls_for_test: 0,
         }
     }
 
@@ -5141,6 +5146,10 @@ impl Manager {
     }
 
     pub fn poll(&mut self) {
+        #[cfg(test)]
+        {
+            self.meta_polls_for_test += 1;
+        }
         self.reconcile_early_targeted_resume_exits();
         let mut changed = false;
         let idle = self.auto_archive_ms;
@@ -5730,6 +5739,12 @@ impl Manager {
         let pause = RemovalPauseForTest::default();
         self.default_poll_pause_for_test = Some((point, pause.clone()));
         pause
+    }
+
+    /// Test-only: how many metadata passes `poll` has run.
+    #[cfg(test)]
+    pub(crate) fn meta_polls_for_test(&self) -> usize {
+        self.meta_polls_for_test
     }
 
     /// Test-only: every default-row failure logged so far.

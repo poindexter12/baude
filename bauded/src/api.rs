@@ -11000,6 +11000,80 @@ mod tests {
             );
         }
 
+        /// Review 24 WR-05: the default-row pass has a loop of its own, so a
+        /// pass stuck in its Git work, here parked after its gather the way
+        /// a hung `git` would hold it, leaves the metadata loop that drives
+        /// session status and push notifications running.
+        #[tokio::test]
+        async fn default_row_parked_pass_leaves_the_metadata_loop_running() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let fixture = default_row_fixture("default-own-loop");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // A switch makes the repository due for the next pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let running = Arc::new(AtomicBool::new(true));
+            let push_state: crate::push::SharedPush = Arc::new(std::sync::Mutex::new(
+                crate::push::PushState::load(false).expect("push state"),
+            ));
+            let spawn_loop = |body: Box<dyn FnOnce() + Send>| {
+                let redirects = baude_core::testing::capture();
+                std::thread::spawn(move || {
+                    let _redirect = baude_core::testing::TestRedirect::install(redirects);
+                    body();
+                })
+            };
+            let polls = || crate::manager::lock(&fixture.shared).meta_polls_for_test();
+            // The metadata loop starts first, so a pass it ran itself would
+            // be the one to park.
+            let meta_loop = {
+                let shared = Arc::clone(&fixture.shared);
+                let running = Arc::clone(&running);
+                let push_state = Arc::clone(&push_state);
+                spawn_loop(Box::new(move || {
+                    crate::meta_poll_loop(&shared, &push_state, &running)
+                }))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pause.entered() == 0 && polls() < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let default_loop = {
+                let shared = Arc::clone(&fixture.shared);
+                let running = Arc::clone(&running);
+                spawn_loop(Box::new(move || {
+                    crate::default_row_poll_loop(&shared, &running)
+                }))
+            };
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "a default-row pass parks after its gather"
+            );
+            let before = polls();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while polls() < before + 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let during = polls();
+            running.store(false, Ordering::Relaxed);
+            pause.release();
+            default_loop.join().unwrap();
+            meta_loop.join().unwrap();
+
+            assert!(
+                during >= before + 2,
+                "the metadata loop kept polling while the default-row pass was parked: \
+                 {before} then {during}"
+            );
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created",
+                "the released pass applied the switch"
+            );
+        }
+
         /// Review 24-06 HIGH and cycle 2 MEDIUM: a removal attempted while a
         /// paused pass holds the repository between gather and apply is
         /// refused busy; after the pass it succeeds, writes the removed
