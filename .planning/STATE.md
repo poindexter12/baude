@@ -4,17 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
-status: planning
-stopped_at: Phase 23 complete, ready to plan Phase 24
-last_updated: "2026-12-02T18:52:36.027Z"
-last_activity: 2026-12-01
+current_plan: 2
+status: executing
+stopped_at: Completed 24-01-PLAN.md
+last_updated: "2026-12-03T05:57:18.933Z"
+last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: da285310ea5412ac85e44105891d75d167bb6c6a
+state_head: ecb9511dd6578c8cb2af8eb7a8668e6232bb74cb
 progress:
   total_phases: 4
   completed_phases: 1
-  total_plans: 7
-  completed_plans: 7
+  total_plans: 15
+  completed_plans: 8
   percent: 25
 ---
 
@@ -25,14 +26,15 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** You can see at a glance which of your many coding-agent sessions needs you next and act on it from the terminal or phone.
-**Current focus:** Phase 23 — Remote-Authoritative Default Branch
+**Current focus:** Phase 24 — Pinned Default Rows
 
 ## Current Position
 
 Phase: 24 — Pinned Default Rows
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-12-01 — Phase 23 complete, transitioned to Phase 24
+Current Plan: 2
+Total Plans in Phase: 8
+Status: Ready to execute
+Last activity: 2026-12-03 — Executing 24-01
 
 Progress: [███░░░░░░░] 25%
 
@@ -141,6 +143,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 23 P05 | 15 min | 3 tasks | 3 files |
 | Phase 23 P06 | 26 min | 3 tasks | 4 files |
 | Phase 23 P07 | 13 min | 2 tasks | 2 files |
+| Phase 24 P01 | 16min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -357,6 +360,10 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: 23-06: a failed save-only save removes a managed default worktree it created before rolling back, through git::compensate_created_default_worktree
 - [Phase 23]: An unavailable repository parent shows r refresh even when its kind carries a retry capability, because r there dispatches RefreshDefault
 - [Phase 23]: README names the detached and unborn main-checkout refusal as in this version, not by phase number
+- [Phase 24]: 24-01: the default row is decided by one pure plan over one Git snapshot, applied on a clone and committed only after validate_for_save; a transition never writes a lifecycle
+- [Phase 24]: 24-01: holder arms run suppression first, then verified usability, then retention; a linked holder is usable only on an Ok reconcile_checkout of its path
+- [Phase 24]: 24-01: a missing PrimaryDefault is retained as Held Unusable only while its saved branch is the resolved default and nothing else holds it; otherwise it is demoted to ManagedBranch
+- [Phase 24]: 24-01: PIN requirements left Pending after the core rule; surfaces in 24-03 to 24-08 complete them
 
 ### Pending Todos
 
@@ -462,8 +469,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T21:55:50.423Z
-Stopped at: Phase 23 complete, ready to plan Phase 24
+Last session: 2026-12-03T05:57:08.526Z
+Stopped at: Completed 24-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
