@@ -2605,7 +2605,7 @@ mod keyboard_negotiation_tests {
         let mut app = App::new(repo.clone.clone());
         app.remote = None;
         app.set_agent_cmd_for_test("sh -c 'trap \"\" HUP; sleep 30; true'");
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(400, 40))
             .expect("test terminal");
         let (mut started, mut finished) = (false, false);
         let first = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
@@ -2615,15 +2615,19 @@ mod keyboard_negotiation_tests {
             !app.sessions.is_empty(),
             "restore admitted the launch directory"
         );
-        // A running row's status timers and output redraw on their own, so
-        // the runtimes are stopped as the idle test stops them: the rows stay
-        // in state and in the sidebar, and only the check can draw again.
+        // A waiting row's 1 Hz timer redraws on its own, and an archived
+        // one does not, so the running session is archived and the archive
+        // shown: its row still renders its live session's branch, and only
+        // the check can draw again.
+        app.show_archived = true;
+        for session in &mut app.sessions {
+            session.archived = true;
+            session.archived_by_user = true;
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut quiet = 0;
         while quiet < 5 {
             if quiet == 0 {
-                crate::app::kill_all_and_reap(&mut app);
-                app.sessions.clear();
                 // A message left to expire would draw a frame of its own.
                 app.message = None;
             }
@@ -2661,10 +2665,17 @@ mod keyboard_negotiation_tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // The status line names the selected row's live session branch; the
+        // sidebar is too narrow for it (CONTEXT Discretion-notice).
         assert!(
-            rendered.contains("feature"),
+            rendered.contains("⎇ feature"),
             "the second frame shows the main row on feature:\n{rendered}"
         );
+        assert!(
+            rendered.contains("main · "),
+            "the row is labelled as the main row:\n{rendered}"
+        );
+        crate::app::kill_all_and_reap(&mut app);
     }
 
     /// The sessions the agent and shell runtimes of `app` lead. A PTY child

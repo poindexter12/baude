@@ -10,6 +10,9 @@ use ratatui::layout::Rect;
 
 use baude_core::backend;
 use baude_core::breadcrumbs::{FolderContext, LastSelected};
+use baude_core::default_row::{
+    self, DefaultFacts, DefaultOutcome, DefaultRow, DefaultTransitionError, HeadFingerprint,
+};
 use baude_core::git;
 use baude_core::lifecycle::{self, LifecycleOutcome, RepositoryReservations};
 use baude_core::meta::{now_unix_ms, ClaudeMeta, RateWindow};
@@ -599,6 +602,97 @@ enum DefaultChoice {
     Resolved(git::DefaultBranch),
 }
 
+/// One repository's published default row: what the last transition
+/// decided, the fingerprint it was decided under, and when, in Unix
+/// milliseconds. A failure memo keeps the previous `row` and records the
+/// new fingerprint, so the same fingerprint is not gathered again until it
+/// changes or `default_row::DEFAULT_RECHECK_MS` passes.
+#[derive(Clone, Debug)]
+struct DefaultCacheEntry {
+    fingerprint: HeadFingerprint,
+    row: Option<DefaultRow>,
+    checked_at_ms: u64,
+}
+
+/// The default-row fields of one row as they were before a transition
+/// staged under restore's deferred write changed them.
+#[derive(Clone, Debug)]
+struct StagedRowFields {
+    key: CheckoutKey,
+    role: CheckoutRole,
+    observed_branch: Option<String>,
+    session_branch: Option<String>,
+}
+
+/// A transition restore Phase A staged: published by
+/// `finish_restore_phase_a` only after its write succeeds, or dropped and
+/// reverted when that write fails for good (review 24-04 cycle 3 HIGH).
+#[derive(Clone, Debug)]
+struct DeferredDefault {
+    repository: RepositoryKey,
+    entry: DefaultCacheEntry,
+    messages: Vec<String>,
+    staged: Vec<StagedRowFields>,
+    adopted: Vec<CheckoutKey>,
+}
+
+/// Why a default-row transition was not applied. Every variant leaves the
+/// state and the live session branches as they were before it.
+#[derive(Debug)]
+enum DefaultApplyError {
+    /// The facts could not be gathered, the identity check included.
+    Gather(default_row::GatherDefaultError),
+    /// The transition or its verified re-check was refused by validation.
+    Transition(DefaultTransitionError),
+    /// The transition changed state and its save failed before replacement,
+    /// so memory was rolled back.
+    Save(persist::SaveError),
+}
+
+impl std::fmt::Display for DefaultApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gather(error) => write!(f, "{error}"),
+            Self::Transition(error) => write!(f, "{error}"),
+            Self::Save(error) => write!(f, "state not saved: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DefaultApplyError {}
+
+/// An applied transition and whether it changed the repository state.
+struct DefaultApplied {
+    outcome: DefaultOutcome,
+    changed: bool,
+}
+
+/// The rows of `repository` whose default-row fields differ between
+/// `before` and `after`, with their `before` values.
+fn staged_default_fields(
+    before: &RepositoryState,
+    after: &RepositoryState,
+    repository: RepositoryKey,
+) -> Vec<StagedRowFields> {
+    before
+        .checkouts
+        .iter()
+        .filter(|old| old.repository_key == repository)
+        .filter_map(|old| {
+            let new = after.checkouts.iter().find(|row| row.key == old.key)?;
+            (new.role != old.role
+                || new.observed_branch != old.observed_branch
+                || new.session.branch != old.session.branch)
+                .then(|| StagedRowFields {
+                    key: old.key,
+                    role: old.role,
+                    observed_branch: old.observed_branch.clone(),
+                    session_branch: old.session.branch.clone(),
+                })
+        })
+        .collect()
+}
+
 pub enum Modal {
     None,
     Help,
@@ -974,6 +1068,13 @@ pub struct App {
     /// When the last default-row check ran, in Unix milliseconds. Tests
     /// reset it to 0 so the next tick checks at once.
     pub(crate) last_default_check_ms: u64,
+    /// Each repository's published default row (plan 24-04). An entry is
+    /// written only by `publish_default`, or as a failure memo.
+    default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
+    /// Where the next default-row check starts in `first_seen_order`.
+    default_check_cursor: usize,
+    /// Transitions restore Phase A staged, published after its write.
+    deferred_default_publications: Vec<DeferredDefault>,
 }
 
 /// Outer (bordered) rects for the claude pane and optional shell pane.
@@ -1264,6 +1365,9 @@ impl App {
             restore_released: 0,
             restore_releasing: false,
             last_default_check_ms: 0,
+            default_rows: HashMap::new(),
+            default_check_cursor: 0,
+            deferred_default_publications: Vec::new(),
         }
     }
 
@@ -1342,11 +1446,15 @@ impl App {
     /// folder's context while the `f` reveal is off.
     /// The default row the last published transition named for
     /// `repository`, if any.
-    pub(crate) fn default_row(
-        &self,
-        _repository: RepositoryKey,
-    ) -> Option<&baude_core::default_row::DefaultRow> {
-        None
+    pub(crate) fn default_row(&self, repository: RepositoryKey) -> Option<&DefaultRow> {
+        self.default_rows
+            .get(&repository)
+            .and_then(|entry| entry.row.as_ref())
+    }
+
+    /// Drop `repository`'s cached default, so the next check gathers it.
+    pub(crate) fn forget_default_row(&mut self, repository: RepositoryKey) {
+        self.default_rows.remove(&repository);
     }
 
     pub fn visible_hierarchy_rows(&self) -> Vec<LocalRow> {
@@ -1904,6 +2012,11 @@ impl App {
                         for session in self.sessions.iter_mut().filter(|s| s.is_gated()) {
                             session.kill();
                         }
+                        // Nothing staged here was written: drop the memo and
+                        // revert the default-row fields it staged, so no
+                        // cache entry or role names a default that is not
+                        // on disk (review 24-04 cycle 3 HIGH).
+                        self.revert_deferred_defaults();
                         self.restore_total = 0;
                         self.restore_released = 0;
                         self.restore_releasing = false;
@@ -1916,6 +2029,9 @@ impl App {
                 }
             }
         }
+        // The one write, or its isolated retry, succeeded, or nothing was
+        // owed: publish what restore staged.
+        self.publish_deferred_defaults();
         let gated = self.sessions.iter().filter(|s| s.is_gated()).count();
         self.restore_total = gated;
         self.restore_released = 0;
@@ -2697,8 +2813,14 @@ impl App {
     /// of an admission or a launch (D-09).
     fn lift_suppression(&mut self, path: &Path) {
         let key_path = suppression::lift_key(path);
-        if let Err(error) = suppression::lift(&persist::config_dir(), &key_path) {
-            self.set_message(format!("suppression lift failed: {error}"));
+        match suppression::lift(&persist::config_dir(), &key_path) {
+            // The entry recorded its repository by common directory, which
+            // this App does not read back, so every cached default is
+            // dropped: a lift is rare, and each repository is gathered again
+            // on its turn (review 24-03 MEDIUM).
+            Ok(true) => self.default_rows.clear(),
+            Ok(false) => {}
+            Err(error) => self.set_message(format!("suppression lift failed: {error}")),
         }
     }
 
@@ -4919,6 +5041,17 @@ impl App {
         self.restore_row_runtimes(runtimes);
         self.persistence_dirty =
             matches!(report.persistence, PersistenceOutcome::SavedDegraded { .. });
+        // A committed removal writes suppression entries and drops rows, so
+        // the repository's cached default is gathered again on its turn.
+        match target {
+            RemovalTarget::Repository(key) => self.forget_default_row(key),
+            RemovalTarget::Checkout(_) => {
+                if let Some(key) = parent {
+                    self.forget_default_row(key);
+                }
+            }
+            RemovalTarget::Standalone(_) => {}
+        }
         self.select_after_removal(&rows_before, target, parent);
         self.focus = Focus::Sidebar;
         Ok(RemoveProjectOutcome::Removed(report))
@@ -5664,6 +5797,7 @@ impl App {
         }
         self.poll_pending_clones();
         self.poll_default_resolutions();
+        self.check_default_rows();
         // The first tick always polls so the first frame is followed by fresh
         // metadata immediately; afterwards polls are spaced by META_POLL_MS.
         if !self.polled_meta_once || now_ms().saturating_sub(self.last_meta_poll) >= META_POLL_MS {
@@ -9447,6 +9581,390 @@ mod link_open {
             !msg.contains(long),
             "the message line carries the display form, not the full URL"
         );
+    }
+}
+
+// ---- Phase 24: the default row (plan 24-04) ----
+impl App {
+    /// The saved main worktree and common directory of `repository`.
+    fn repository_paths(&self, repository: RepositoryKey) -> Option<(PathBuf, PathBuf)> {
+        self.repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .map(|saved| {
+                (
+                    saved.observed_main_worktree.to_path_buf(),
+                    saved.observed_common_dir.to_path_buf(),
+                )
+            })
+    }
+
+    /// The name messages use for `repository`: its main worktree's folder.
+    fn repository_name(&self, repository: RepositoryKey) -> String {
+        self.repository_paths(repository)
+            .map(|(main, _)| repository_display_name(&main))
+            .unwrap_or_else(|| format!("repository {}", repository.get()))
+    }
+
+    /// The branch of every live session that runs a row of `repository`.
+    fn live_branches(&self, repository: RepositoryKey) -> Vec<(u64, Option<String>)> {
+        self.repository_state
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == repository)
+            .filter_map(|checkout| self.runtime_checkouts.get(&checkout.key).copied())
+            .filter_map(|id| self.session(id).map(|session| (id, session.branch.clone())))
+            .collect()
+    }
+
+    fn restore_live_branches(&mut self, saved: Vec<(u64, Option<String>)>) {
+        for (id, branch) in saved {
+            if let Some(session) = self.session_mut(id) {
+                session.branch = branch;
+            }
+        }
+    }
+
+    /// Apply the shared transition to memory and keep each re-observed
+    /// row's live session branch in step with Git, because
+    /// `save_durable_status` writes a live session's branch over its row's.
+    /// Neither saves nor touches the cache.
+    fn apply_default_in_memory(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+    ) -> std::result::Result<DefaultOutcome, DefaultTransitionError> {
+        let outcome =
+            default_row::apply_default_transition(&mut self.repository_state, repository, facts)?;
+        for (key, branch) in &outcome.reobserved {
+            if let Some(id) = self.runtime_checkouts.get(key).copied() {
+                if let Some(session) = self.session_mut(id) {
+                    session.branch = branch.clone();
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Record a failure memo for `repository`: the previous row is kept and
+    /// the new fingerprint and time are recorded, so the same fingerprint is
+    /// not gathered again until it changes or DEFAULT_RECHECK_MS passes. The
+    /// error is shown once per new fingerprint, naming the repository.
+    fn refuse_default(
+        &mut self,
+        repository: RepositoryKey,
+        fingerprint: HeadFingerprint,
+        error: DefaultApplyError,
+    ) -> DefaultApplyError {
+        let previous = self.default_rows.get(&repository);
+        let new = previous.is_none_or(|entry| entry.fingerprint != fingerprint);
+        let row = previous.and_then(|entry| entry.row.clone());
+        self.default_rows.insert(
+            repository,
+            DefaultCacheEntry {
+                fingerprint,
+                row,
+                checked_at_ms: now_unix_ms(),
+            },
+        );
+        if new {
+            let name = self.repository_name(repository);
+            self.set_message(format!("{name}: {error}"));
+        }
+        error
+    }
+
+    /// The one place a cache entry and its notices become visible. A
+    /// changed row asks for a redraw, because a quiet main-checkout switch
+    /// sets no message (review 24-04 HIGH).
+    fn publish_default(
+        &mut self,
+        repository: RepositoryKey,
+        entry: DefaultCacheEntry,
+        messages: Vec<String>,
+    ) {
+        let previous = self.default_rows.get(&repository).map(|entry| &entry.row);
+        if previous != Some(&entry.row) {
+            self.dirty = true;
+        }
+        self.default_rows.insert(repository, entry);
+        for message in messages {
+            self.set_message(message);
+        }
+    }
+
+    /// Stage a restore-time outcome in the memo, the latest entry for a
+    /// repository replacing an earlier one and keeping its staging records.
+    fn defer_default(&mut self, mut deferred: DeferredDefault) {
+        if let Some(index) = self
+            .deferred_default_publications
+            .iter()
+            .position(|earlier| earlier.repository == deferred.repository)
+        {
+            let earlier = self.deferred_default_publications.remove(index);
+            let mut staged = earlier.staged;
+            staged.append(&mut deferred.staged);
+            deferred.staged = staged;
+            let mut adopted = earlier.adopted;
+            adopted.append(&mut deferred.adopted);
+            deferred.adopted = adopted;
+        }
+        self.deferred_default_publications.push(deferred);
+    }
+
+    /// Restore Phase A wrote: publish every staged default.
+    fn publish_deferred_defaults(&mut self) {
+        for deferred in std::mem::take(&mut self.deferred_default_publications) {
+            self.publish_default(deferred.repository, deferred.entry, deferred.messages);
+        }
+    }
+
+    /// Restore Phase A's write failed for good: drop the memo and revert, in
+    /// reverse order, the default-row fields it staged and the rows it
+    /// adopted. Lifecycles are left to the existing failure path.
+    fn revert_deferred_defaults(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_default_publications);
+        for memo in deferred.into_iter().rev() {
+            for staged in memo.staged.into_iter().rev() {
+                if let Some(row) = self
+                    .repository_state
+                    .checkouts
+                    .iter_mut()
+                    .find(|row| row.key == staged.key)
+                {
+                    row.role = staged.role;
+                    row.observed_branch = staged.observed_branch;
+                    row.session.branch = staged.session_branch.clone();
+                }
+                if let Some(id) = self.runtime_checkouts.get(&staged.key).copied() {
+                    if let Some(session) = self.session_mut(id) {
+                        session.branch = staged.session_branch;
+                    }
+                }
+            }
+            self.repository_state
+                .checkouts
+                .retain(|row| !memo.adopted.contains(&row.key));
+        }
+    }
+
+    /// Apply `facts` for `repository`, whose reservation the caller holds:
+    /// the transition, the verified re-check, then one save, published only
+    /// by the rule below (reviews 24-02 cycle 2 and 24-04 cycles 1 to 3).
+    ///
+    /// Nothing is published, cached or broadcast until the single final save
+    /// for that transition, including the protection lift, has written. The
+    /// save runs whenever the state differs from the baseline taken here,
+    /// whatever the outcome's role changes say. The entry and notices are
+    /// published when the state is unchanged and no save is deferred, when
+    /// the save wrote, or when it failed after replacement, which marks
+    /// persistence dirty. A failure before replacement rolls the state and
+    /// the live session branches back, marks persistence dirty, publishes
+    /// nothing and leaves the previous entry, old fingerprint included, so
+    /// the next turn retries. While restore defers saves every outcome goes
+    /// to the restore memo instead.
+    fn apply_default_facts_reserved(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+        fingerprint: HeadFingerprint,
+    ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
+        let baseline = self.repository_state.clone();
+        let live_before = self.live_branches(repository);
+        let outcome = match self.apply_default_in_memory(repository, facts) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(self.refuse_default(
+                    repository,
+                    fingerprint,
+                    DefaultApplyError::Transition(error),
+                ))
+            }
+        };
+        // Review 24-02 cycle 2 HIGH: a demoted row whose stale protection the
+        // verified reconcile lifts is lifted under this same reservation, and
+        // the save below covers it.
+        let results =
+            default_row::reverify_transitioned_rows(&self.repository_state, repository, &outcome);
+        if let Err(error) =
+            default_row::record_reverified_rows(&mut self.repository_state, &results)
+        {
+            self.repository_state = baseline;
+            self.restore_live_branches(live_before);
+            return Err(self.refuse_default(
+                repository,
+                fingerprint,
+                DefaultApplyError::Transition(error),
+            ));
+        }
+        let changed = self.repository_state != baseline;
+        let name = self.repository_name(repository);
+        let entry = DefaultCacheEntry {
+            fingerprint,
+            row: Some(outcome.default_row.clone()),
+            checked_at_ms: now_unix_ms(),
+        };
+        let messages: Vec<String> = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.message(&name))
+            .collect();
+        if self.deferring_saves {
+            // Even a no-op here may have been computed over another active
+            // row's staged, unwritten change (review 24-04 cycle 3 HIGH).
+            if changed {
+                // Marks restore's one deferred write as owed.
+                let _ = self.save_durable_status();
+                self.dirty = true;
+            }
+            let staged = staged_default_fields(&baseline, &self.repository_state, repository);
+            self.defer_default(DeferredDefault {
+                repository,
+                entry,
+                messages,
+                staged,
+                adopted: outcome.adopted.into_iter().collect(),
+            });
+            return Ok(DefaultApplied { outcome, changed });
+        }
+        if !changed {
+            self.publish_default(repository, entry, messages);
+            return Ok(DefaultApplied { outcome, changed });
+        }
+        let mut degraded = None;
+        match self.save_durable_status() {
+            Ok(()) => self.persistence_dirty = false,
+            Err(error) if error.replacement_committed() => {
+                // The durable file holds the new state.
+                self.persistence_dirty = true;
+                degraded = Some(error);
+            }
+            Err(error) => {
+                self.repository_state = baseline;
+                self.restore_live_branches(live_before);
+                self.persistence_dirty = true;
+                self.set_message(format!(
+                    "{name}: the default row change was not saved: {error}"
+                ));
+                return Err(DefaultApplyError::Save(error));
+            }
+        }
+        self.dirty = true;
+        let quiet = messages.is_empty();
+        self.publish_default(repository, entry, messages);
+        if let (Some(error), true) = (degraded, quiet) {
+            self.set_message(format!("{name}: state not saved: {error}"));
+        }
+        Ok(DefaultApplied { outcome, changed })
+    }
+
+    /// Run the transition for `repository`: reserve it, then gather its
+    /// facts under the reservation, never before (review 24-06 HIGH), then
+    /// apply. A busy repository returns `Ok(None)` with the cache unchanged
+    /// (CONTEXT Concurrency). A gather error, IdentityChanged included,
+    /// applies nothing and is memoized like any failure.
+    fn transition_default(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<Option<DefaultApplied>, DefaultApplyError> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(None);
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let Ok(_reservation) = self.repository_reservations.reserve(repository) else {
+            return Ok(None);
+        };
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                return Err(self.refuse_default(
+                    repository,
+                    fingerprint,
+                    DefaultApplyError::Gather(error),
+                ))
+            }
+        };
+        self.apply_default_facts_reserved(repository, &facts, fingerprint)
+            .map(Some)
+    }
+
+    /// Whether `repository`'s cached default is due for a fresh gather:
+    /// no entry, a changed fingerprint, or an entry older than
+    /// DEFAULT_RECHECK_MS.
+    fn default_row_due(&self, repository: RepositoryKey, fingerprint: &HeadFingerprint) -> bool {
+        match self.default_rows.get(&repository) {
+            None => true,
+            Some(entry) => {
+                entry.fingerprint != *fingerprint
+                    || now_unix_ms().saturating_sub(entry.checked_at_ms)
+                        >= default_row::DEFAULT_RECHECK_MS
+            }
+        }
+    }
+
+    /// The tick's default-row check (CONTEXT FU-5, RESEARCH Pitfall 6).
+    ///
+    /// Runs at most once per META_POLL_MS, only after the first frame, never
+    /// during restore and never while persistence is blocked, because
+    /// nothing it decides could be saved. It walks repositories in
+    /// `first_seen_order` from a round-robin cursor, skipping any with an
+    /// online add or refresh pending, and stats each with `head_fingerprint`.
+    /// The first that is due gets `transition_default` and the walk stops,
+    /// so at most one repository's facts are gathered per check. The cursor
+    /// moves just past that repository whatever the result, applied, busy or
+    /// failed, so a failing repository never starves the rest (review 24-04
+    /// HIGH).
+    ///
+    /// DEFAULT_RECHECK_MS is an eligibility threshold here, counted in
+    /// completed checks: with N eligible repositories, one is gathered
+    /// within N completed checks in which it is not busy. No wall-clock
+    /// bound is promised, because each check runs its Git work
+    /// synchronously on the UI loop and a busy repository waits for a later
+    /// turn (review 24-04 cycles 2 and 3 MEDIUM).
+    fn check_default_rows(&mut self) {
+        if !self.first_frame_drawn
+            || self.restore_in_progress()
+            || self.deferring_saves
+            || self.persistence_blocked
+        {
+            return;
+        }
+        let now = now_unix_ms();
+        if now.saturating_sub(self.last_default_check_ms) < META_POLL_MS {
+            return;
+        }
+        self.last_default_check_ms = now;
+        let mut order: Vec<(u64, RepositoryKey, PathBuf)> = self
+            .repository_state
+            .repositories
+            .iter()
+            .map(|saved| {
+                (
+                    saved.first_seen_order,
+                    saved.key,
+                    saved.observed_common_dir.to_path_buf(),
+                )
+            })
+            .collect();
+        order.sort_by_key(|(order, key, _)| (*order, *key));
+        let count = order.len();
+        for step in 0..count {
+            let index = (self.default_check_cursor + step) % count;
+            let (_, repository, common_dir) = &order[index];
+            if self.default_resolution_pending(*repository) || self.default_add_pending(common_dir)
+            {
+                continue;
+            }
+            let fingerprint = default_row::head_fingerprint(common_dir);
+            if !self.default_row_due(*repository, &fingerprint) {
+                continue;
+            }
+            self.default_check_cursor = (index + 1) % count;
+            // Errors are memoized and shown by `refuse_default`.
+            let _ = self.transition_default(*repository);
+            return;
+        }
     }
 }
 
