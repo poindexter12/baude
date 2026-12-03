@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use baude_core::default_row::{self, DefaultRow, DefaultState};
 use baude_core::lifecycle::{lifecycle_capability, LifecycleCapability};
 use baude_core::repository::{
     CheckoutHealth, CheckoutKey, CheckoutRole, RepositoryHealth, RepositoryKey, RepositoryState,
@@ -13,6 +14,9 @@ pub enum LocalRowId {
     Repository(RepositoryKey),
     Checkout(CheckoutKey),
     Standalone(StandaloneKey),
+    /// The not-yet-created, held or unresolved default of a repository,
+    /// drawn right after its parent when no checkout fills the slot.
+    PendingDefault(RepositoryKey),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +53,9 @@ pub enum ActionKind {
     Unavailable,
     Standalone,
     Remote,
+    /// A repository's pending default line: Enter creates the default
+    /// worktree when it is not created, or explains why it cannot.
+    PendingDefault,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +73,10 @@ pub enum ActionSelection {
     },
     #[allow(dead_code)] // App remote dispatch consumes this in Task 07-02-02.
     Remote,
+    /// `creatable` is true only for a not-created default.
+    PendingDefault {
+        creatable: bool,
+    },
 }
 
 /// Presentation-ready actions derived only from durable selection facts,
@@ -84,6 +95,8 @@ pub struct ActionView {
     /// parent needs most, so this is kept apart from `kind`, which folds an
     /// unavailable parent into [`ActionKind::Unavailable`].
     pub repository_parent: bool,
+    /// The row is a pending default Enter can create.
+    pub creatable_default: bool,
 }
 
 pub fn action_view(
@@ -119,6 +132,7 @@ pub fn action_view(
             (ActionKind::Unavailable, false, false, false)
         }
         ActionSelection::Remote => (ActionKind::Remote, false, false, false),
+        ActionSelection::PendingDefault { .. } => (ActionKind::PendingDefault, false, false, false),
     };
     ActionView {
         kind,
@@ -128,6 +142,10 @@ pub fn action_view(
         can_close,
         can_remove,
         repository_parent: matches!(selection, ActionSelection::Repository { .. }),
+        creatable_default: matches!(
+            selection,
+            ActionSelection::PendingDefault { creatable: true }
+        ),
     }
 }
 
@@ -160,6 +178,35 @@ pub struct LocalCheckoutRow {
     pub archived: bool,
     pub health: CheckoutHealth,
     pub actions: ActionView,
+    /// Set only on the checkout the repository's default description
+    /// names: that row alone is labelled `default`, and it shows this
+    /// branch and reason in place of its own (the shared render rule,
+    /// `default_row::DefaultDescription`).
+    pub default_detail: Option<DefaultDetail>,
+    /// The row sits at its repository's main worktree path.
+    pub at_main_path: bool,
+}
+
+/// The branch and reason the default description gives the checkout it
+/// names. `branch` is `None` when the description names none, which is then
+/// shown as nothing rather than the row's own saved branch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DefaultDetail {
+    pub branch: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// A repository's pending default line, drawn right after its parent when
+/// the description names no checkout and the default is not created, held
+/// or unresolved. Derived at projection time from the cached default row;
+/// nothing about it is persisted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalPendingDefaultRow {
+    pub repository_key: RepositoryKey,
+    pub state: DefaultState,
+    pub branch: Option<String>,
+    pub reason: Option<String>,
+    pub actions: ActionView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -180,6 +227,7 @@ pub enum LocalRow {
     Repository(LocalRepositoryRow),
     Checkout(LocalCheckoutRow),
     Standalone(LocalStandaloneRow),
+    PendingDefault(LocalPendingDefaultRow),
 }
 
 impl LocalRow {
@@ -188,6 +236,7 @@ impl LocalRow {
             Self::Repository(row) => LocalRowId::Repository(row.key),
             Self::Checkout(row) => LocalRowId::Checkout(row.key),
             Self::Standalone(row) => LocalRowId::Standalone(row.key),
+            Self::PendingDefault(row) => LocalRowId::PendingDefault(row.repository_key),
         }
     }
 }
@@ -233,6 +282,11 @@ pub fn selectable_local_ids(rows: &[LocalRow]) -> Vec<LocalRowId> {
             LocalRow::Repository(_) => None,
             LocalRow::Checkout(checkout) => Some(LocalRowId::Checkout(checkout.key)),
             LocalRow::Standalone(standalone) => Some(LocalRowId::Standalone(standalone.key)),
+            // Always selectable. It is not a concrete available checkout, so
+            // it leaves the parent's selectability as it was.
+            LocalRow::PendingDefault(pending) => {
+                Some(LocalRowId::PendingDefault(pending.repository_key))
+            }
         })
         .collect()
 }
@@ -288,11 +342,15 @@ pub fn scoped_rows(
                 (Some(_), LocalRow::Repository(repository)) => context_repositories
                     .as_ref()
                     .is_some_and(|repositories| repositories.contains(&repository.key)),
+                // Kept while its repository renders.
+                (Some(_), LocalRow::PendingDefault(pending)) => context_repositories
+                    .as_ref()
+                    .is_some_and(|repositories| repositories.contains(&pending.repository_key)),
             };
             in_context
                 && (show_archived
                     || match row {
-                        LocalRow::Repository(_) => true,
+                        LocalRow::Repository(_) | LocalRow::PendingDefault(_) => true,
                         LocalRow::Checkout(child) => child.status != LocalStatus::Archived,
                         LocalRow::Standalone(standalone) => {
                             standalone.status != LocalStatus::Archived
@@ -316,7 +374,28 @@ pub fn reconcile_selection(
         Some(SelectionTarget::Remote(id)) if remote_ids.contains(&id) => {
             Some(SelectionTarget::Remote(id))
         }
+        // A pending default that went away, because the default was created
+        // or the main checkout returned to it, hands the selection to its
+        // repository's first selectable row, as a child of that repository.
+        Some(SelectionTarget::Local(LocalRowId::PendingDefault(repository))) => selectable
+            .iter()
+            .copied()
+            .find(|id| row_repository(rows, *id) == Some(repository))
+            .map(SelectionTarget::Local)
+            .or_else(|| initial_selection(rows, remote_ids)),
         _ => initial_selection(rows, remote_ids),
+    }
+}
+
+/// The repository a local row belongs to, standalone rows having none.
+fn row_repository(rows: &[LocalRow], id: LocalRowId) -> Option<RepositoryKey> {
+    match id {
+        LocalRowId::Repository(key) | LocalRowId::PendingDefault(key) => Some(key),
+        LocalRowId::Checkout(key) => rows.iter().find_map(|row| match row {
+            LocalRow::Checkout(child) if child.key == key => Some(child.repository_key),
+            _ => None,
+        }),
+        LocalRowId::Standalone(_) => None,
     }
 }
 
@@ -330,11 +409,9 @@ pub fn reconcile_after_removal(
             return Some(selected);
         }
     }
-    let SelectionTarget::Local(LocalRowId::Checkout(removed)) = selected else {
-        return Some(selected);
-    };
-    let (removed_index, repository_key) =
-        before
+    // A pending default is treated like a child of its repository.
+    let removed_index_and_repository = match selected {
+        SelectionTarget::Local(LocalRowId::Checkout(removed)) => before
             .iter()
             .enumerate()
             .find_map(|(index, row)| match row {
@@ -342,34 +419,37 @@ pub fn reconcile_after_removal(
                     Some((index, child.repository_key))
                 }
                 _ => None,
-            })?;
+            }),
+        SelectionTarget::Local(LocalRowId::PendingDefault(repository)) => before
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| match row {
+                LocalRow::PendingDefault(pending) if pending.repository_key == repository => {
+                    Some((index, repository))
+                }
+                _ => None,
+            }),
+        _ => return Some(selected),
+    };
+    let (removed_index, repository_key) = removed_index_and_repository?;
     let available: HashSet<_> = after.iter().map(LocalRow::id).collect();
+    let child_of = |row: &LocalRow| -> Option<LocalRowId> {
+        let id = match row {
+            LocalRow::Checkout(child) if child.repository_key == repository_key => {
+                LocalRowId::Checkout(child.key)
+            }
+            LocalRow::PendingDefault(pending) if pending.repository_key == repository_key => {
+                LocalRowId::PendingDefault(repository_key)
+            }
+            _ => return None,
+        };
+        available.contains(&id).then_some(id)
+    };
     let sibling = before
         .iter()
         .skip(removed_index + 1)
-        .find_map(|row| match row {
-            LocalRow::Checkout(child)
-                if child.repository_key == repository_key
-                    && available.contains(&LocalRowId::Checkout(child.key)) =>
-            {
-                Some(LocalRowId::Checkout(child.key))
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            before[..removed_index]
-                .iter()
-                .rev()
-                .find_map(|row| match row {
-                    LocalRow::Checkout(child)
-                        if child.repository_key == repository_key
-                            && available.contains(&LocalRowId::Checkout(child.key)) =>
-                    {
-                        Some(LocalRowId::Checkout(child.key))
-                    }
-                    _ => None,
-                })
-        });
+        .find_map(child_of)
+        .or_else(|| before[..removed_index].iter().rev().find_map(child_of));
     sibling
         .or_else(|| {
             available
@@ -446,13 +526,21 @@ pub fn project_local(
     state: &RepositoryState,
     decorations: &HashMap<CheckoutKey, CheckoutDecoration>,
 ) -> Vec<LocalRow> {
-    project_local_with_standalones(state, decorations, &HashMap::new())
+    project_local_with_standalones(state, decorations, &HashMap::new(), &HashMap::new())
 }
 
+/// Project durable state into sidebar rows. `defaults` is the App's cache of
+/// each repository's last published [`DefaultRow`]; each repository's
+/// default is described from it with [`default_row::describe_default`], the
+/// value `/rows` serves, so the TUI follows the same render rule: the named
+/// checkout alone carries the `default` detail, and a pending line is drawn
+/// right after the parent only when no checkout is named and the default is
+/// not created, held or unresolved. No surface falls back to the Main row.
 pub fn project_local_with_standalones(
     state: &RepositoryState,
     decorations: &HashMap<CheckoutKey, CheckoutDecoration>,
     standalone_decorations: &HashMap<StandaloneKey, CheckoutDecoration>,
+    defaults: &HashMap<RepositoryKey, DefaultRow>,
 ) -> Vec<LocalRow> {
     let mut repositories: Vec<_> = state.repositories.iter().collect();
     repositories.sort_by(|left, right| {
@@ -501,6 +589,8 @@ pub fn project_local_with_standalones(
             .count();
         let main_path = repository.observed_main_worktree.to_path_buf();
         let name = basename(&main_path);
+        let description =
+            default_row::describe_default(state, repository.key, defaults.get(&repository.key));
         let default_capability = children
             .iter()
             .copied()
@@ -512,6 +602,14 @@ pub fn project_local_with_standalones(
                     .find(|checkout| checkout.role == CheckoutRole::Main)
             })
             .and_then(|checkout| lifecycle_capability(checkout.lifecycle()));
+        let named: Option<CheckoutKey> = None;
+        let pending = description.as_ref().filter(|description| {
+            description.checkout.is_none()
+                && matches!(
+                    description.state,
+                    DefaultState::NotCreated | DefaultState::Held | DefaultState::Unresolved
+                )
+        });
         let mut child_rows = Vec::with_capacity(children.len());
         for checkout in children {
             let decoration = decorations.get(&checkout.key).copied();
@@ -533,6 +631,13 @@ pub fn project_local_with_standalones(
             };
             let capability = lifecycle_capability(checkout.lifecycle());
             let has_runtime = decoration.and_then(|value| value.runtime_id).is_some();
+            let default_detail = (named == Some(checkout.key)).then(|| {
+                let description = description.as_ref().expect("a named checkout has one");
+                DefaultDetail {
+                    branch: description.branch.clone(),
+                    reason: description.reason.clone(),
+                }
+            });
             child_rows.push(LocalCheckoutRow {
                 key: checkout.key,
                 repository_key: checkout.repository_key,
@@ -554,6 +659,8 @@ pub fn project_local_with_standalones(
                     has_runtime,
                     capability,
                 ),
+                default_detail,
+                at_main_path: checkout.observed_path == repository.observed_main_worktree,
             });
         }
         let archived_count = child_rows
@@ -580,6 +687,7 @@ pub fn project_local_with_standalones(
                 default_capability,
             ),
         }));
+        let _ = pending;
         result.extend(child_rows.into_iter().map(LocalRow::Checkout));
     }
 
@@ -633,8 +741,17 @@ pub fn project_local_with_standalones(
         }));
     }
     result.sort_by(|left, right| {
+        let main_of = |key: RepositoryKey| {
+            state
+                .repositories
+                .iter()
+                .find(|repository| repository.key == key)
+                .map(|repository| repository.observed_main_worktree.to_path_buf())
+                .unwrap_or_default()
+        };
         let top = |row: &LocalRow| match row {
             LocalRow::Repository(row) => row.main_path.clone(),
+            LocalRow::PendingDefault(row) => main_of(row.repository_key),
             LocalRow::Checkout(row) => state
                 .repositories
                 .iter()
@@ -1104,7 +1221,7 @@ mod tests {
             .filter(|row| match row {
                 LocalRow::Repository(parent) => parent.key == alpha,
                 LocalRow::Checkout(child) => child.repository_key == alpha,
-                LocalRow::Standalone(_) => false,
+                LocalRow::Standalone(_) | LocalRow::PendingDefault(_) => false,
             })
             .map(|row| match row {
                 LocalRow::Repository(parent) => LocalRow::Repository(parent),
@@ -1115,6 +1232,7 @@ mod tests {
                     LocalRow::Checkout(child)
                 }
                 LocalRow::Standalone(standalone) => LocalRow::Standalone(standalone),
+                LocalRow::PendingDefault(pending) => LocalRow::PendingDefault(pending),
             })
             .collect();
         assert_eq!(
@@ -1335,7 +1453,12 @@ mod tests {
             },
         ));
 
-        let rows = super::project_local_with_standalones(&state, &HashMap::new(), &HashMap::new());
+        let rows = super::project_local_with_standalones(
+            &state,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(rows[0].id(), LocalRowId::Standalone(key));
         let LocalRow::Standalone(row) = &rows[0] else {
             panic!("expected root-level standalone row");

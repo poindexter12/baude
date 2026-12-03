@@ -283,6 +283,8 @@ pub enum SelId {
     Checkout(CheckoutKey),
     Standalone(StandaloneKey),
     Remote(u64),
+    /// A repository's pending default line (plan 24-05).
+    PendingDefault(RepositoryKey),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -310,6 +312,9 @@ enum SidebarRefusal {
     RemoteShell,
     RemoteEditor,
     RemoteGsd,
+    /// D or X on a pending default: there is no worktree to remove yet
+    /// (CONTEXT FU-4).
+    PendingDefaultRemove,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -365,6 +370,9 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         // A remote row takes the same action: the daemon that owns the row
         // previews and performs the removal (D-12).
         return match view.kind {
+            ActionKind::PendingDefault => {
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            }
             ActionKind::Remote
             | ActionKind::Repository
             | ActionKind::Main
@@ -391,11 +399,17 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
             ActionKind::Unavailable => SidebarAction::Refuse(SidebarRefusal::UnavailableRemove),
             ActionKind::Remote => SidebarAction::None,
             ActionKind::Managed => SidebarAction::Refuse(SidebarRefusal::UnmanagedRemove),
+            ActionKind::PendingDefault => {
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            }
         };
     }
     match key.code {
         KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteOpen,
+            // Creates a not-created default, or explains a held or
+            // unresolved one; `open_local_target` dispatches on its state.
+            ActionKind::PendingDefault => SidebarAction::Open,
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
             {
@@ -405,7 +419,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
             _ => SidebarAction::Open,
         },
         KeyCode::Char('w') => match view.kind {
-            ActionKind::Remote => SidebarAction::None,
+            ActionKind::Remote | ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Standalone => SidebarAction::Refuse(SidebarRefusal::StandaloneBranch),
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
@@ -417,6 +431,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('x') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteClose,
+            ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryClose),
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
@@ -429,6 +444,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('r') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteRestart,
+            ActionKind::PendingDefault => SidebarAction::None,
             _ if view.repository_parent => SidebarAction::RefreshDefault,
             _ => match view.capability {
                 Some(lifecycle::LifecycleCapability::RetryReopen) => SidebarAction::RetryReopen,
@@ -438,25 +454,29 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('t') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteShell),
+            ActionKind::PendingDefault => SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryShell),
             _ if view.has_runtime => SidebarAction::Shell,
             _ => SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
         },
         KeyCode::Char('e') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteEditor),
+            ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Editor,
         },
         KeyCode::Char('i') => SidebarAction::Info,
         KeyCode::Char('v') => match view.kind {
-            ActionKind::Repository => SidebarAction::None,
+            ActionKind::Repository | ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Activity,
         },
         KeyCode::Char('g') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteGsd),
+            ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Gsd,
         },
         KeyCode::Char('a') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteArchive,
+            ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryArchive),
             ActionKind::Unavailable => SidebarAction::Refuse(SidebarRefusal::UnavailableArchive),
             _ => SidebarAction::Archive,
@@ -1435,10 +1455,16 @@ impl App {
                 ))
             })
             .collect();
+        let defaults: HashMap<RepositoryKey, DefaultRow> = self
+            .default_rows
+            .iter()
+            .filter_map(|(key, entry)| entry.row.clone().map(|row| (*key, row)))
+            .collect();
         hierarchy::project_local_with_standalones(
             &self.repository_state,
             &decorations,
             &standalone_decorations,
+            &defaults,
         )
     }
 
@@ -1473,7 +1499,7 @@ impl App {
             .hierarchy_rows()
             .iter()
             .filter(|row| match row {
-                LocalRow::Repository(_) => false,
+                LocalRow::Repository(_) | LocalRow::PendingDefault(_) => false,
                 LocalRow::Checkout(child) => child.status == hierarchy::LocalStatus::Archived,
                 LocalRow::Standalone(standalone) => {
                     standalone.status == hierarchy::LocalStatus::Archived
@@ -1505,6 +1531,14 @@ impl App {
                 }
                 _ => None,
             }),
+            SelId::PendingDefault(key) => {
+                self.hierarchy_rows().into_iter().find_map(|row| match row {
+                    LocalRow::PendingDefault(pending) if pending.repository_key == key => {
+                        Some(pending.actions)
+                    }
+                    _ => None,
+                })
+            }
             SelId::Remote(_) => Some(hierarchy::action_view(
                 hierarchy::ActionSelection::Remote,
                 true,
@@ -1515,7 +1549,7 @@ impl App {
 
     pub(crate) fn selected_repository(&self) -> Option<&SavedRepository> {
         let key = match self.selected_id? {
-            SelId::Repository(key) => key,
+            SelId::Repository(key) | SelId::PendingDefault(key) => key,
             SelId::Checkout(key) => {
                 self.repository_state
                     .checkouts
@@ -1745,6 +1779,9 @@ impl App {
                 "remote session — folder lives on the daemon host".into()
             }
             SidebarRefusal::RemoteGsd => "GSD view is for local sessions".into(),
+            SidebarRefusal::PendingDefaultRemove => format!(
+                "Cannot remove the default worktree of “{repository}”: it is not created yet, so there is nothing to remove. Press enter to create it."
+            ),
         };
         self.set_message(message);
     }
@@ -1754,6 +1791,7 @@ impl App {
             SelId::Repository(key) => SelectionTarget::Local(LocalRowId::Repository(key)),
             SelId::Checkout(key) => SelectionTarget::Local(LocalRowId::Checkout(key)),
             SelId::Standalone(key) => SelectionTarget::Local(LocalRowId::Standalone(key)),
+            SelId::PendingDefault(key) => SelectionTarget::Local(LocalRowId::PendingDefault(key)),
             SelId::Remote(id) => SelectionTarget::Remote(id),
         })
     }
@@ -1763,6 +1801,7 @@ impl App {
             SelectionTarget::Local(LocalRowId::Repository(key)) => SelId::Repository(key),
             SelectionTarget::Local(LocalRowId::Checkout(key)) => SelId::Checkout(key),
             SelectionTarget::Local(LocalRowId::Standalone(key)) => SelId::Standalone(key),
+            SelectionTarget::Local(LocalRowId::PendingDefault(key)) => SelId::PendingDefault(key),
             SelectionTarget::Remote(id) => SelId::Remote(id),
         });
     }
@@ -2239,7 +2278,7 @@ impl App {
         hierarchy::visible_rows(&self.hierarchy_rows(), self.show_archived)
             .iter()
             .filter(|row| match row {
-                LocalRow::Repository(_) => false,
+                LocalRow::Repository(_) | LocalRow::PendingDefault(_) => false,
                 LocalRow::Checkout(child) => !context.contains(&LocalRowId::Checkout(child.key)),
                 LocalRow::Standalone(standalone) => {
                     !context.contains(&LocalRowId::Standalone(standalone.key))
@@ -2312,7 +2351,7 @@ impl App {
                     context.record_standalone(&saved.canonical_path, now_ms());
                 }
             }
-            SelId::Repository(_) | SelId::Remote(_) => {}
+            SelId::Repository(_) | SelId::Remote(_) | SelId::PendingDefault(_) => {}
         }
     }
 
@@ -3758,6 +3797,7 @@ impl App {
                 LocalRowId::Repository(key) => SelId::Repository(key),
                 LocalRowId::Checkout(key) => SelId::Checkout(key),
                 LocalRowId::Standalone(key) => SelId::Standalone(key),
+                LocalRowId::PendingDefault(key) => SelId::PendingDefault(key),
             })
             .chain(active_remote.into_iter().map(|(_, id)| id))
             .chain(archived_remote.into_iter().map(|(_, id)| id))
@@ -3766,7 +3806,7 @@ impl App {
 
     pub fn is_archived(&self, id: SelId) -> bool {
         match id {
-            SelId::Repository(_) => false,
+            SelId::Repository(_) | SelId::PendingDefault(_) => false,
             SelId::Checkout(key) => self
                 .runtime_checkouts
                 .get(&key)
@@ -3841,7 +3881,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|a| a.remote_id == id && !a.is_closed());
             }
-            SelId::Repository(_) => return false,
+            SelId::Repository(_) | SelId::PendingDefault(_) => return false,
         };
         runtime
             .and_then(|id| self.session(*id))
@@ -4426,7 +4466,8 @@ impl App {
             SelId::Repository(key) => Some(RemovalTarget::Repository(key)),
             SelId::Checkout(key) => Some(RemovalTarget::Checkout(key)),
             SelId::Standalone(key) => Some(RemovalTarget::Standalone(key)),
-            SelId::Remote(_) => None,
+            // Nothing exists to remove yet (CONTEXT FU-4).
+            SelId::Remote(_) | SelId::PendingDefault(_) => None,
         }
     }
 
@@ -5115,6 +5156,7 @@ impl App {
                 LocalRowId::Repository(key) => SelId::Repository(*key),
                 LocalRowId::Checkout(key) => SelId::Checkout(*key),
                 LocalRowId::Standalone(key) => SelId::Standalone(*key),
+                LocalRowId::PendingDefault(key) => SelId::PendingDefault(*key),
             })
             .or_else(|| {
                 self.remote_snap
@@ -6274,7 +6316,7 @@ impl App {
                     self.modal = Modal::ConfirmCloseWorktree { id };
                 }
             }
-            Some(SelId::Repository(_)) => {}
+            Some(SelId::Repository(_) | SelId::PendingDefault(_)) => {}
             None => {}
         }
     }
@@ -6307,6 +6349,7 @@ impl App {
             SelId::Repository(repository) => self.default_checkout(repository),
             SelId::Standalone(_) => None,
             SelId::Remote(_) => None,
+            SelId::PendingDefault(_) => None,
         }
     }
 
@@ -6671,7 +6714,7 @@ impl App {
                                     self.set_message(format!("standalone close blocked: {error}"));
                                 }
                             }
-                            SelId::Repository(_) => {}
+                            SelId::Repository(_) | SelId::PendingDefault(_) => {}
                             SelId::Remote(id) => self.remove_remote(id),
                         }
                     }
@@ -8107,7 +8150,7 @@ impl App {
                     Err(e) => self.set_message(format!("archive: {e}")),
                 }
             }
-            Some(SelId::Repository(_)) => {}
+            Some(SelId::Repository(_) | SelId::PendingDefault(_)) => {}
             None => {}
         }
     }
@@ -18255,6 +18298,7 @@ mod tests {
             can_close: false,
             can_remove,
             repository_parent: kind == ActionKind::Repository,
+            creatable_default: false,
         };
         let views = [
             view(ActionKind::Repository, false, None),
@@ -24720,5 +24764,149 @@ mod tests {
         assert_eq!(roles_after, roles_before, "nothing is applied");
         assert_eq!(default_after, default_before, "the default is unchanged");
         assert_eq!(second, None, "the same fingerprint shows no new message");
+    }
+
+    // ---- Phase 24 plan 05: the pending default row in the TUI ----
+
+    /// What `git symbolic-ref -q HEAD` names in `worktree`, `None` when
+    /// detached.
+    fn symbolic_head(worktree: &Path) -> Option<String> {
+        let probe = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .unwrap();
+        probe
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&probe.stdout).trim().to_string())
+    }
+
+    /// The pending default row of `repository`, when the sidebar draws one.
+    fn pending_row_of(
+        app: &App,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> Option<crate::hierarchy::LocalPendingDefaultRow> {
+        app.hierarchy_rows().into_iter().find_map(|row| match row {
+            LocalRow::PendingDefault(pending) if pending.repository_key == repository => {
+                Some(pending)
+            }
+            _ => None,
+        })
+    }
+
+    /// Select the pending default of `repository` and press `code` through
+    /// the real key handler.
+    fn press_on_pending(
+        app: &mut App,
+        repository: baude_core::repository::RepositoryKey,
+        code: KeyCode,
+    ) {
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// A clone admitted with its main checkout already on `feature`, after
+    /// the first frame and one tick: the default is not created. Returns the
+    /// app, its state root, the clone and the repository key.
+    fn pending_default_app(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, PathBuf, baude_core::repository::RepositoryKey) {
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        assert_eq!(app.default_row(repository), Some(&not_created("main")));
+        (app, state_root, clone, repository)
+    }
+
+    /// PIN-02, PIN-05, CONTEXT Creation, the tracer: after the main checkout
+    /// left the default branch, the sidebar shows a selectable `default`
+    /// row on main marked not created, right after the repository parent.
+    /// Enter on it creates the default worktree at the managed default path
+    /// through core's `open_default_worktree`, saves it baude-made, opens a
+    /// session on it, and the pending row is gone. The main checkout stays
+    /// on `feature`.
+    #[test]
+    fn pending_default_enter_creates_the_default_worktree_and_opens_it() {
+        use baude_core::default_row::{DefaultRow, DefaultState};
+        let fixture = admission_repo_cloned("pending-enter-creates");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+
+        let rows = app.hierarchy_rows();
+        let parent = rows
+            .iter()
+            .position(|row| matches!(row, LocalRow::Repository(parent) if parent.key == repository))
+            .expect("the repository parent");
+        let LocalRow::PendingDefault(pending) = &rows[parent + 1] else {
+            panic!(
+                "the pending default follows its parent: {:?}",
+                rows[parent + 1]
+            );
+        };
+        assert_eq!(pending.state, DefaultState::NotCreated);
+        assert_eq!(pending.branch.as_deref(), Some("main"));
+        assert!(
+            crate::hierarchy::selectable_local_ids(&rows)
+                .contains(&crate::hierarchy::LocalRowId::PendingDefault(repository)),
+            "the pending row is selectable"
+        );
+        let frame = render_frame(&app, 100, 20);
+        assert!(
+            frame.iter().any(|line| line.contains("default")
+                && line.contains("main")
+                && line.contains("not created")),
+            "the sidebar draws the not-created default:\n{}",
+            frame.join("\n")
+        );
+
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+
+        let physical_key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .expect("repository row")
+            .physical_key
+            .clone();
+        let key = primary_key_of(&app, &common_dir_of(&clone)).expect("a default row");
+        let row = checkout_row_by_key(&app, key).clone();
+        let expected = baude_core::git::managed_default_worktree_path(&physical_key, key.get());
+        let saved = saved_row(&state_root, key);
+        let runtime = app.runtime_checkouts.get(&key).copied();
+        let running = runtime
+            .and_then(|id| app.session(id))
+            .is_some_and(|session| !session.claude.is_exited());
+        let pending_after = pending_row_of(&app, repository);
+        let default_after = app.default_row(repository).cloned();
+        let selected = app.selected_id;
+        let main_head = symbolic_head(&clone);
+        let default_head = symbolic_head(&expected);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            row.observed_path.to_path_buf().canonicalize().unwrap(),
+            expected.canonicalize().unwrap(),
+            "the default worktree is at the managed default path"
+        );
+        assert_eq!(default_head.as_deref(), Some("refs/heads/main"));
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(saved.managed_by_baude, "the saved row is baude-made");
+        assert!(running, "a session runs on the default row");
+        assert_eq!(selected, Some(SelId::Checkout(key)));
+        assert_eq!(pending_after, None, "the pending row is gone");
+        assert_eq!(default_after, Some(DefaultRow::Checkout(key)));
+        assert_eq!(
+            main_head.as_deref(),
+            Some("refs/heads/feature"),
+            "the main checkout's branch is unchanged"
+        );
     }
 }

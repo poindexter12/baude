@@ -488,6 +488,15 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                     selected_parent_line = current_parent_line;
                 }
             }
+            LocalRow::PendingDefault(pending) => {
+                let selected =
+                    app.selected_id == Some(SelId::PendingDefault(pending.repository_key));
+                if selected {
+                    selected_line = Some((lines.len(), lines.len()));
+                    selected_parent_line = current_parent_line;
+                }
+                let _ = (pending, focused, width);
+            }
             LocalRow::Standalone(standalone) => {
                 current_parent_line = None;
                 let selected = app.selected_id == Some(SelId::Standalone(standalone.key));
@@ -676,6 +685,15 @@ fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, wi
     lines.push(Line::from(spans));
 }
 
+/// `text` cut to `room` cells keeping its head, with `…` marking the cut;
+/// `None` when nothing fits.
+fn head_of(text: &str, room: usize) -> Option<String> {
+    if room == 0 || text.is_empty() {
+        return None;
+    }
+    wrap_text(text, room, 1).into_iter().next()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn checkout_row(
     lines: &mut Vec<Line<'static>>,
@@ -758,32 +776,61 @@ fn checkout_row(
     if compact {
         return;
     }
-    let role = match row.role {
-        CheckoutRole::Main => "main",
-        CheckoutRole::PrimaryDefault => "default",
-        CheckoutRole::ManagedBranch => "worktree",
+    // The shared render rule (`default_row::DefaultDescription`): only the
+    // checkout the default description names is labelled `default`, and it
+    // shows the description's branch, nothing when that is None, and its
+    // reason. A PrimaryDefault row the description does not name reads
+    // `main` at the main path and `worktree` elsewhere, so two default
+    // labels can never render.
+    let (role, role_style) = match row.role {
+        CheckoutRole::Main => ("main", Style::default().fg(Color::Blue)),
+        CheckoutRole::PrimaryDefault => ("default", Style::default().fg(Color::Cyan)),
+        CheckoutRole::ManagedBranch => ("worktree", Style::default().fg(Color::Magenta)),
     };
-    let role_style = match row.role {
-        CheckoutRole::Main => Style::default().fg(Color::Blue),
-        CheckoutRole::PrimaryDefault => Style::default().fg(Color::Cyan),
-        CheckoutRole::ManagedBranch => Style::default().fg(Color::Magenta),
+    let label = match row
+        .default_detail
+        .as_ref()
+        .and_then(|d| d.branch.as_deref())
+    {
+        Some(branch) => format!("{role} · {branch} · "),
+        None => format!("{role} · "),
     };
+    let reason = row
+        .default_detail
+        .as_ref()
+        .and_then(|detail| detail.reason.clone());
+    let dim = Style::default().fg(Color::DarkGray);
     if let Some(runtime_id) = row.runtime_id {
         if let Some(session) = app.session(runtime_id) {
             let mut meta = meta_line(session, selected, focused, width);
-            meta.spans
-                .insert(2, Span::styled(format!("{role} · "), role_style));
+            meta.spans.insert(2, Span::styled(label, role_style));
+            if let Some(reason) = &reason {
+                let room = width.saturating_sub(Line::from(meta.spans.clone()).width() + 3);
+                if let Some(text) = head_of(reason, room) {
+                    meta.spans
+                        .insert(3, Span::styled(format!("{text} · "), dim));
+                }
+            }
             lines.push(meta);
             return;
         }
     }
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut meta = Line::from(vec![
+    let mut spans = vec![
         gutter(selected, focused),
         Span::styled("  ↳ ", dim),
-        Span::styled(format!("{role} · "), role_style),
-        Span::styled(state_text.to_string(), dim),
-    ]);
+        Span::styled(label, role_style),
+    ];
+    match &reason {
+        // The description's reason stands in for the row's own state text.
+        Some(reason) => {
+            let room = width.saturating_sub(Line::from(spans.clone()).width());
+            if let Some(text) = head_of(reason, room) {
+                spans.push(Span::styled(text, dim));
+            }
+        }
+        None => spans.push(Span::styled(state_text.to_string(), dim)),
+    }
+    let mut meta = Line::from(spans);
     if selected {
         let used = Line::from(meta.spans.clone()).width();
         meta.spans
@@ -1790,7 +1837,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
         }
         Modal::ConfirmKill { id } => {
             let name = match id {
-                SelId::Repository(_) => None,
+                SelId::Repository(_) | SelId::PendingDefault(_) => None,
                 SelId::Checkout(key) => app
                     .selected_id
                     .filter(|selected| selected == id)
@@ -2087,7 +2134,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 } else {
                     format!("{child_count} checkouts · {running} running")
                 };
-                let lines = vec![
+                let mut lines = vec![
                     row(
                         "repository",
                         parent
@@ -2105,9 +2152,9 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                     ),
                     row("sessions", runtime_summary),
                     row("health", format!("{:?}", repository.health)),
-                    Line::raw(""),
-                    Line::from(Span::styled("  press any key to close", dim)),
                 ];
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled("  press any key to close", dim)));
                 let rect = centered(area, 76, lines.len() as u16 + 2);
                 frame.render_widget(Clear, rect);
                 frame.render_widget(
