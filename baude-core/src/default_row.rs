@@ -1489,6 +1489,173 @@ mod tests {
         assert_saveable(&state);
     }
 
+    /// CONTEXT Detached-main (plan 24-03): a detached main checkout counts
+    /// as off the default branch. Its row stays on its key as the main row
+    /// with no branch, and the default row moves as for any other switch.
+    #[test]
+    fn detached_main_moves_the_default_row() {
+        let f = Fixture::new("detached-main");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, repository) = saved_state(&repo);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        let lifecycle = row(&state, primary).lifecycle().clone();
+        let facts = gather(&state, repository);
+        let outcome =
+            apply_default_transition(&mut state, repository, &facts).expect("apply on main");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
+
+        git_in(&repo.clone, &["switch", "-q", "--detach"]);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let facts = gather(&state, repository);
+        let default = facts
+            .default
+            .as_ref()
+            .expect("a detached main checkout resolves the default");
+        assert_eq!(
+            (default.remote.as_str(), default.local_branch.as_str()),
+            ("origin", "main")
+        );
+        let outcome = apply_default_transition(&mut state, repository, &facts)
+            .expect("apply after detaching");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "main".into()
+            }
+        );
+        assert_eq!(
+            outcome.changes,
+            vec![RoleChange {
+                checkout: primary,
+                from: CheckoutRole::PrimaryDefault,
+                to: CheckoutRole::Main,
+            }]
+        );
+        assert_eq!(outcome.reobserved, vec![(primary, None)]);
+        let main_row = row(&state, primary);
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(main_row.observed_branch, None);
+        assert_eq!(main_row.session.branch, None);
+        assert_eq!(main_row.lifecycle(), &lifecycle);
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+        assert_saveable(&state);
+
+        git_in(&repo.clone, &["switch", "-q", "main"]);
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts)
+            .expect("apply after switching back");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
+        let default_row = row(&state, primary);
+        assert_eq!(default_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            default_row.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(default_row.session.branch.as_deref(), Some("main"));
+        assert_eq!(default_row.lifecycle(), &lifecycle);
+        assert_saveable(&state);
+    }
+
+    /// The reviewer's topology (review 24-03 cycle 2 HIGH): origin records
+    /// `main`, the local `main` tracks origin, and the local `release` tracks
+    /// a second remote `fork`, whose recorded HEAD names `develop`. A
+    /// refresh then records origin's new HEAD, `release`.
+    ///
+    /// Under the authority order this resolves `develop` from fork once
+    /// origin names `release`, because `release`'s upstream remote is asked
+    /// first. That is the intended effect of a refresh: the remote is
+    /// authoritative (Phase 23, orchestrator ruling). What PIN-05 requires is
+    /// convergence: two offline gathers over the recorded refs, standing for
+    /// the TUI's post-refresh transition and the daemon's next pass, agree,
+    /// and a `git switch` between them changes nothing.
+    #[test]
+    fn remote_authority_converges_after_a_refresh() {
+        let f = Fixture::new("converge-refresh");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (state, repository) = saved_state(&repo);
+
+        let fork = repo.root.join("fork.git");
+        std::fs::create_dir_all(&fork).expect("create fork directory");
+        git_in(&fork, &["init", "--bare", "-q", "-b", "develop"]);
+        let fork_url = fork.to_str().expect("utf-8 fork path");
+        git_in(
+            &repo.clone,
+            &["push", "-q", fork_url, "HEAD:refs/heads/develop"],
+        );
+        git_in(
+            &repo.clone,
+            &["push", "-q", fork_url, "HEAD:refs/heads/release"],
+        );
+        git_in(&repo.clone, &["remote", "add", "fork", fork_url]);
+        git_in(&repo.clone, &["fetch", "-q", "fork"]);
+        git_in(&repo.clone, &["remote", "set-head", "fork", "develop"]);
+        git_in(&repo.clone, &["branch", "-q", "release"]);
+        git_in(
+            &repo.clone,
+            &[
+                "branch",
+                "-q",
+                "--set-upstream-to",
+                "fork/release",
+                "release",
+            ],
+        );
+        git_in(
+            &repo.clone,
+            &["push", "-q", "origin", "release:refs/heads/release"],
+        );
+
+        let before = gather(&state, repository);
+        let before = before.default.expect("resolves before the refresh");
+        assert_eq!(
+            (before.remote.as_str(), before.local_branch.as_str()),
+            ("origin", "main")
+        );
+
+        // origin's own HEAD moves to release, and a refresh records it.
+        git_in(
+            &repo.origin,
+            &["symbolic-ref", "HEAD", "refs/heads/release"],
+        );
+        git_in(&repo.clone, &["fetch", "-q", "origin"]);
+        let snapshot = git::discover_repository(&repo.clone).expect("discover before refresh");
+        let proposal = git::propose_remote_default_branch(
+            &snapshot,
+            &git::RemoteQuery::within(std::time::Duration::from_secs(8)),
+        )
+        .expect("origin answers");
+        assert_eq!(proposal.default().local_branch, "release");
+        git::apply_default_branch_proposal(&snapshot, &proposal).expect("refresh records");
+        assert_eq!(
+            git_in(&repo.clone, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+            "refs/remotes/origin/release"
+        );
+
+        // The TUI's post-refresh transition and the daemon's next pass.
+        let tui = gather(&state, repository)
+            .default
+            .expect("resolves after the refresh");
+        git_in(&repo.clone, &["switch", "-q", "-c", "other"]);
+        let daemon = gather(&state, repository)
+            .default
+            .expect("resolves after a switch");
+        assert_eq!(tui, daemon);
+        let offline = git::resolve_default_branch(
+            &git::discover_repository(&repo.clone).expect("discover after refresh"),
+        )
+        .expect("offline resolve");
+        assert_eq!(tui, offline);
+    }
+
     // ---- Task 2: every holder of the default branch ----
 
     /// A real clone whose main checkout is on `feature`, plus a linked

@@ -5808,19 +5808,173 @@ mod tests {
     mod default_branch {
         use super::*;
 
+        /// Phase 23's order, the main branch's upstream remote before origin,
+        /// read with "the main branch" as the repository's default local
+        /// branch, the one origin's recorded HEAD names, never as whatever
+        /// the main checkout has checked out (review 24-03 HIGH). Inverted
+        /// from `main_upstream_remote_wins_and_slash_branch_is_preserved`,
+        /// which set the upstream on the checked-out `topic`.
         #[test]
-        fn main_upstream_remote_wins_and_slash_branch_is_preserved() {
+        fn default_branch_upstream_remote_wins_and_slash_branch_is_preserved() {
             let fixture = GitFixture::new();
             let repo = fixture.repo("preferred");
             fixture.remote_head(&repo, "origin", "origin-default");
             fixture.remote_head(&repo, "upstream", "team/default");
-            fixture.set_main_upstream_remote(&repo, "upstream");
+            git_run(&repo, &["branch", "origin-default"]);
+            fixture.set_branch_upstream(&repo, "origin-default", "upstream", "team/default");
 
             let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
             assert_eq!(default.remote, "upstream");
             assert_eq!(default.local_branch, "team/default");
             assert_eq!(default.local_ref, "refs/heads/team/default");
             assert_eq!(default.remote_ref, "refs/remotes/upstream/team/default");
+
+            // The checked-out branch's upstream alone no longer decides.
+            let topic_only = fixture.repo("topic upstream only");
+            fixture.remote_head(&topic_only, "origin", "origin-default");
+            fixture.remote_head(&topic_only, "upstream", "team/default");
+            fixture.set_main_upstream_remote(&topic_only, "upstream");
+            let default =
+                resolve_default_branch(&discover_repository(&topic_only).unwrap()).unwrap();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "origin-default");
+        }
+
+        /// A real clone of an upstream on `main`, built under `name`.
+        fn clone_fixture(fixture: &GitFixture, name: &str) -> crate::testing::DefaultRowRepo {
+            let root = fixture.root.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            crate::testing::default_row_clone(&root)
+        }
+
+        /// A bare repository `<root>/<remote>.git` whose HEAD names `head`,
+        /// holding the clone's HEAD commit as `head` and as each of `also`,
+        /// added to `clone` as `remote`, fetched, and recorded as
+        /// `refs/remotes/<remote>/HEAD`, so this remote records its own
+        /// default beside origin's.
+        fn second_remote(root: &Path, clone: &Path, remote: &str, head: &str, also: &[&str]) {
+            let bare = root.join(format!("{remote}.git"));
+            std::fs::create_dir_all(&bare).unwrap();
+            git_run(&bare, &["init", "--bare", "-q", "-b", head]);
+            let url = bare.to_str().unwrap();
+            for branch in std::iter::once(&head).chain(also) {
+                let refspec = format!("HEAD:refs/heads/{branch}");
+                git_run(clone, &["push", "-q", url, &refspec]);
+            }
+            git_run(clone, &["remote", "add", remote, url]);
+            git_run(clone, &["fetch", "-q", remote]);
+            git_run(clone, &["remote", "set-head", remote, head]);
+            let recorded = format!("refs/remotes/{remote}/{head}");
+            assert_eq!(recorded_remote_head(clone, remote), (Some(0), recorded));
+        }
+
+        /// Both contacts resolve `remote`/`branch` in `repo`.
+        fn assert_resolves(repo: &Path, remote: &str, branch: &str, label: &str) {
+            for result in both_contacts(repo) {
+                let default = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(
+                    (default.remote.as_str(), default.local_branch.as_str()),
+                    (remote, branch),
+                    "{label}"
+                );
+            }
+        }
+
+        /// Two remotes whose recorded HEADs name different branches. No
+        /// checkout's HEAD decides which remote is asked, so switching the
+        /// main checkout to a branch that tracks the other remote, or
+        /// detaching it, leaves the default on origin's `main`, offline and
+        /// online (review 24-03 HIGH).
+        #[test]
+        fn remote_authority_ignores_the_main_checkout_head() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "two remotes");
+            second_remote(&repo.root, &repo.clone, "fork", "develop", &[]);
+            assert_eq!(
+                recorded_remote_head(&repo.clone, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+
+            assert_resolves(&repo.clone, "origin", "main", "on main");
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "topic", "--track", "fork/develop"],
+            );
+            assert_eq!(
+                git_read(
+                    &repo.clone,
+                    &[
+                        "for-each-ref",
+                        "--format=%(upstream:remotename)",
+                        "refs/heads/topic"
+                    ]
+                ),
+                (Some(0), "fork".to_owned())
+            );
+            assert_resolves(&repo.clone, "origin", "main", "on a branch tracking fork");
+            git_run(&repo.clone, &["switch", "-q", "--detach"]);
+            assert_resolves(&repo.clone, "origin", "main", "detached");
+        }
+
+        /// The fork workflow: origin's recorded HEAD names `main`, the local
+        /// `main` tracks `upstream`, and upstream's recorded HEAD names
+        /// `trunk`. Phase 23's order asks the default branch's upstream
+        /// remote first, so the default is upstream's `trunk`, and it stays
+        /// there when the main checkout moves to a branch tracking origin or
+        /// detaches.
+        #[test]
+        fn remote_authority_prefers_the_default_branch_upstream() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "fork workflow");
+            second_remote(&repo.root, &repo.clone, "upstream", "trunk", &["main"]);
+            git_run(
+                &repo.clone,
+                &["branch", "-q", "--set-upstream-to", "upstream/main", "main"],
+            );
+
+            assert_resolves(&repo.clone, "upstream", "trunk", "on main");
+            git_run(
+                &repo.clone,
+                &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+            );
+            git_run(&repo.clone, &["fetch", "-q", "origin"]);
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "feature", "--track", "origin/feature"],
+            );
+            assert_resolves(
+                &repo.clone,
+                "upstream",
+                "trunk",
+                "on a branch tracking origin",
+            );
+            git_run(&repo.clone, &["switch", "-q", "--detach"]);
+            assert_resolves(&repo.clone, "upstream", "trunk", "detached");
+        }
+
+        /// RESEARCH Pitfall 7: the main checkout switching to a branch that
+        /// tracks origin leaves the resolved default exactly as it was.
+        #[test]
+        fn default_branch_survives_main_switch_to_a_tracking_branch() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "tracking switch");
+            git_run(
+                &repo.clone,
+                &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+            );
+            git_run(&repo.clone, &["fetch", "-q", "origin"]);
+            let before =
+                resolve_default_branch(&discover_repository(&repo.clone).unwrap()).unwrap();
+            assert_eq!(
+                (before.remote.as_str(), before.local_branch.as_str()),
+                ("origin", "main")
+            );
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "feature", "--track", "origin/feature"],
+            );
+            let after = resolve_default_branch(&discover_repository(&repo.clone).unwrap()).unwrap();
+            assert_eq!(after, before);
         }
 
         #[test]
@@ -6489,16 +6643,34 @@ mod tests {
             ));
         }
 
+        /// A detached main checkout counts as off the default branch (phase 24
+        /// CONTEXT, Detached-main), so it no longer blocks resolution: with
+        /// a remote it resolves like an attached one, and without one it
+        /// gives the same NoCandidate an attached checkout gets. Inverted
+        /// from `detached_unborn_and_no_remote_are_unavailable`.
         #[test]
-        fn detached_unborn_and_no_remote_are_unavailable() {
+        fn unborn_and_no_remote_are_unavailable_and_detached_resolves() {
             let fixture = GitFixture::new();
 
             let detached = fixture.repo("detached");
             git_ok(&detached, &[OsStr::new("checkout"), OsStr::new("--detach")]);
             assert!(matches!(
                 resolve_default_branch(&discover_repository(&detached).unwrap()),
-                Err(DefaultBranchUnavailable::DetachedMainHead)
+                Err(DefaultBranchUnavailable::NoCandidate { .. })
             ));
+
+            let detached_with_remote = fixture.repo("detached with remote");
+            fixture.remote_head(&detached_with_remote, "origin", "trunk");
+            git_ok(
+                &detached_with_remote,
+                &[OsStr::new("checkout"), OsStr::new("--detach")],
+            );
+            let default =
+                resolve_default_branch(&discover_repository(&detached_with_remote).unwrap())
+                    .unwrap();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "trunk");
+            assert_eq!(default.source, DefaultBranchSource::Recorded);
 
             let unborn = fixture.unborn_repo("unborn");
             assert!(matches!(
@@ -6786,24 +6958,37 @@ mod tests {
 
         /// A fresh repository for one row and one contact, in its own fixture
         /// directory, whose main branch's upstream remote is `upstream`.
+        ///
+        /// "The main branch" is the repository's default local branch, the
+        /// one origin's evidence names, never the checked-out `topic` (review
+        /// 24-03 HIGH). Every row's origin records or tracks `main`, so a
+        /// local `main` tracking `upstream` puts upstream first; the main
+        /// checkout stays on `topic`, whose upstream no longer counts.
         fn build_row(fixture: &GitFixture, row: &PrecedenceRow, contact: &str) -> PathBuf {
             let dir = format!("{}-{contact}", row.name);
             let repo = fixture.repo(format!("{dir}/repo"));
             let bare_dir = fixture.root.join(format!("{dir}/remotes"));
             build_remote(&repo, &bare_dir, "upstream", &row.upstream);
             build_remote(&repo, &bare_dir, "origin", &row.origin);
-            fixture.set_main_upstream_remote(&repo, "upstream");
+            git_run(&repo, &["branch", "main"]);
+            fixture.set_branch_upstream(&repo, "main", "upstream", "main");
             assert_eq!(
                 git_read(
                     &repo,
                     &[
                         "for-each-ref",
                         "--format=%(upstream:remotename)",
-                        "refs/heads/topic"
+                        "refs/heads/main"
                     ]
                 ),
                 (Some(0), "upstream".to_owned()),
-                "{}: the main branch's upstream remote must be upstream",
+                "{}: the default local branch's upstream remote must be upstream",
+                row.name
+            );
+            assert!(
+                row.origin.tracking.contains(&"main")
+                    || matches!(row.origin.recorded, Recorded::Verified("main")),
+                "{}: origin must name main for the local main to be the default branch",
                 row.name
             );
             for (remote, setup) in [("upstream", &row.upstream), ("origin", &row.origin)] {
@@ -7716,22 +7901,31 @@ mod tests {
             assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
         }
 
-        /// Explicit Phase 23 exceptions: Phase 24 decides the detached case.
+        /// Phase 24 decides the detached case: a detached main checkout
+        /// resolves offline and online with the same remote order, and the
+        /// online answer is recorded. The unborn refusal is unchanged.
+        /// Inverted from `online_resolve_keeps_the_detached_and_unborn_main_refusals`.
         #[test]
-        fn online_resolve_keeps_the_detached_and_unborn_main_refusals() {
+        fn online_resolve_resolves_a_detached_main_and_keeps_the_unborn_refusal() {
             let fixture = GitFixture::new();
             let (detached, _) = fixture.pushed("detached online", "main");
             git_run(&detached, &["checkout", "-q", "--detach"]);
             let snapshot = discover_repository(&detached).unwrap();
+            let offline = resolve_default_branch(&snapshot).unwrap();
             assert_eq!(
-                resolve_default_branch(&snapshot),
-                Err(DefaultBranchUnavailable::DetachedMainHead)
+                (offline.remote.as_str(), offline.local_branch.as_str()),
+                ("origin", "main")
             );
+            let online = ask_and_apply(&snapshot, BOUND).unwrap();
             assert_eq!(
-                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap_err(),
-                DefaultBranchUnavailable::DetachedMainHead
+                (online.remote.as_str(), online.local_branch.as_str()),
+                ("origin", "main")
             );
-            assert_eq!(recorded_remote_head(&detached, "origin").0, Some(1));
+            assert_eq!(online.source, DefaultBranchSource::Remote);
+            assert_eq!(
+                recorded_remote_head(&detached, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
 
             let unborn = fixture.unborn_repo("unborn online");
             let snapshot = discover_repository(&unborn).unwrap();
