@@ -1012,17 +1012,122 @@ pub fn record_reverified_rows(
     Ok(changed)
 }
 
-/// A stat-only fingerprint of every Git file the default rule reads.
+/// The age after which a cached default becomes eligible for a fresh
+/// [`gather_default_facts`] even when its [`HeadFingerprint`] is unchanged.
+///
+/// The fingerprint is a polling hint, not proof. Suppression and folder
+/// health live in baude's own stores, outside Git's common directory, and a
+/// tracking ref nested below `refs/remotes/<remote>/<dir>/` changes no
+/// directory the fingerprint stats, so this bounded recheck is what catches
+/// the other client's suppression writes and anything else the fingerprint
+/// cannot see.
+///
+/// It is an eligibility threshold, not a delivery guarantee, and no
+/// wall-clock bound is promised. It counts completed checks or passes in
+/// which the repository is not busy: the daemon gathers every eligible
+/// repository whose reservation is free in each completed pass, so an
+/// eligible repository is gathered within one completed pass in which it is
+/// not busy; the TUI gathers at most one repository per completed check, so
+/// with N eligible repositories one is gathered within N completed checks in
+/// which it is not busy. How long a check or a pass takes depends on its Git
+/// work, the daemon sleeps after its work rather than on a fixed beat, and a
+/// busy repository waits for a later turn (reviews 24-04 cycle 2 and cycle 3).
+///
+/// Both callers, the TUI (plan 24-04) and the daemon (plan 24-06), also drop
+/// a repository's cache entry whenever that process writes or lifts one of
+/// the repository's suppression entries, commits a removal in it, or
+/// finishes a refresh of it.
+pub const DEFAULT_RECHECK_MS: u64 = 30_000;
+
+/// One stat result: device, inode, modification time in nanoseconds since
+/// the epoch, and size.
+type StatKey = (u64, u64, i128, u64);
+
+/// A stat-only fingerprint of every Git file and directory the default rule
+/// and the holder rule read under one common directory: a sorted list of
+/// paths relative to the common directory, each with its stat result, `None`
+/// when absent. Two equal fingerprints mean nothing the fingerprint covers
+/// changed between the two reads, as far as file metadata can tell; see
+/// [`DEFAULT_RECHECK_MS`] for what it cannot see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadFingerprint {
-    entries: Vec<(PathBuf, Option<(u64, u64, i128, u64)>)>,
+    entries: Vec<(PathBuf, Option<StatKey>)>,
 }
 
-/// Fingerprint the Git inputs of the default rule under `common_dir`.
-pub fn head_fingerprint(_common_dir: &Path) -> HeadFingerprint {
-    HeadFingerprint {
-        entries: Vec::new(),
+/// Fingerprint the Git inputs of the default rule under `common_dir`
+/// (CONTEXT FU-5, review 24-03 MEDIUM):
+///
+/// - `HEAD`, `config` and `packed-refs`;
+/// - the `worktrees` directory itself, and each `worktrees/<name>/HEAD` and
+///   `worktrees/<name>/locked`;
+/// - the `refs/remotes` directory itself, each `refs/remotes/<remote>`
+///   directory, whose metadata changes when a loose tracking ref is added or
+///   removed, and each `refs/remotes/<remote>/HEAD`;
+/// - every entry of `reftable`, when that directory exists.
+///
+/// A missing directory contributes no entries, and an unreadable one reads as
+/// empty. Git replaces `HEAD`, `config` and a ref by renaming a lock file over
+/// it, so each rewrite gives a new inode as well as a new modification time.
+///
+/// It only stats files: it starts no process, Git included, so it is safe to
+/// call every tick and while holding a lock.
+pub fn head_fingerprint(common_dir: &Path) -> HeadFingerprint {
+    use std::os::unix::fs::MetadataExt;
+
+    let stat = |relative: &Path| -> Option<StatKey> {
+        let metadata = std::fs::symlink_metadata(common_dir.join(relative)).ok()?;
+        let mtime =
+            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+        Some((metadata.dev(), metadata.ino(), mtime, metadata.size()))
+    };
+    // Entry names of a directory, sorted; none when it is missing or unreadable.
+    let names = |relative: &Path| -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(common_dir.join(relative))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let mut entries: Vec<(PathBuf, Option<StatKey>)> = Vec::new();
+    let mut push = |relative: PathBuf| {
+        let key = stat(&relative);
+        entries.push((relative, key));
+    };
+
+    for file in ["HEAD", "config", "packed-refs"] {
+        push(PathBuf::from(file));
     }
+    let worktrees = Path::new("worktrees");
+    if stat(worktrees).is_some() {
+        push(worktrees.to_path_buf());
+        for name in names(worktrees) {
+            let admin = worktrees.join(name);
+            push(admin.join("HEAD"));
+            push(admin.join("locked"));
+        }
+    }
+    let remotes = Path::new("refs/remotes");
+    if stat(remotes).is_some() {
+        push(remotes.to_path_buf());
+        for name in names(remotes) {
+            let remote = remotes.join(name);
+            push(remote.clone());
+            push(remote.join("HEAD"));
+        }
+    }
+    let reftable = Path::new("reftable");
+    if stat(reftable).is_some() {
+        push(reftable.to_path_buf());
+        for name in names(reftable) {
+            push(reftable.join(name));
+        }
+    }
+    entries.sort();
+    HeadFingerprint { entries }
 }
 
 impl DefaultRow {
