@@ -11135,6 +11135,16 @@ mod tests {
             assert_eq!(poll(&fixture.shared), 1, "the next pass applies it");
             let parent = only_repository(&fixture.app).await;
             assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+            let frame = moved_frame(&mut events, Duration::from_secs(5))
+                .await
+                .expect("the applied demotion publishes its event");
+            assert_eq!(moved_json(&frame)["checkout_key"], made.key.get());
+            assert!(
+                moved_frame(&mut events, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "exactly one event"
+            );
         }
 
         /// Review 24-06 cycle 3 HIGH: while a pass verifies a protected row
@@ -11164,11 +11174,14 @@ mod tests {
             let frame = moved_frame(&mut events, Duration::from_millis(300)).await;
             pause.release();
             assert_eq!(pass.join().unwrap(), 1);
+            let after = moved_frame(&mut events, Duration::from_secs(5)).await;
 
             let entry = checkout_entry(&during, made.key);
             assert_eq!(entry["role"], "primary_default", "{during}");
             assert_eq!(entry["branch"], "main", "{during}");
             assert!(frame.is_none(), "no event while verifying: {frame:?}");
+            let after = after.expect("one event after the one save");
+            assert_eq!(moved_json(&after)["checkout_key"], made.key.get());
             let parent = only_repository(&fixture.app).await;
             let entry = checkout_entry(&parent, made.key);
             assert_eq!(entry["role"], "managed_branch", "{parent}");
@@ -11557,6 +11570,136 @@ mod tests {
             assert_eq!(parent["default"]["state"], "held", "{parent}");
             let reason = parent["default"]["reason"].as_str().unwrap_or_default();
             assert!(reason.contains("removed from baude"), "{reason}");
+        }
+
+        /// The one `default_row_moved` frame, pinned to its wire framing, as
+        /// JSON.
+        pub(super) fn moved_json(frame: &SseFrame) -> serde_json::Value {
+            assert!(
+                frame.raw.starts_with("event: default_row_moved\ndata: {")
+                    && frame.raw.ends_with("}\n\n")
+                    && !frame.data.contains('\n'),
+                "unexpected wire framing: {:?}",
+                frame.raw
+            );
+            serde_json::from_str(&frame.data).unwrap()
+        }
+
+        /// PIN-03: a switch inside a baude-made default worktree publishes
+        /// one `default_row_moved` event with the shared wording; the row is
+        /// an ordinary managed branch and the default is re-established.
+        #[tokio::test]
+        async fn default_row_moved_event_names_the_switched_worktree() {
+            let made = baude_made_default("default-moved-event").await;
+            let fixture = &made.fixture;
+            let mut events = open_events(&fixture.app).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            let frame = moved_frame(&mut events, Duration::from_secs(5))
+                .await
+                .expect("one default_row_moved event");
+            let data = moved_json(&frame);
+            let parent = only_repository(&fixture.app).await;
+            let expected = baude_core::default_row::DefaultNotice {
+                repository: repository_key(&parent),
+                checkout: made.key,
+                branch: Some("other".to_owned()),
+                default_branch: "main".to_owned(),
+                resulting: baude_core::default_row::DefaultState::NotCreated,
+                resulting_detail: None,
+            }
+            .message(parent["display_name"].as_str().unwrap());
+            assert_eq!(data["repository_key"], parent["repository_key"], "{data}");
+            assert_eq!(data["checkout_key"], made.key.get(), "{data}");
+            assert_eq!(data["branch"], "other", "{data}");
+            assert_eq!(data["default_branch"], "main", "{data}");
+            assert_eq!(data["message"], expected.as_str(), "{data}");
+            assert!(
+                moved_frame(&mut events, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "exactly one event"
+            );
+
+            let entry = checkout_entry(&parent, made.key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(entry["branch"], "other", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// PIN-03: the demoted baude-made worktree is removable and its
+        /// directory is listed for deletion.
+        #[tokio::test]
+        async fn default_row_demoted_worktree_previews_its_directory_removal() {
+            let made = baude_made_default("default-moved-preview").await;
+            let fixture = &made.fixture;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            assert_eq!(poll(&fixture.shared), 1);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let deleted = report_paths(&report, "paths_deleted");
+            assert!(
+                deleted.contains(&made.path.display().to_string()),
+                "{report}"
+            );
+        }
+
+        /// CONTEXT Notices: a main-checkout switch publishes no event.
+        #[tokio::test]
+        async fn default_row_main_switch_publishes_no_event() {
+            let fixture = default_row_fixture("default-main-silent");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let mut events = open_events(&fixture.app).await;
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created"
+            );
+            let frame = moved_frame(&mut events, Duration::from_millis(500)).await;
+            assert!(frame.is_none(), "{frame:?}");
+        }
+
+        /// CONTEXT Notices: the user's own worktree switched away is demoted
+        /// silently, and its removal keeps the directory.
+        #[tokio::test]
+        async fn default_row_user_worktree_switched_away_publishes_no_event() {
+            let fixture = default_row_fixture("default-user-silent");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root.join("wt-user");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            let wt = wt.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let key = key_of(
+                &checkout_at(&only_repository(&fixture.app).await, &wt)
+                    .expect("the user's worktree is adopted"),
+            );
+            let mut events = open_events(&fixture.app).await;
+            git(&wt, &["switch", "-q", "-c", "other"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["managed_by_baude"], false, "{parent}");
+            let frame = moved_frame(&mut events, Duration::from_millis(500)).await;
+            assert!(frame.is_none(), "{frame:?}");
+            let report = preview_report(&fixture.app, key).await;
+            assert!(
+                report_paths(&report, "paths_kept").contains(&wt.display().to_string()),
+                "{report}"
+            );
         }
     }
 }
