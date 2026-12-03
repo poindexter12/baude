@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 24-03-PLAN.md
-last_updated: "2026-12-03T06:59:08.674Z"
+stopped_at: Completed 24-04-PLAN.md
+last_updated: "2026-12-03T07:51:33.997Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: 31d4bfdc91154c9083f7e0c492518053ab9b20e0
+state_head: 7179b7f353ba0e84ec91f77aff840f687771d382
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 15
-  completed_plans: 10
+  completed_plans: 11
   percent: 25
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 24 — Pinned Default Rows
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-03 — Executing 24-01
@@ -146,6 +146,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 24 P01 | 16min | 3 tasks | 5 files |
 | Phase 24 P02 | 27min | 3 tasks | 2 files |
 | Phase 24 P03 | 27min | 3 tasks | 4 files |
+| Phase 24 P04 | 51min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -373,6 +374,11 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: 24-03: a detached main checkout resolves the default; DetachedMainHead removed
 - [Phase 24]: 24-03: open_default_worktree decides through plan_default_transition, creates only on NotCreated, adopts after a failed add, compensates at both layers
 - [Phase 24]: 24-03: head_fingerprint is stat-only; DEFAULT_RECHECK_MS 30000 is an eligibility threshold, not a wall-clock bound
+- [Phase 24]: Default-row check timing uses meta::now_unix_ms because pty::now_ms starts near zero per process
+- [Phase 24]: DefaultChoice::Recorded replaces Resolved: admission always resolves the transition's default offline over the recorded refs
+- [Phase 24]: Admission saves once against the state before ensure_repository_row and opens the default when it is the main path's row, else the admitted path's row
+- [Phase 24]: DefaultFacts::read_verified extracted in core so admission and refresh verify a linked holder without discovering again
+- [Phase 24]: A suppression lift that removed an entry clears every cached default in the TUI
 
 ### Pending Todos
 
@@ -387,7 +393,7 @@ Open questions for v3.0, settle in discuss-phase before planning:
 - [Phase 23] DEFR-05 corrects a stale remote HEAD "when the repository is added or refreshed", which means asking the remote even when a HEAD is recorded. "Refreshed" is undefined. If it means every startup, each repository adds a network call to a first frame already measured at 5,537 ms, and an SSH agent that raises a GUI approval prompt (1Password) is not stopped by `BatchMode` or `GIT_TERMINAL_PROMPT=0`. Decide whether refresh is startup, an explicit action, or admission only.
 - [Phase 23] DEFR-02 records only a verified answer. When the remote names a branch with no local remote-tracking ref (never fetched), verification fails; decide whether that falls through to DEFR-03 or refuses. baude does not fetch.
 - ~~[Phase 24] `resolve_default_branch` refuses a detached main checkout up front with `DetachedMainHead`.~~ Resolved in 24-03: a detached main checkout counts as off the default branch and resolves by the HEAD-independent remote order; `DetachedMainHead` is removed. The README text that still says a detached main is refused is rewritten in 24-08.
-- [Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.
+- ~~[Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.~~ Resolved in 24-04: inverted as `admit_repository_keeps_a_switched_main_checkout_as_main_and_moves_the_default`.
 - [Phase 25] MIGR-04 needs no change to old binaries: the v2.x loader already returns `LoadError::UnsupportedVersion` for an unknown schema (`baude-core/src/persist.rs`, pinned by the schema 99 test). Confirm v2.8.1 stops on that error rather than starting with blank state and saving over the migrated file.
 
 Carried from earlier milestones:
@@ -478,8 +484,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T06:59:08.521Z
-Stopped at: Completed 24-03-PLAN.md
+Last session: 2026-12-03T07:51:33.824Z
+Stopped at: Completed 24-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
