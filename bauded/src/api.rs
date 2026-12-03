@@ -278,6 +278,13 @@ fn removal_refusal(
 }
 
 /// The 200 body of `POST /repositories/{key}/refresh-default`.
+///
+/// It reports the remote's answer, which is what was recorded. It is not the
+/// default row: `GET /rows` is authoritative for that, because the next
+/// default-row pass resolves offline over the refs this refresh recorded,
+/// the same refs the TUI's post-refresh transition reads (review 24-03
+/// cycle 2 HIGH), and the two can differ when a local branch of that name
+/// tracks another remote.
 #[derive(Serialize)]
 struct RefreshDefaultResponse {
     remote: String,
@@ -405,7 +412,10 @@ fn refresh_refusal(key: u64, failure: &RefreshFailure) -> axum::response::Respon
 /// await or a network call, and no reservation is held while the remote is
 /// asked, so removal and activation are never blocked by a slow remote.
 /// The daemon stores no default branch: nothing in its state changes and
-/// nothing is saved.
+/// nothing is saved. After the answer is recorded the repository's cached
+/// default row is dropped, so the next poll pass gathers it offline over the
+/// recorded refs; `GET /rows` is authoritative for the default row, and this
+/// response keeps reporting the remote's answer.
 async fn refresh_default(
     State(state): State<Shared>,
     Path(key): Path<u64>,
@@ -6528,8 +6538,11 @@ mod tests {
         let main_row = rows_checkout_for_session(&rows, fixture.main_id);
         let worktree_row = rows_checkout_for_session(&rows, fixture.worktree_id);
         assert_eq!(main_row["path"], main_path.to_str().unwrap());
+        // 21-09 role pin, as phase 24 changes it: the checkout at the
+        // repository path on the default branch is the default row after
+        // admission's transition, and never a managed branch.
         assert_eq!(
-            main_row["role"], "main",
+            main_row["role"], "primary_default",
             "21-09 role pin: the checkout at the repository path was served as {}",
             main_row["role"]
         );
@@ -6791,8 +6804,11 @@ mod tests {
         for entry in checkouts {
             assert_eq!(entry["path"], repo.to_str().unwrap(), "{entry}");
         }
-        let (mains, others): (Vec<_>, Vec<_>) =
-            checkouts.iter().partition(|entry| entry["role"] == "main");
+        // Phase 24: the first is the default row after admission's
+        // transition, which holds the main role for the second admission.
+        let (mains, others): (Vec<_>, Vec<_>) = checkouts
+            .iter()
+            .partition(|entry| entry["role"] == "primary_default");
         assert_eq!(mains.len(), 1, "{rows}");
         assert_eq!(others.len(), 1, "{rows}");
         let other = others[0];
@@ -9317,7 +9333,9 @@ mod tests {
         let main_row = rows_checkout_for_session(&rows, main_id);
         let worktree_row = rows_checkout_for_session(&rows, worktree_id);
         assert_eq!(main_row["path"], clone.to_str().unwrap(), "{main_row}");
-        assert_eq!(main_row["role"], "main", "{main_row}");
+        // Phase 24: admission runs the default-row transition, so the main
+        // checkout on the default branch is the repository's default row.
+        assert_eq!(main_row["role"], "primary_default", "{main_row}");
         assert_eq!(worktree_row["managed_by_baude"], true, "{worktree_row}");
         let target = serde_json::json!({ "repository": repositories[0]["repository_key"] });
         assert_eq!(main_row["repository_key"], target["repository"]);
@@ -11296,6 +11314,13 @@ mod tests {
             let parent = only_repository(&fixture.app).await;
             assert_eq!(checkout_entry(&parent, made.key)["role"], "primary_default");
 
+            // Clear the failure: a removal's own save reads the armed failure
+            // directly, not through the window.
+            crate::manager::lock(&fixture.shared).persist_at_for_test(
+                &fixture.root,
+                &fixture.workspace,
+                None,
+            );
             let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
             assert_eq!(
                 status,
