@@ -158,17 +158,6 @@ pub(crate) enum RestoreSite {
     LaunchDirectory,
 }
 
-fn require_same_checkout_path(checkout: &SavedCheckout, observed: &Path) -> Result<()> {
-    if checkout.observed_path.to_path_buf() != observed {
-        anyhow::bail!(
-            "refusing to transfer checkout ownership from {} to {}",
-            checkout.observed_path.to_path_buf().display(),
-            observed.display()
-        );
-    }
-    Ok(())
-}
-
 fn checkout_for_runtime(
     runtime_checkouts: &HashMap<CheckoutKey, u64>,
     runtime_id: u64,
@@ -593,13 +582,17 @@ enum PrimaryOpen {
     SaveOnly,
 }
 
-/// Which default branch `App::admit_with` derives the default row from.
+/// How `App::admit_with` came by the default branch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DefaultChoice {
-    /// Resolve offline: recorded HEAD, then main, then master; writes nothing.
+    /// Resolve offline: recorded HEAD, then main, then master; writes
+    /// nothing. A refusal makes the repository unavailable.
     Offline,
-    /// The default an online add just applied; admission takes it as is and
-    /// never resolves a second time.
-    Resolved(git::DefaultBranch),
+    /// An online add or the refresh repair has just recorded the remote's
+    /// answer. Admission resolves offline over the refs as recorded, never
+    /// from the online answer, so the TUI and the daemon converge (review
+    /// 24-03 cycle 2 HIGH); an offline failure then is an Unresolved default.
+    Recorded,
 }
 
 /// One repository's published default row: what the last transition
@@ -1942,6 +1935,7 @@ impl App {
             // rather than taken into Phase A's one write where it stopped
             // every saved session with it (#92).
             let before = self.repository_state.clone();
+            let deferred_before = self.deferred_default_publications.clone();
             let admitted_before: Vec<u64> = self.sessions.iter().map(|s| s.id).collect();
             self.open_repo_session_via(launch.clone(), LocalAdmissionRoute::LaunchDirectory);
             if let Some(row) = self.contradiction_for_test(RestoreSite::LaunchDirectory) {
@@ -1954,6 +1948,8 @@ impl App {
             if let Err(refused) = keep_restore_transition(&mut self.repository_state, &row, before)
             {
                 self.stop_sessions_added_since(&admitted_before);
+                // The admission's staged defaults went with its state.
+                self.deferred_default_publications = deferred_before;
                 self.set_message(refused.to_string());
             }
         }
@@ -2889,21 +2885,50 @@ impl App {
         }
     }
 
-    /// Admit an already discovered, already validated `snapshot` and derive
-    /// its default row from `default`. It never discovers again: the online
-    /// add passes the snapshot that passed its identity check (review 23-04).
-    /// Callers lift suppression first, so the lift still precedes the
-    /// removed-primary consult below.
+    /// Admit an already discovered, already validated `snapshot`: record its
+    /// repository row, sweep its existing worktrees, run the shared
+    /// default-row transition with its verified re-check, save once, then
+    /// open a row. It never discovers again: the online add passes the
+    /// snapshot that passed its identity check (review 23-04). Callers lift
+    /// suppression first.
+    ///
+    /// Admission never creates a worktree (CONTEXT Creation, Placement): an
+    /// existing worktree on the default branch is reused, otherwise the
+    /// default is not created until the user opens it (plan 24-05).
+    ///
+    /// The transition's default is the offline resolution over the refs as
+    /// recorded at this moment. An online add or the refresh repair passes
+    /// `DefaultChoice::Recorded` once it has recorded the remote's answer;
+    /// the transition resolves offline over those refs, so the TUI and the
+    /// daemon converge (review 24-03 cycle 2 HIGH, orchestrator ruling).
+    ///
+    /// The one baseline is the state before `ensure_repository_row`, so a
+    /// save that fails before replacement rolls a new parent back too (review
+    /// 24-04 cycle 2 HIGH). The repository reservation is held from the sweep
+    /// to the save and dropped before the open rule, whose `ensure_primary`
+    /// reserves for reopen (review 24-04 HIGH); `PrimaryOpen::SaveOnly`, the
+    /// refresh repair, runs under the caller's reservation and opens nothing.
+    ///
+    /// Open rule (CONTEXT FU-1): the default row when it is the main path's
+    /// row; otherwise the admitted path's row; otherwise the default row when
+    /// it names a checkout; otherwise nothing, with a message. A removed
+    /// default follows the same rule and also shows the removed message;
+    /// opening a sibling lifts no suppression.
     fn admit_with(
         &mut self,
         snapshot: git::RepositorySnapshot,
         default: DefaultChoice,
         open: PrimaryOpen,
     ) -> Result<Option<u64>> {
-        // What a failed save-only save rolls back to.
         let state_before = self.repository_state.clone();
         let common = PersistedPath::from_path(&snapshot.common_dir);
-        let (repository_key, _) = self.ensure_repository_row(&snapshot)?;
+        let (repository_key, created) = match self.ensure_repository_row(&snapshot) {
+            Ok(row) => row,
+            Err(error) => {
+                self.repository_state = state_before;
+                return Err(error);
+            }
+        };
         self.cache_repository_origin(repository_key, &snapshot);
         if let Some(repository) = self
             .repository_state
@@ -2916,13 +2941,9 @@ impl App {
             repository.health = RepositoryHealth::Available;
         }
 
-        let resolved = match default {
-            DefaultChoice::Resolved(default) => Ok(default),
-            DefaultChoice::Offline => git::resolve_default_branch(&snapshot),
-        };
-        let default = match resolved {
-            Ok(default) => default,
-            Err(error) => {
+        let transition_default = git::resolve_default_branch(&snapshot);
+        if default == DefaultChoice::Offline {
+            if let Err(error) = &transition_default {
                 if let Some(repository) = self
                     .repository_state
                     .repositories
@@ -2934,258 +2955,115 @@ impl App {
                     ));
                 }
                 self.save_durable()?;
-                self.set_message(default_unavailable_message(&error));
+                self.set_message(default_unavailable_message(error));
                 return Ok(None);
+            }
+        }
+
+        let name = repository_display_name(&snapshot.main_worktree);
+        let reservation = match open {
+            PrimaryOpen::Reopen => match self.repository_reservations.reserve(repository_key) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => {
+                    self.repository_state = state_before;
+                    anyhow::bail!("{name} is busy; try again");
+                }
+            },
+            PrimaryOpen::SaveOnly => None,
+        };
+        let fingerprint = default_row::head_fingerprint(&snapshot.common_dir);
+        let live_before = self.live_branches(repository_key);
+        if let Err(error) = self.admit_existing_worktrees(repository_key, &snapshot) {
+            self.repository_state = state_before;
+            return Err(error);
+        }
+        let main_path = PersistedPath::from_path(&snapshot.main_worktree);
+        let selected_path = PersistedPath::from_path(&snapshot.selected_worktree.path);
+        let facts = DefaultFacts::read_verified(snapshot, transition_default);
+        let removed = facts.removed_primary.clone();
+        let applied = match self.commit_default_transition(
+            repository_key,
+            &facts,
+            fingerprint,
+            state_before,
+            live_before,
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                if created {
+                    // The repository row was rolled back with the rest.
+                    self.forget_default_row(repository_key);
+                }
+                return Err(anyhow::Error::new(error));
             }
         };
+        drop(reservation);
 
-        let existing_key = self
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| {
-                checkout.repository_key == repository_key
-                    && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| checkout.key);
-        if let Some(existing_key) = existing_key {
-            if !self.reconcile_primary(existing_key) {
-                self.save_durable()?;
-                self.set_message(
-                    "persisted primary changed externally; retained unavailable without transferring ownership"
-                        .into(),
-                );
-                return Ok(None);
-            }
-            // Every primary FOLLOWS its branch (`lifecycle::branch_binding`),
-            // the default worktree baude made included, so after a `git switch`
-            // the row names the branch the user chose.
-            // It stays the primary: re-deriving the default below would add a
-            // managed default worktree the user never asked for and then refuse
-            // it for not being the recorded path.
-            if let Some(existing) = self
-                .repository_state
+        let default_key = match &applied.outcome.default_row {
+            DefaultRow::Checkout(key) => Some(*key),
+            _ => None,
+        };
+        let path_of = |app: &Self, key: CheckoutKey| {
+            app.repository_state
                 .checkouts
                 .iter()
-                .find(|checkout| checkout.key == existing_key)
-            {
-                if lifecycle::branch_binding(existing) == lifecycle::BranchBinding::Follows
-                    && existing.observed_branch.as_deref() != Some(default.local_ref.as_str())
-                {
-                    self.admit_existing_worktrees(repository_key, &snapshot)?;
-                    self.repository_state.validate()?;
-                    return match open {
-                        PrimaryOpen::Reopen => self.ensure_primary(existing_key),
-                        PrimaryOpen::SaveOnly => self.save_admission_only(state_before, None),
-                    };
-                }
-            }
-        }
-        // The suppression store is advisory and can only stop this
-        // derivation, never cause one. A primary the user removed stays
-        // removed while its entry stands: no key is allocated and no
-        // `git worktree add` runs for an admission that named a sibling. The
-        // entry goes away only when an explicit admission of exactly that
-        // path lifts it, above, or when the repository row is removed (D-12).
-        let removed_primary = match existing_key {
-            Some(_) => None,
-            None => suppression::removed_primary(&persist::config_dir(), &snapshot.common_dir),
+                .find(|checkout| checkout.key == key)
+                .map(|checkout| checkout.observed_path.clone())
         };
-        if let Some(removed) = removed_primary {
-            self.admit_existing_worktrees(repository_key, &snapshot)?;
-            self.repository_state.validate()?;
-            self.save_durable()?;
-            self.set_message(if removed.is_dir() {
-                format!(
+        let default_is_main =
+            default_key.is_some_and(|key| path_of(self, key) == Some(main_path.clone()));
+        let target = if default_is_main {
+            default_key
+        } else {
+            self.best_row_at(repository_key, &selected_path)
+                .or(default_key)
+        };
+        match &applied.outcome.default_row {
+            DefaultRow::Removed => self.set_message(match &removed {
+                Some(removed) if removed.is_dir() => format!(
                     "default checkout {} was removed; open that folder to bring it back",
                     removed.display()
-                )
-            } else {
-                "default checkout was removed with its folder; remove this repository and open it again to bring it back"
-                    .to_string()
-            });
-            return Ok(None);
+                ),
+                _ => "default checkout was removed with its folder; remove this repository and open it again to bring it back"
+                    .to_string(),
+            }),
+            DefaultRow::NotCreated { branch } if target.is_none() => self.set_message(format!(
+                "{name}: the default checkout on {branch} is not created yet"
+            )),
+            // Held and unresolved are shown whatever opens: the user has to
+            // act on them before the default can be used.
+            DefaultRow::Held { branch, reason, .. } => self.set_message(format!(
+                "{name}: the default branch {branch} is held: {reason}"
+            )),
+            DefaultRow::Unresolved { reason } => self.set_message(format!(
+                "{name}: the default branch cannot be resolved: {reason}"
+            )),
+            _ => {}
         }
-        // Review 23 WR-01: everything from here to the save can fail after
-        // memory changed (health set Available above, keys allocated, rows
-        // pushed) and after a managed worktree was created. On the save-only
-        // path nothing is saved yet, so a failure rolls all of it back.
-        let mut created = None;
-        let derived = self.derive_primary_row(
-            &snapshot,
-            repository_key,
-            existing_key,
-            default,
-            open,
-            &mut created,
-        );
-        match (open, derived) {
-            (PrimaryOpen::Reopen, derived) => self.ensure_primary(derived?),
-            (PrimaryOpen::SaveOnly, Ok(_)) => self.save_admission_only(state_before, created),
-            (PrimaryOpen::SaveOnly, Err(error)) => {
-                Err(self.abandon_save_only_derivation(state_before, created, error))
-            }
+        match (open, target) {
+            (PrimaryOpen::Reopen, Some(key)) => self.ensure_primary(key),
+            _ => Ok(None),
         }
     }
 
-    /// Derive the default row of `repository_key` from `default`: ensure
-    /// the default checkout exists, verify it against fresh Git topology,
-    /// and record it with the repository's other usable worktrees. Returns
-    /// the row's key. `created` is set as soon as this call has created a
-    /// managed default worktree, so a caller can remove it again when a
-    /// later step fails.
-    fn derive_primary_row(
-        &mut self,
-        snapshot: &git::RepositorySnapshot,
-        repository_key: RepositoryKey,
-        existing_key: Option<CheckoutKey>,
-        default: git::DefaultBranch,
-        open: PrimaryOpen,
-        created: &mut Option<(PathBuf, PathBuf)>,
-    ) -> Result<CheckoutKey> {
-        let checkout_key = match existing_key {
-            Some(key) => key,
-            None => self.repository_state.allocate_checkout_key()?,
-        };
-        let physical_key = self
-            .repository_state
-            .physical_key(repository_key)
-            .ok_or_else(|| anyhow::anyhow!("Repository key not found in state"))?;
-        let managed_path = git::managed_default_worktree_path(physical_key, checkout_key.get());
-        let outcome = git::ensure_default_worktree(
-            snapshot,
-            &default,
-            &managed_path,
-            &git::ManagedScope::active(),
-        )?;
-        let (record, managed_by_baude) = match outcome {
-            git::DefaultWorktreeOutcome::Main(record)
-            | git::DefaultWorktreeOutcome::ExistingLinked(record) => (record, false),
-            git::DefaultWorktreeOutcome::CreatedManaged(record) => (record, true),
-        };
-        // Only a worktree this admission created is compensated.
-        *created = managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
-        let fresh = git::discover_repository(&record.path)?;
-        if fresh.common_dir != snapshot.common_dir
-            || fresh.selected_worktree.path != record.path
-            || fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str())
-        {
-            anyhow::bail!("fresh Git topology did not verify the primary checkout");
-        }
-
-        let is_worktree = record.path != fresh.main_worktree;
-        if let Some(index) = self
-            .repository_state
+    /// The row of `repository` at `path`, best first: `PrimaryDefault`, then
+    /// `Main`, then the lowest `(first_seen_order, key)`.
+    fn best_row_at(&self, repository: RepositoryKey, path: &PersistedPath) -> Option<CheckoutKey> {
+        self.repository_state
             .checkouts
-            .iter_mut()
-            .position(|checkout| checkout.key == checkout_key)
-        {
-            let checkout = &mut self.repository_state.checkouts[index];
-            require_same_checkout_path(checkout, &record.path)?;
-            checkout.observed_branch = Some(default.local_ref.clone());
-            checkout.session.cwd = PersistedPath::from_path(&record.path);
-            checkout.session.branch = Some(default.local_branch.clone());
-            checkout.session.is_worktree = is_worktree;
-        } else {
-            let first_seen_order = self.repository_state.allocate_first_seen_order()?;
-            let name = snapshot
-                .main_worktree
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| snapshot.main_worktree.display().to_string());
-            self.repository_state.checkouts.push(SavedCheckout::new(
-                checkout_key,
-                repository_key,
-                CheckoutRole::PrimaryDefault,
-                managed_by_baude,
-                PersistedPath::from_path(&record.path),
-                Some(default.local_ref.clone()),
-                first_seen_order,
-                // Save-only rows are closed: only Inactive grants RetryReopen,
-                // which Enter needs, and restore launches Active rows.
-                match open {
-                    PrimaryOpen::Reopen => CheckoutLifecycle::Active,
-                    PrimaryOpen::SaveOnly => CheckoutLifecycle::Inactive,
-                },
-                RetainedSessionState {
-                    name,
-                    cwd: PersistedPath::from_path(&record.path),
-                    repo_root: PersistedPath::from_path(&fresh.main_worktree),
-                    branch: Some(default.local_branch),
-                    is_worktree,
-                    shell_open: false,
-                    archived: false,
-                    archived_by_user: false,
-                    resume_id: None,
-                },
-            ));
-        }
-        self.admit_existing_worktrees(repository_key, &fresh)?;
-        self.repository_state.validate()?;
-        Ok(checkout_key)
-    }
-
-    /// A save-only derivation that failed before its save. Nothing reached
-    /// the state file, so memory rolls back to `before`, which still holds
-    /// the repository's saved health; otherwise the next unrelated save
-    /// would write the Available health and any half-made rows this
-    /// admission left (review 23 WR-01). A default worktree this admission
-    /// created is removed again first, as a failed save removes it, so a
-    /// retry creates it anew as baude-managed instead of finding it
-    /// registered and saving it `ExistingLinked`. When that removal fails
-    /// too, memory still rolls back, since the row may never have been
-    /// made, and the error names the worktree left behind.
-    fn abandon_save_only_derivation(
-        &mut self,
-        before: RepositoryState,
-        created: Option<(PathBuf, PathBuf)>,
-        error: anyhow::Error,
-    ) -> anyhow::Error {
-        self.repository_state = before;
-        if let Some((main_worktree, path)) = created {
-            if let Err(compensation) =
-                git::compensate_created_default_worktree(&main_worktree, &path)
-            {
-                return anyhow::anyhow!(
-                    "{error}; the default worktree {} it created could not be removed: {compensation}",
-                    path.display()
-                );
-            }
-        }
-        error
-    }
-
-    /// The save-only end of `admit_with`: save with the checked convention
-    /// and start nothing. On a save that failed before the replacement, a
-    /// default worktree this admission created (`created`: main worktree and
-    /// path) is removed again first, so a retry creates it anew and saves it
-    /// baude-managed; then memory rolls back to `before`. If that removal
-    /// fails, the derived row stays in memory so its ownership is not lost,
-    /// as activation does (review cycle 3, 23-06 MEDIUM).
-    fn save_admission_only(
-        &mut self,
-        before: RepositoryState,
-        created: Option<(PathBuf, PathBuf)>,
-    ) -> Result<Option<u64>> {
-        let Err(save) = self.save_durable_status() else {
-            self.persistence_dirty = false;
-            return Ok(None);
-        };
-        self.persistence_dirty = true;
-        if save.replacement_committed() {
-            anyhow::bail!("state not saved: {save}");
-        }
-        if let Some((main_worktree, path)) = created {
-            if let Err(compensation) =
-                git::compensate_created_default_worktree(&main_worktree, &path)
-            {
-                anyhow::bail!(
-                    "state not saved: {save}; worktree compensation failed: {compensation}"
-                );
-            }
-        }
-        self.repository_state = before;
-        anyhow::bail!("state not saved: {save}")
+            .iter()
+            .filter(|checkout| {
+                checkout.repository_key == repository && checkout.observed_path == *path
+            })
+            .min_by_key(|checkout| {
+                let rank = match checkout.role {
+                    CheckoutRole::PrimaryDefault => 0,
+                    CheckoutRole::Main => 1,
+                    CheckoutRole::ManagedBranch => 2,
+                };
+                (rank, checkout.first_seen_order, checkout.key)
+            })
+            .map(|checkout| checkout.key)
     }
 
     /// Admit every usable existing worktree from the discovered inventory as a
@@ -3210,14 +3088,23 @@ impl App {
         // they belong to that workspace's state, never to this one (#127).
         let scope = git::ManagedScope::active();
         for record in &snapshot.worktrees {
-            if record.bare || record.detached || record.locked || record.prunable {
+            let is_main = record.path == snapshot.main_worktree;
+            // A detached main worktree is still the repository's main
+            // checkout: it is admitted as the Main row with no branch, while
+            // detached linked records stay skipped (CONTEXT Detached-main).
+            if record.bare || (record.detached && !is_main) || record.locked || record.prunable {
                 continue;
             }
             if scope.foreign_workspace(&record.path).is_some() {
                 continue;
             }
-            let Some(branch_ref) = record.branch.as_deref() else {
-                continue;
+            let branch_ref = if record.detached {
+                None
+            } else {
+                match record.branch.as_deref() {
+                    Some(branch_ref) => Some(branch_ref),
+                    None => continue,
+                }
             };
             let path = PersistedPath::from_path(&record.path);
             let owned = self
@@ -3248,10 +3135,18 @@ impl App {
             } else {
                 CheckoutRole::ManagedBranch
             };
-            let branch = branch_ref
-                .strip_prefix("refs/heads/")
-                .unwrap_or(branch_ref)
-                .to_string();
+            let branch = branch_ref.map(|branch_ref| {
+                branch_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch_ref)
+                    .to_string()
+            });
+            // The main checkout's row carries the repository's own name, as
+            // the default row always has; a linked row names its branch.
+            let name = match (&branch, is_main) {
+                (Some(branch), false) => format!("{repository_name}:{branch}"),
+                _ => repository_name.clone(),
+            };
             let key = self.repository_state.allocate_checkout_key()?;
             let first_seen_order = self.repository_state.allocate_first_seen_order()?;
             self.repository_state.checkouts.push(SavedCheckout::new(
@@ -3260,14 +3155,14 @@ impl App {
                 role,
                 false,
                 path.clone(),
-                Some(branch_ref.to_string()),
+                branch_ref.map(str::to_string),
                 first_seen_order,
                 CheckoutLifecycle::Inactive,
                 RetainedSessionState {
-                    name: format!("{repository_name}:{branch}"),
+                    name,
                     cwd: path,
                     repo_root: main_worktree.clone(),
-                    branch: Some(branch),
+                    branch,
                     is_worktree: record.path != snapshot.main_worktree,
                     shell_open: false,
                     archived: false,
@@ -3625,6 +3520,24 @@ impl App {
             Ok(reservation) => reservation,
             Err(outcome) => return Ok(outcome),
         };
+        // Phase 24: the shared transition runs before the reconcile below, so
+        // `BranchBinding::Transitions` never strands a drifted default. Its
+        // facts are gathered under the reopen guard, and only when the
+        // repository's fingerprint changed, its entry is older than
+        // DEFAULT_RECHECK_MS or it has none, so restore does not gather one
+        // repository once per active row (RESEARCH Pitfall 6). A failed save
+        // before replacement refuses the reopen; any other failure is
+        // memoized and the reopen goes on as before.
+        self.transition_default_for_reopen(checkout.repository_key)?;
+        // The transition may have changed the row's role and branch; its key
+        // is unchanged.
+        let checkout = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == checkout_key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("retained checkout is missing"))?;
         let runtime = self.runtime_checkouts.get(&checkout_key).and_then(|id| {
             self.session(*id)
                 .map(|session| (*id, session.claude.is_exited()))
@@ -7319,7 +7232,7 @@ impl App {
                 };
                 self.lift_suppression(&path);
                 self.set_message(format!("{name}: {}", default.summary()));
-                self.admit_with(fresh, DefaultChoice::Resolved(default), PrimaryOpen::Reopen)
+                self.admit_with(fresh, DefaultChoice::Recorded, PrimaryOpen::Reopen)
             }
             Err(error) => {
                 self.refuse_add(&path, &fresh, &name, &error);
@@ -7530,6 +7443,43 @@ impl App {
                 return;
             }
         };
+        // A proposal Git refuses to apply, for example over a stale
+        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
+        // the same arm: the default checkout is checked again and a
+        // removed-primary repository is cleared whatever the remote or the
+        // local write answered (review 23 WR-01, iteration 3).
+        let result =
+            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
+        let removed = suppression::removed_primary(&persist::config_dir(), &fresh.common_dir);
+        let has_rows = self
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.repository_key == repository);
+        // Phase 24: with rows in state, the shared transition runs first,
+        // under this reservation, over the refs as just recorded and resolved
+        // offline, never from the applied online answer, so its default row
+        // is the one the daemon's next pass resolves from the same refs
+        // (review 24-03 cycle 2 HIGH, orchestrator ruling). A refresh drops
+        // the cached default; the apply publishes the fresh one.
+        let mut transitioned = None;
+        if has_rows {
+            self.forget_default_row(repository);
+            let fingerprint = default_row::head_fingerprint(&fresh.common_dir);
+            let offline = git::resolve_default_branch(&fresh);
+            let facts = DefaultFacts::read_verified(fresh.clone(), offline);
+            match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+                Ok(applied) => transitioned = Some((applied.outcome.default_row, facts.default)),
+                Err(error) => {
+                    let prefix = match &result {
+                        Ok(default) => format!("{name}: {}", default.summary()),
+                        Err(refusal) => format!("{name}: {}", refusal.public_message()),
+                    };
+                    self.set_message(format!("{prefix}; {error}"));
+                    return;
+                }
+            }
+        }
         let primary = self
             .repository_state
             .checkouts
@@ -7539,24 +7489,15 @@ impl App {
                     && checkout.role == CheckoutRole::PrimaryDefault
             })
             .map(|checkout| checkout.key);
-        // A proposal Git refuses to apply, for example over a stale
-        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
-        // the same arm: the default checkout is checked again and a
-        // removed-primary repository is cleared whatever the remote or the
-        // local write answered (review 23 WR-01, iteration 3).
-        let result =
-            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
         match result {
             Ok(default) => {
                 let summary = format!("{name}: {}", default.summary());
-                let Some(existing) = primary else {
-                    // No default row. A default checkout the user removed
-                    // stays removed: `r` refreshes metadata and is not an
+                let Some((row, offline)) = transitioned else {
+                    // No rows. A default checkout the user removed stays
+                    // removed: `r` refreshes metadata and is not an
                     // admission of a path, so it lifts no suppression
                     // (review 23-06 MEDIUM).
-                    if let Some(removed) =
-                        suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
-                    {
+                    if let Some(removed) = removed {
                         // With no default row, a refresh resets the
                         // repository's health to Available, as admission
                         // does (review 23 IN-09).
@@ -7564,42 +7505,93 @@ impl App {
                             self.set_message(format!("{summary}; {save}"));
                             return;
                         }
-                        self.set_message(if removed.is_dir() {
-                            format!(
-                                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
-                            )
-                        } else {
-                            format!(
-                                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
-                            )
-                        });
+                        self.set_message(Self::removed_default_message(&summary, &removed));
                         return;
                     }
-                    // The failed-add repair: derive the default row from the
-                    // applied default and the identity-checked snapshot
-                    // through the save-only admission, still under this one
-                    // reservation. It saves the row Inactive and starts no
-                    // session; Enter opens it.
-                    if let Err(error) = self.admit_with(
-                        fresh,
-                        DefaultChoice::Resolved(default),
-                        PrimaryOpen::SaveOnly,
-                    ) {
+                    // The failed-add repair: admit the identity-checked
+                    // snapshot through the save-only admission, still under
+                    // this one reservation. It saves the rows Inactive,
+                    // starts no session and creates no worktree (CONTEXT
+                    // Creation); the transition resolves offline over the
+                    // refs just recorded.
+                    let offline = git::resolve_default_branch(&fresh);
+                    if let Err(error) =
+                        self.admit_with(fresh, DefaultChoice::Recorded, PrimaryOpen::SaveOnly)
+                    {
                         self.set_message(format!("{summary}; {error}"));
                         return;
                     }
-                    let derived = self.repository_state.checkouts.iter().any(|checkout| {
-                        checkout.repository_key == repository
-                            && checkout.role == CheckoutRole::PrimaryDefault
-                    });
-                    if derived {
-                        self.set_message(format!(
-                            "{summary}; default checkout ready, press enter to open it"
-                        ));
-                    }
+                    let summary = Self::follows_summary(summary, offline.as_ref().ok(), &default);
+                    let message = match self.default_row(repository) {
+                        Some(DefaultRow::Checkout(_)) => {
+                            format!("{summary}; default checkout ready, press enter to open it")
+                        }
+                        Some(DefaultRow::NotCreated { branch }) => {
+                            format!(
+                                "{summary}; the default checkout on {branch} is not created yet"
+                            )
+                        }
+                        Some(DefaultRow::Held { branch, reason, .. }) => {
+                            format!("{summary}; the default branch {branch} is held: {reason}")
+                        }
+                        Some(DefaultRow::Unresolved { reason }) => {
+                            format!("{summary}; the default branch cannot be resolved: {reason}")
+                        }
+                        Some(DefaultRow::Removed) | None => summary,
+                    };
+                    self.set_message(message);
                     return;
                 };
-                self.recheck_refreshed_primary(repository, existing, summary);
+                let summary = Self::follows_summary(summary, offline.as_ref().ok(), &default);
+                match row {
+                    DefaultRow::Checkout(key) => {
+                        self.recheck_refreshed_primary(repository, key, summary)
+                    }
+                    DefaultRow::Removed => {
+                        if let Err(save) = self.clear_removed_primary_health(repository) {
+                            self.set_message(format!("{summary}; {save}"));
+                            return;
+                        }
+                        match &removed {
+                            Some(removed) => {
+                                self.set_message(Self::removed_default_message(&summary, removed))
+                            }
+                            None => self.set_message(summary),
+                        }
+                    }
+                    // A PrimaryDefault the transition retained, a missing
+                    // or unusable one, is checked again as before.
+                    DefaultRow::Held { .. } | DefaultRow::Unresolved { .. }
+                        if primary.is_some() =>
+                    {
+                        self.recheck_refreshed_primary(
+                            repository,
+                            primary.expect("checked above"),
+                            summary,
+                        )
+                    }
+                    other => {
+                        // No default checkout: health comes from no row, so
+                        // a refresh resets it to Available, as admission
+                        // does (review 23 IN-09).
+                        if let Err(save) = self.clear_removed_primary_health(repository) {
+                            self.set_message(format!("{summary}; {save}"));
+                            return;
+                        }
+                        self.set_message(match other {
+                            DefaultRow::NotCreated { branch } => format!(
+                                "{summary}; the default checkout on {branch} is not created yet"
+                            ),
+                            DefaultRow::Held { branch, reason, .. } => {
+                                format!("{summary}; the default branch {branch} is held: {reason}")
+                            }
+                            DefaultRow::Unresolved { reason } => format!(
+                                "{summary}; the default branch cannot be resolved: {reason}"
+                            ),
+                            _ => summary,
+                        });
+                    }
+                }
             }
             Err(error) => {
                 if let Some(existing) = primary {
@@ -7665,6 +7657,36 @@ impl App {
                 }
                 self.set_message(default_unavailable_message(&error));
             }
+        }
+    }
+
+    /// `summary` and, when the offline default the transition used differs
+    /// from the remote's answer, the branch the default row follows and its
+    /// remote, so the user sees why (review 24-03 cycle 2 HIGH).
+    fn follows_summary(
+        summary: String,
+        offline: Option<&git::DefaultBranch>,
+        online: &git::DefaultBranch,
+    ) -> String {
+        match offline {
+            Some(offline) if offline.local_branch != online.local_branch => format!(
+                "{summary}; the default row follows {} from {}",
+                offline.local_branch, offline.remote
+            ),
+            _ => summary,
+        }
+    }
+
+    /// The refresh message for a default checkout the user removed.
+    fn removed_default_message(summary: &str, removed: &Path) -> String {
+        if removed.is_dir() {
+            format!(
+                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
+            )
+        } else {
+            format!(
+                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
+            )
         }
     }
 
@@ -9772,14 +9794,33 @@ impl App {
     ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
         let baseline = self.repository_state.clone();
         let live_before = self.live_branches(repository);
+        self.commit_default_transition(repository, facts, fingerprint, baseline, live_before)
+    }
+
+    /// [`App::apply_default_facts_reserved`] against a `baseline` the caller
+    /// took earlier: admission passes the state from before
+    /// `ensure_repository_row`, so its new parent, its swept rows and the
+    /// transition are saved, or rolled back, together (review 24-04 cycle 2
+    /// HIGH). A refusal or a failed save restores `baseline` and
+    /// `live_before`.
+    fn commit_default_transition(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+        fingerprint: HeadFingerprint,
+        baseline: RepositoryState,
+        live_before: Vec<(u64, Option<String>)>,
+    ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
         let outcome = match self.apply_default_in_memory(repository, facts) {
             Ok(outcome) => outcome,
             Err(error) => {
+                self.repository_state = baseline;
+                self.restore_live_branches(live_before);
                 return Err(self.refuse_default(
                     repository,
                     fingerprint,
                     DefaultApplyError::Transition(error),
-                ))
+                ));
             }
         };
         // Review 24-02 cycle 2 HIGH: a demoted row whose stale protection the
@@ -9887,6 +9928,35 @@ impl App {
         };
         self.apply_default_facts_reserved(repository, &facts, fingerprint)
             .map(Some)
+    }
+
+    /// The reopen half of [`App::reopen_checkout`]'s transition, run under
+    /// the caller's reopen guard. Restore's staged memo counts as an entry,
+    /// so a second active row of the same repository does not gather again.
+    fn transition_default_for_reopen(&mut self, repository: RepositoryKey) -> Result<()> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(());
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let staged = self
+            .deferred_default_publications
+            .iter()
+            .find(|deferred| deferred.repository == repository)
+            .is_some_and(|deferred| deferred.entry.fingerprint == fingerprint);
+        if staged || !self.default_row_due(repository, &fingerprint) {
+            return Ok(());
+        }
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, DefaultApplyError::Gather(error));
+                return Ok(());
+            }
+        };
+        match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+            Err(DefaultApplyError::Save(error)) => Err(anyhow::Error::new(error)),
+            _ => Ok(()),
+        }
     }
 
     /// Whether `repository`'s cached default is due for a fresh gather:
@@ -10011,8 +10081,7 @@ pub(crate) fn session_reapers(
 mod tests {
     use super::{
         active_restore_checkouts, checkout_for_runtime, kill_all_and_reap, local_admission_route,
-        require_same_checkout_path, session_reapers, App, Focus, LocalAdmissionRoute, Modal,
-        RestoreSite, SelId,
+        session_reapers, App, Focus, LocalAdmissionRoute, Modal, RestoreSite, SelId,
     };
     use crate::hierarchy::LocalRow;
     use baude_core::lifecycle::{
@@ -11945,35 +12014,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_checkout_ownership_cannot_move_to_an_external_path() {
-        let mut state = RepositoryState::default();
-        let repository_key = state.allocate_repository_key().unwrap();
-        let order = state.allocate_first_seen_order().unwrap();
-        let path = PersistedPath::from_path(Path::new("/managed/default"));
-        state.repositories.push(SavedRepository {
-            key: repository_key,
-            observed_common_dir: path.clone(),
-            observed_main_worktree: path,
-            first_seen_order: order,
-            health: RepositoryHealth::Available,
-            physical_key: repository_key.get().to_string(),
-        });
-        add_checkout(&mut state, CheckoutRole::PrimaryDefault, true);
-        state.checkouts[0].managed_by_baude = true;
-        state.checkouts[0].observed_path = PersistedPath::from_path(Path::new("/managed/default"));
-
-        assert!(
-            require_same_checkout_path(&state.checkouts[0], Path::new("/external/default"))
-                .is_err()
-        );
-        assert!(state.checkouts[0].managed_by_baude);
-        assert_eq!(
-            state.checkouts[0].observed_path.to_path_buf(),
-            PathBuf::from("/managed/default")
-        );
-    }
-
-    #[test]
     fn manual_restart_resolves_managed_runtime_for_reconciliation() {
         let mut state = RepositoryState::default();
         let repository_key = state.allocate_repository_key().unwrap();
@@ -11995,8 +12035,12 @@ mod tests {
         assert_eq!(checkout_for_runtime(&runtimes, 99), None);
     }
 
+    /// Phase 24: admission saves its rows once against the baseline taken
+    /// before the repository row, so a failed save rolls everything back and
+    /// starts nothing. Restated from
+    /// `production_admission_retains_intent_without_runtime_on_save_failure`.
     #[test]
-    fn production_admission_retains_intent_without_runtime_on_save_failure() {
+    fn production_admission_rolls_back_without_runtime_on_save_failure() {
         let fixture = admission_repo("save-failure");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
@@ -12013,8 +12057,8 @@ mod tests {
         assert_eq!(app.spawn_attempts_for_test, 0);
         assert!(app.sessions.is_empty());
         assert!(app.runtime_checkouts.is_empty());
-        assert_eq!(app.repository_state.checkouts.len(), 1);
-        assert!(app.repository_state.checkouts[0].active_intent());
+        assert!(app.repository_state.checkouts.is_empty());
+        assert!(app.repository_state.repositories.is_empty());
         assert_eq!(std::fs::read(&blocked_root).unwrap(), b"not a directory");
     }
 
@@ -12033,7 +12077,8 @@ mod tests {
         let error = app.admit_repository(&repo).unwrap_err().to_string();
 
         assert!(error.contains("pty unavailable"), "got: {error}");
-        assert_eq!(app.save_attempts_for_test.get(), 1);
+        // Admission's own save, then the activation's.
+        assert_eq!(app.save_attempts_for_test.get(), 2);
         assert_eq!(app.spawn_attempts_for_test, 1);
         assert!(app.sessions.is_empty());
         assert!(app.runtime_checkouts.is_empty());
@@ -12103,48 +12148,23 @@ mod tests {
     /// workspace creates a managed default worktree on `main`. Git's inventory is
     /// shared, so this workspace then sees `main` checked out there. It must refuse
     /// the repository, naming the workspace, and keep no row pointing into it.
+    /// #149 under Phase 24: a default branch held by another workspace's
+    /// managed worktree is never this workspace's default. Admission opens
+    /// the admitted main row, shows the held reason naming that workspace,
+    /// and no row points into it. Restated from
+    /// `admit_repository_refuses_a_default_held_by_another_workspace`, which
+    /// expected the admission itself to be refused.
     #[test]
-    fn admit_repository_refuses_a_default_held_by_another_workspace() {
+    fn admit_repository_reports_a_default_held_by_another_workspace() {
         let fixture = admission_repo_cloned("held-default");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
         git(&repo, &["switch", "-c", "feature/work"]);
 
         let smoke_dir = managed_root().join("smoke");
-        {
-            let _smoke = baude_core::workspace::override_for_test(
-                &baude_core::persist::Config {
-                    workspace: Some("smoke".into()),
-                    ..baude_core::persist::Config::default()
-                },
-                None,
-            );
-            let smoke_state = root.join("smoke-state");
-            std::fs::create_dir_all(&smoke_state).unwrap();
-            let mut smoke = App::new(repo.clone());
-            smoke.remote = None;
-            smoke.config.claude_cmd = Some("sh -c 'sleep 30'".into());
-            smoke.persistence_root_for_test = Some(smoke_state);
-            smoke
-                .admit_repository(&repo)
-                .unwrap()
-                .expect("smoke runtime");
-            let held = smoke
-                .repository_state
-                .checkouts
-                .iter()
-                .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
-                .expect("smoke primary default")
-                .session
-                .cwd
-                .to_path_buf();
-            assert!(
-                held.starts_with(smoke_dir.canonicalize().unwrap()),
-                "smoke must create its default under its own directory: {}",
-                held.display()
-            );
-            kill_all_and_reap(&mut smoke);
-        }
+        let held = smoke_dir.join("repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(&repo, &["worktree", "add", held.to_str().unwrap(), "main"]);
 
         let state_root = root.join("state");
         std::fs::create_dir_all(&state_root).unwrap();
@@ -12152,11 +12172,20 @@ mod tests {
         app.remote = None;
         app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
         app.persistence_root_for_test = Some(state_root);
-        let error = app
+        let runtime = app
             .admit_repository(&repo)
-            .expect_err("a default held by another workspace is refused")
-            .to_string();
-        assert!(error.contains("workspace smoke"), "{error}");
+            .expect("admission opens the main row")
+            .expect("a runtime");
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        assert!(message.contains("workspace smoke"), "{message}");
+        let main_row = row_at_path(&app, &repo).expect("the main row");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(app.runtime_checkouts.get(&main_row.key), Some(&runtime));
+        let repository = repository_key_of(&app, &common_dir_of(&repo)).expect("repository");
+        assert!(matches!(
+            app.default_row(repository),
+            Some(baude_core::default_row::DefaultRow::Held { .. })
+        ));
         let smoke_canonical = smoke_dir.canonicalize().unwrap();
         assert!(
             app.repository_state
@@ -12994,8 +13023,12 @@ mod tests {
         }
     }
 
+    /// CONTEXT FU-1, review 24-08 LOW: a sibling relaunch leaves the removed
+    /// primary removed and opens the admitted sibling's own row. Inverted from
+    /// `removed_primary_stays_removed_on_sibling_relaunch`, which asserted no
+    /// session started.
     #[test]
-    fn removed_primary_stays_removed_on_sibling_relaunch() {
+    fn removed_primary_stays_removed_and_the_sibling_opens_on_relaunch() {
         let fx = relaunch_fixture("removed-primary-kept");
         let (mut first, removed, primary_path) = remove_primary(&fx);
         let list_before = worktree_list(&fx.repo);
@@ -13012,6 +13045,8 @@ mod tests {
             checkout_row(&restarted, &fx.repo).map(|row| (row.key, row.role, row.first_seen_order));
         let entry_kept = is_suppressed(&fx.repo);
         let folder_kept = fx.repo.is_dir();
+        let sibling_opened = checkout_row(&restarted, &fx.linked)
+            .is_some_and(|row| restarted.runtime_checkouts.contains_key(&row.key));
         let sessions_started = restarted.sessions.len();
         let counter_after = restarted.repository_state.next_checkout_key;
         let valid = restarted
@@ -13060,20 +13095,28 @@ mod tests {
                 .is_some_and(|message| message.contains(&named)),
             "the message names the folder that brings the checkout back: {message:?}"
         );
-        assert_eq!(sessions_started, 0, "a sibling launch starts no session");
+        assert_eq!(sessions_started, 1, "the sibling launch opens its own row");
+        assert!(sibling_opened, "the session is the admitted sibling's");
         assert_eq!(
             counter_after, counter_before,
             "the checkout key allocator did not advance"
         );
     }
 
+    /// CONTEXT FU-1: the managed shape. Inverted from
+    /// `removed_primary_managed_is_not_recreated_on_sibling_relaunch`, which
+    /// asserted no session started: the launch opens the clone's main row.
     #[test]
-    fn removed_primary_managed_is_not_recreated_on_sibling_relaunch() {
+    fn removed_primary_managed_is_not_recreated_and_the_sibling_opens_on_relaunch() {
         let fx = relaunch_fixture("removed-primary-managed");
-        // No worktree holds the default branch, so baude makes its own.
+        // No worktree holds the default branch, so baude makes its own when
+        // the default row is opened, as plan 24-05's Enter does.
         git(&fx.repo, &["switch", "-c", "feature/work"]);
         let mut first = relaunch_app(&fx, fx.repo.clone());
         first.restore();
+        let repository = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+        let primary = open_default_for_test(&mut first, repository);
+        first.ensure_primary(primary).expect("open the default row");
         let primary_managed = first
             .repository_state
             .checkouts
@@ -13146,7 +13189,7 @@ mod tests {
                 .is_some_and(|message| message.contains("remove this repository")),
             "the message says how to bring the checkout back: {message:?}"
         );
-        assert_eq!(sessions_started, 0, "a sibling launch starts no session");
+        assert_eq!(sessions_started, 1, "the launch opens the clone's main row");
         assert_eq!(
             counter_after, counter_before,
             "the checkout key allocator did not advance"
@@ -13266,11 +13309,13 @@ mod tests {
         assert_fresh_primary(&seen, &removed, &fx.repo);
     }
 
-    /// READM-04, the `n` route: after a sibling relaunch left the primary
-    /// removed, opening a sibling changes nothing, and opening the removed
-    /// folder itself brings the primary back.
+    /// READM-04, the `n` route, under CONTEXT FU-1: after a sibling relaunch
+    /// left the primary removed, opening a sibling opens that sibling's row
+    /// and derives no primary, and opening the removed folder itself brings
+    /// the primary back. Inverted from `removed_primary_returns_through_open_route`,
+    /// which asserted the sibling started no session.
     #[test]
-    fn removed_primary_returns_through_open_route() {
+    fn removed_primary_returns_through_open_route_after_the_siblings_open() {
         let fx = relaunch_fixture("removed-primary-open");
         let common_dir = common_dir_of(&fx.repo);
         let (mut first, removed, _primary_path) = remove_primary(&fx);
@@ -13309,7 +13354,10 @@ mod tests {
             Some(fx.repo.clone()),
             "opening a sibling leaves the fact in place"
         );
-        assert_eq!(sibling_sessions, 0, "opening a sibling starts no session");
+        assert_eq!(
+            sibling_sessions, 2,
+            "the relaunch opened the linked sibling and n opened the unmanaged one"
+        );
         assert_eq!(
             sibling_counter, counter_after_removal,
             "opening a sibling spends no checkout key"
@@ -13357,10 +13405,14 @@ mod tests {
     fn remove_managed_primary(
         fx: &RelaunchFixture,
     ) -> (App, RemovedIdentity, PathBuf, Option<String>, Option<bool>) {
-        // No worktree holds the default branch, so baude makes its own.
+        // No worktree holds the default branch, so baude makes its own when
+        // the default row is opened, as plan 24-05's Enter does.
         git(&fx.repo, &["switch", "-c", "feature/work"]);
         let mut app = relaunch_app(fx, fx.repo.clone());
         app.restore();
+        let repository = repository_key_of(&app, &common_dir_of(&fx.repo)).expect("repository");
+        let primary = open_default_for_test(&mut app, repository);
+        app.ensure_primary(primary).expect("open the default row");
         let (default_branch, managed) = app
             .repository_state
             .checkouts
@@ -13449,12 +13501,14 @@ mod tests {
         assert_fresh_primary(&seen, &removed, &primary_path);
     }
 
-    /// READM-04 when the removal deleted the folder, second way back: removing
-    /// the repository row drops its entries and the fact with them, and
-    /// admitting the repository again derives a primary as a first admission
-    /// does, a new managed worktree under a fresh key.
+    /// READM-04 when the removal deleted the folder, second way back, under
+    /// Phase 24: removing the repository row drops its entries and the fact
+    /// with them, and admitting the repository again is a first admission,
+    /// which creates nothing: the default on the default branch is not
+    /// created until the user opens it (CONTEXT Creation). Inverted from
+    /// `removed_primary_managed_returns_after_repository_readmission`.
     #[test]
-    fn removed_primary_managed_returns_after_repository_readmission() {
+    fn removed_primary_managed_is_not_created_again_after_repository_readmission() {
         use baude_core::removal::RemovalTarget;
         let fx = relaunch_fixture("removed-primary-readmit");
         let common_dir = common_dir_of(&fx.repo);
@@ -13473,11 +13527,24 @@ mod tests {
             .find(|row| row.observed_common_dir == PersistedPath::from_path(&common_dir))
             .map(|row| row.key)
             .expect("the relaunch kept the repository row");
+        // The launch opened the clone's main row (CONTEXT FU-1), so the
+        // removal is handed its live session.
+        let live: Vec<(CheckoutKey, u64)> = sibling
+            .runtime_checkouts
+            .iter()
+            .map(|(key, id)| (*key, *id))
+            .collect();
+        let runtimes = live
+            .into_iter()
+            .map(|(key, id)| {
+                row_runtime(&mut sibling, baude_core::removal::RowKey::Checkout(key), id)
+            })
+            .collect();
         remove_row(
             &fx,
             &mut sibling,
             RemovalTarget::Repository(repository_key),
-            Vec::new(),
+            runtimes,
         );
         let fact_after_repository_removal = removed_primary_fact(&common_dir);
         let repositories_after_removal = sibling.repository_state.repositories.len();
@@ -13504,6 +13571,11 @@ mod tests {
             .first()
             .is_some_and(|(_, _, _, path)| path.is_dir());
         let fact_after_return = removed_primary_fact(&common_dir);
+        let returned_default = returned
+            .repository_state
+            .repositories
+            .first()
+            .and_then(|repository| returned.default_row(repository.key).cloned());
         let repositories_after_return = returned.repository_state.repositories.len();
         let valid = returned
             .repository_state
@@ -13532,25 +13604,20 @@ mod tests {
         );
         assert_eq!(repositories_after_removal, 0, "the repository row is gone");
         assert_eq!(
-            primaries.len(),
-            1,
-            "exactly one primary after the repository is admitted again: {primaries:?}, message {message:?}"
+            primaries,
+            Vec::new(),
+            "the admission creates no default; message {message:?}"
         );
-        let (key, first_seen_order, resume_id, _path) = &primaries[0];
-        assert!(
-            *key > removed.max_key && *key != removed.key,
-            "new CheckoutKey: {key:?}"
-        );
-        assert!(
-            *first_seen_order > removed.max_order && *first_seen_order != removed.first_seen_order,
-            "new first_seen_order: {first_seen_order}"
-        );
-        assert_eq!(*resume_id, None, "nothing resumed from the removed row");
-        assert!(primary_on_disk, "the new primary has a folder");
+        let _ = (&removed, primary_on_disk);
         assert_eq!(
             worktree_count(&list_after_return),
-            worktree_count(&list_after_removal) + 1,
-            "exactly one worktree more than after the repository removal:\n{list_after_removal}\n{list_after_return}"
+            worktree_count(&list_after_removal),
+            "no worktree is created:\n{list_after_removal}\n{list_after_return}"
+        );
+        assert_eq!(
+            returned_default,
+            Some(not_created("main")),
+            "the default is not created yet"
         );
         assert_eq!(fact_after_return, None, "the admission writes no fact");
         assert_eq!(repositories_after_return, 1, "one repository row again");
@@ -13926,7 +13993,10 @@ mod tests {
             Some("refs/heads/feature/work")
         );
         assert!(!main_row.managed_by_baude);
-        assert_eq!(main_row.lifecycle(), &CheckoutLifecycle::Inactive);
+        // Phase 24, CONTEXT FU-1: admission opens the admitted path's row,
+        // here the main checkout, not the default worktree.
+        assert!(app.runtime_checkouts.contains_key(&main_row.key));
+        assert_eq!(primary.lifecycle(), &CheckoutLifecycle::Inactive);
         assert!(!main_row.session.is_worktree);
         app.repository_state.validate().unwrap();
         kill_all_and_reap(&mut app);
@@ -14033,12 +14103,26 @@ mod tests {
             .any(|repository| repository.observed_common_dir == common)
     }
 
+    /// The branch the default row is on: the PrimaryDefault row's observed
+    /// branch or, when the default is not created yet (Phase 24), the branch
+    /// it will be created on.
     fn primary_default_branch(app: &App) -> Option<String> {
         app.repository_state
             .checkouts
             .iter()
             .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
             .and_then(|checkout| checkout.observed_branch.clone())
+            .or_else(|| {
+                app.repository_state
+                    .repositories
+                    .iter()
+                    .find_map(|repository| match app.default_row(repository.key) {
+                        Some(baude_core::default_row::DefaultRow::NotCreated { branch }) => {
+                            Some(format!("refs/heads/{branch}"))
+                        }
+                        _ => None,
+                    })
+            })
     }
 
     /// DEFR-02 on add: `n` on a repository new to state returns with nothing
@@ -14799,25 +14883,17 @@ mod tests {
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
-        let primary = app
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
-            .map(|checkout| {
-                (
-                    checkout.observed_branch.clone(),
-                    checkout.observed_path.clone(),
-                )
-            });
+        let branch = primary_default_branch(&app);
+        let feature_row = row_at_path(&app, &clone).map(|row| row.role);
         let message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
 
-        let (branch, path) = primary.unwrap_or_else(|| panic!("a default row; {message:?}"));
-        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
-        assert_ne!(
-            path,
-            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+        // Phase 24: the default on main is not created yet, and the feature
+        // checkout is the main row, never the default.
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"), "{message:?}");
+        assert_eq!(
+            feature_row,
+            Some(CheckoutRole::Main),
             "the default row is not the feature checkout"
         );
     }
@@ -15237,16 +15313,39 @@ mod tests {
         assert_eq!(health_after, health_before, "health is unchanged");
     }
 
-    /// An offline-admitted clone whose main checkout is on `feature`, so its
-    /// default row is a baude-managed worktree on main. Returns the app, its
+    /// Create the default worktree of `repository` the way plan 24-05's
+    /// Enter will: core's `open_default_worktree` over freshly gathered
+    /// facts, then one save. Admission no longer creates it (Phase 24).
+    fn open_default_for_test(
+        app: &mut App,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> CheckoutKey {
+        let (main, common) = app.repository_paths(repository).expect("repository paths");
+        let facts = baude_core::default_row::gather_default_facts(&main, &common)
+            .expect("gather the default facts");
+        let opened = baude_core::default_row::open_default_worktree(
+            &mut app.repository_state,
+            repository,
+            &facts,
+        )
+        .expect("open the default worktree");
+        app.save_durable().expect("save the opened default");
+        app.forget_default_row(repository);
+        opened.checkout
+    }
+
+    /// An offline-admitted clone whose main checkout is on `feature`, with
+    /// its default row a baude-managed worktree on main, opened the way
+    /// plan 24-05's Enter opens it. Returns the app, its
     /// state root, the repository key and that worktree's path.
     fn managed_primary_app(
         fixture: &AdmissionRepo,
     ) -> (App, PathBuf, baude_core::repository::RepositoryKey, PathBuf) {
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
-        let (app, state_root, key) = refresh_app(fixture);
-        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let (mut app, state_root, key) = refresh_app(fixture);
+        let primary = open_default_for_test(&mut app, key);
+        assert_eq!(primary_key_of(&app, &common_dir_of(&clone)), Some(primary));
         let row = app
             .repository_state
             .checkouts
@@ -15509,14 +15608,16 @@ mod tests {
     }
 
     /// T-23-36 (review 23-06 HIGH): a refresh never reports a missing
-    /// primary as healthy, and never moves the row.
+    /// default checkout as healthy, and never moves the row. Under Phase 24
+    /// the remote's default stays main here: a refresh that moved it would
+    /// move the default row too, so the missing checkout would no longer be
+    /// the default (`refresh_default_corrects_a_stale_recorded_head_and_moves_the_default`).
     #[test]
     fn refresh_default_leaves_a_missing_primary_unavailable_and_in_place() {
         let fixture = admission_repo_cloned("refresh-missing-primary");
         let clone = fixture.path().to_path_buf();
         let (mut app, _state_root, key, primary_path) = managed_primary_app(&fixture);
         std::fs::remove_dir_all(&primary_path).unwrap();
-        move_remote_default_to_fetched_release(&fixture, &clone);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
@@ -15538,7 +15639,7 @@ mod tests {
             });
         kill_all_and_reap(&mut app);
 
-        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
         assert!(
             matches!(health, Some(RepositoryHealth::Unavailable(_))),
             "health: {health:?}; message: {message:?}"
@@ -15551,7 +15652,7 @@ mod tests {
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("corrected") && m.contains("still unavailable")),
+                .is_some_and(|m| m.contains("still unavailable")),
             "message: {message:?}"
         );
     }
@@ -15666,8 +15767,11 @@ mod tests {
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
-        let primary_key = primary_key_of(&app, &common_dir_of(&repo))
-            .unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        // Phase 24: the repair admits the main row, on trunk, and creates
+        // no default worktree.
+        let primary_key = row_at_path(&app, &repo)
+            .map(|row| row.key)
+            .unwrap_or_else(|| panic!("the main row is admitted; message: {message:?}"));
         kill_all_and_reap(&mut app);
         drop(app);
 
@@ -15779,12 +15883,14 @@ mod tests {
         assert_eq!(after_retry, porcelain, "the retry creates no worktree");
     }
 
-    /// Review 23 WR-01: the repair's derivation fails before its save, here
-    /// because a leftover folder sits at the managed default path. Memory
-    /// rolls back to the saved refusal, so the next unrelated save writes no
-    /// Available health and no half-made row, and the folder is untouched.
+    /// Review 23 WR-01 under Phase 24: the repair creates nothing, so a
+    /// leftover folder at the managed default path, which used to fail the
+    /// repair's derivation before its save, is untouched and the repair
+    /// saves the main row. The rollback of a repair whose save fails is
+    /// `refresh_default_repair_save_failure_creates_no_worktree`. Restated
+    /// from `refresh_default_repair_failure_before_its_save_rolls_memory_back`.
     #[test]
-    fn refresh_default_repair_failure_before_its_save_rolls_memory_back() {
+    fn refresh_default_repair_leaves_a_folder_at_the_managed_default_path_untouched() {
         let fixture = admission_repo("refresh-repair-collision");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
@@ -15800,21 +15906,17 @@ mod tests {
         );
         std::fs::create_dir_all(&collision).unwrap();
         std::fs::write(collision.join("left-over"), b"not baude's").unwrap();
-        let health_before = repository_health(&app, key);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let health_after = repository_health(&app, key);
         let dirty = app.persistence_dirty;
-        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
-        // An unrelated save, a session closing for example.
-        app.save();
         let saved_health = saved_health_at(&state_root, key);
-        let primary_on_disk = saved_state_at(&state_root)
+        let main_on_disk = saved_state_at(&state_root)
             .checkouts
             .iter()
-            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+            .any(|checkout| checkout.role == CheckoutRole::Main);
         let left_over = std::fs::read(collision.join("left-over")).ok();
         let worktrees = worktree_list(&repo);
         kill_all_and_reap(&mut app);
@@ -15822,24 +15924,13 @@ mod tests {
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("managed worktree path collision")),
+                .is_some_and(|m| m.contains("not created yet")),
             "message: {message:?}"
         );
-        assert!(
-            matches!(health_before, Some(RepositoryHealth::Unavailable(_))),
-            "the fixture starts from the failed add: {health_before:?}"
-        );
-        assert_eq!(
-            health_after, health_before,
-            "memory rolls back to the saved refusal"
-        );
+        assert_eq!(health_after, Some(RepositoryHealth::Available));
         assert!(!dirty, "nothing was left unsaved");
-        assert_eq!(primary_in_memory, None, "no default row in memory");
-        assert!(
-            matches!(saved_health, Some(RepositoryHealth::Unavailable(_))),
-            "the next save keeps the refusal: {saved_health:?}"
-        );
-        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(saved_health, Some(RepositoryHealth::Available));
+        assert!(main_on_disk, "the main row is saved");
         assert_eq!(left_over.as_deref(), Some(&b"not baude's"[..]));
         assert_eq!(
             worktrees.matches("worktree ").count(),
@@ -16336,7 +16427,12 @@ mod tests {
         let common_dir = common_dir_of(&clone);
         git(&clone, &["switch", "-q", "-c", "work"]);
         let (mut app, state_root, key) = refresh_app(fixture);
-        let primary = primary_key_of(&app, &common_dir).expect("a default row");
+        let primary = open_default_for_test(&mut app, key);
+        assert_eq!(
+            primary_key_of(&app, &common_dir),
+            Some(primary),
+            "a default row"
+        );
         let default_path = app
             .repository_state
             .checkouts
@@ -16607,6 +16703,7 @@ mod tests {
         let retry_message = last_message(&app).map(str::to_owned);
         let health_after = repository_health(&app, key);
         let primary_after = primary_key_of(&app, &common_dir_of(&repo));
+        let default_after = app.default_row(key).cloned();
         kill_all_and_reap(&mut app);
 
         let names_lock = |health: &Option<RepositoryHealth>| {
@@ -16635,9 +16732,13 @@ mod tests {
             Some(RepositoryHealth::Available),
             "message: {retry_message:?}"
         );
-        assert!(
-            primary_after.is_some(),
-            "with the lock gone, r derives the default row; message: {retry_message:?}"
+        // Phase 24: the main checkout is on trunk, so the repair admits its
+        // row and the default on main is not created yet.
+        assert_eq!(primary_after, None, "no default worktree is created");
+        assert_eq!(
+            default_after,
+            Some(not_created("main")),
+            "with the lock gone, r admits the repository; message: {retry_message:?}"
         );
     }
 
@@ -16944,8 +17045,13 @@ mod tests {
         restarted.persistence_root_for_test = Some(state_root);
         restarted.restore();
 
-        assert_eq!(restarted.repository_state.checkouts.len(), 1);
-        let recovered = &restarted.repository_state.checkouts[0];
+        // Phase 24: reopening the recovered row runs the shared transition,
+        // which adopts the main checkout, on main, as the default row.
+        assert_eq!(restarted.repository_state.checkouts.len(), 2);
+        let adopted = row_at_path(&restarted, &repo).expect("the adopted default row");
+        assert_eq!(adopted.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(adopted.lifecycle(), &CheckoutLifecycle::Inactive);
+        let recovered = &row_at_path(&restarted, &occupied).expect("the recovered row");
         assert_eq!(
             recovered.observed_path.to_path_buf(),
             occupied.canonicalize().unwrap()

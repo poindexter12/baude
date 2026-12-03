@@ -280,21 +280,40 @@ pub fn gather_default_facts(
         });
     }
     let default = git::resolve_default_branch(&snapshot);
-    let mut facts = DefaultFacts::read(snapshot, default);
-    if let Ok(default) = &facts.default {
-        if let DefaultHolder::Linked(record) =
-            git::find_default_holder(&facts.snapshot, default, &facts.scope)
-        {
-            let result = git::reconcile_checkout(
-                &facts.snapshot.common_dir,
-                &record.path,
-                Some(default.local_ref.as_str()),
-            )
-            .map(|_| ());
-            facts.holder_check = Some((record.path, result));
+    Ok(DefaultFacts::read_verified(snapshot, default))
+}
+
+impl DefaultFacts {
+    /// [`DefaultFacts::read`] plus the verified holder check that
+    /// [`gather_default_facts`] performs: when the default branch is held by
+    /// a linked worktree of this workspace, that worktree is verified with
+    /// `git::reconcile_checkout` and the answer stored in
+    /// [`DefaultFacts::holder_check`].
+    ///
+    /// For a caller that already holds a snapshot it discovered and
+    /// identity-checked itself, such as an admission or a refresh, so it
+    /// does not discover a second time (review 23-04). `default` follows the
+    /// convergence contract on [`DefaultFacts::read`].
+    pub fn read_verified(
+        snapshot: RepositorySnapshot,
+        default: Result<DefaultBranch, DefaultBranchUnavailable>,
+    ) -> Self {
+        let mut facts = Self::read(snapshot, default);
+        if let Ok(default) = &facts.default {
+            if let DefaultHolder::Linked(record) =
+                git::find_default_holder(&facts.snapshot, default, &facts.scope)
+            {
+                let result = git::reconcile_checkout(
+                    &facts.snapshot.common_dir,
+                    &record.path,
+                    Some(default.local_ref.as_str()),
+                )
+                .map(|_| ());
+                facts.holder_check = Some((record.path, result));
+            }
         }
+        facts
     }
-    Ok(facts)
 }
 
 /// One role a transition changes.
