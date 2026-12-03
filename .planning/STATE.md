@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 24-05-PLAN.md; 24-05 and 24-06 both complete, next is 24-07
-last_updated: "2026-12-03T09:10:36.993Z"
+stopped_at: Completed 24-07-PLAN.md
+last_updated: "2026-12-03T09:22:54.301Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: 17dc355a2dca7dfccaa40a1411cc16e332ad256c
+state_head: 8d71b121c1d5a3096a8e6e88981907fa99a3a0f4
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 15
-  completed_plans: 13
+  completed_plans: 14
   percent: 25
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 24 — Pinned Default Rows
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-03 — Completed 24-05; plans 24-01 to 24-06 done, 24-07 next
@@ -149,6 +149,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 24 P04 | 51min | 3 tasks | 3 files |
 | Phase 24 P06 | 26min | 3 tasks | 3 files |
 | Phase 24 P05 | 46min | 3 tasks | 3 files |
+| Phase 24 P07 | 10min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -388,6 +389,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: 24-05: no surface falls back to the Main row; a repository parent or pending default dispatches on DefaultState before any checkout or runtime is used
 - [Phase 24]: 24-05: the TUI shows the description's branch on a default row only when it has a reason; the status line shows it for the selected default row
 - [Phase 24]: 24-05: Enter-to-create rolls back for every outcome before replacement and compensates only a worktree it created; a failed compensation keeps the row and marks persistence dirty
+- [Phase 24]: The PWA default row reads only repository.default for its label; roles are the fallback when no default object is served
+- [Phase 24]: The named default row shows the description's branch beside its tag and its reason under its body; a live card keeps the session's own branch
+- [Phase 24]: default_row_moved reloads through refetchRows so an in-flight GET /rows is never reused as the reload
 
 ### Pending Todos
 
@@ -493,8 +497,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T09:10:36.895Z
-Stopped at: Completed 24-05-PLAN.md
+Last session: 2026-12-03T09:22:54.192Z
+Stopped at: Completed 24-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
