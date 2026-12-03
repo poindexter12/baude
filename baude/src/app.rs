@@ -11,8 +11,8 @@ use ratatui::layout::Rect;
 use baude_core::backend;
 use baude_core::breadcrumbs::{FolderContext, LastSelected};
 use baude_core::default_row::{
-    self, DefaultDescription, DefaultFacts, DefaultOutcome, DefaultRow, DefaultTransitionError,
-    HeadFingerprint,
+    self, DefaultDescription, DefaultFacts, DefaultOutcome, DefaultRow, DefaultState,
+    DefaultTransitionError, HeadFingerprint,
 };
 use baude_core::git;
 use baude_core::lifecycle::{self, LifecycleOutcome, RepositoryReservations};
@@ -6332,26 +6332,15 @@ impl App {
         }
     }
 
+    /// The checkout a usable default names, and only that: the
+    /// description's checkout when its state is Checkout. A missing default
+    /// never falls back to the Main row, and a retained Held or Unresolved
+    /// checkout is never handed to a parent action (assumption-delta
+    /// decision recorded in plan 24-01; review 24-05 cycle 2 MEDIUM).
     fn default_checkout(&self, repository: RepositoryKey) -> Option<CheckoutKey> {
-        self.repository_state
-            .checkouts
-            .iter()
-            .filter(|checkout| {
-                checkout.repository_key == repository
-                    && matches!(
-                        checkout.role,
-                        CheckoutRole::PrimaryDefault | CheckoutRole::Main
-                    )
-            })
-            .min_by_key(|checkout| {
-                let priority = match checkout.role {
-                    CheckoutRole::PrimaryDefault => 0,
-                    CheckoutRole::Main => 1,
-                    CheckoutRole::ManagedBranch => 2,
-                };
-                (priority, checkout.first_seen_order, checkout.key)
-            })
-            .map(|checkout| checkout.key)
+        self.default_description(repository)
+            .filter(|description| description.state == DefaultState::Checkout)
+            .and_then(|description| description.checkout)
     }
 
     fn action_checkout(&self) -> Option<CheckoutKey> {
@@ -6378,9 +6367,20 @@ impl App {
             }
             return;
         }
-        if let Some(SelId::PendingDefault(repository)) = self.selected_id {
-            self.open_slot_default(repository);
-            return;
+        // A repository's default slot dispatches on the description's state
+        // before any checkout key or runtime focus is used, from the pending
+        // row and from the repository parent alike (review 24-05 cycle 2
+        // MEDIUM): only a usable default checkout continues below.
+        let slot = match self.selected_id {
+            Some(SelId::PendingDefault(repository) | SelId::Repository(repository)) => {
+                Some(repository)
+            }
+            _ => None,
+        };
+        if let Some(repository) = slot {
+            if !self.open_default_slot(repository) {
+                return;
+            }
         }
         let Some(checkout) = self.action_checkout() else {
             let repository = self.selected_target_label();
@@ -9733,13 +9733,43 @@ impl App {
             })
     }
 
-    /// Enter on a pending default: create and open a not-created default.
-    fn open_slot_default(&mut self, repository: RepositoryKey) {
+    /// Enter on a repository's default slot, from its pending row or its
+    /// parent, by the description's state. Returns true only for a usable
+    /// default checkout, which the caller opens on the ordinary path. A
+    /// not-created default is created and opened; held, unresolved and
+    /// removed defaults say why and create nothing. With no cached entry the
+    /// transition runs first, so the answer is never a guess.
+    fn open_default_slot(&mut self, repository: RepositoryKey) -> bool {
+        if self.default_row(repository).is_none() {
+            // Errors are memoized and shown by `refuse_default`.
+            let _ = self.transition_default(repository);
+        }
         let name = self.repository_name(repository);
-        if let Err(error) = self.open_pending_default(repository) {
-            self.set_message(format!(
-                "{name}: the default worktree was created but its session did not start: {error}"
-            ));
+        let Some(description) = self.default_description(repository) else {
+            // Nothing is known about the slot: the existing refusal below.
+            return true;
+        };
+        match description.state {
+            DefaultState::Checkout => true,
+            DefaultState::NotCreated => {
+                if let Err(error) = self.open_pending_default(repository) {
+                    self.set_message(format!(
+                        "{name}: the default worktree was created but its session did not start: {error}"
+                    ));
+                }
+                false
+            }
+            DefaultState::Held | DefaultState::Unresolved => {
+                let reason = description.reason.unwrap_or_default();
+                self.set_message(format!("{name}: {reason}; nothing was created"));
+                false
+            }
+            DefaultState::Removed => {
+                self.set_message(format!(
+                    "{name}: the default checkout was removed from baude; open its folder to bring it back, nothing was created"
+                ));
+                false
+            }
         }
     }
 
@@ -16007,7 +16037,8 @@ mod tests {
     /// session started and no reservation left behind. The main checkout is
     /// on `trunk`, off the default branch, so no worktree is created and the
     /// default row on main is not created yet (CONTEXT Creation); Enter on
-    /// the parent then opens the main row.
+    /// the parent then creates that default and opens it, never the main row
+    /// (plan 24-05: no surface falls back to the Main row).
     #[test]
     fn refresh_default_repairs_a_failed_add_without_creating_the_default() {
         let fixture = admission_repo("refresh-repair");
@@ -16050,6 +16081,8 @@ mod tests {
 
         press_on_repository(&mut app, key, KeyCode::Enter);
         let runtime_after_enter = main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let created = primary_key_of(&app, &common_dir_of(&repo));
+        let created_runtime = created.and_then(|key| app.runtime_checkouts.get(&key).copied());
         let enter_message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
 
@@ -16094,15 +16127,20 @@ mod tests {
             sessions_after_refresh, sessions_before,
             "no session was started"
         );
+        assert_eq!(
+            runtime_after_enter, None,
+            "enter never opens the main row; message: {enter_message:?}"
+        );
         assert!(
-            runtime_after_enter.is_some(),
-            "enter opens the main row; message: {enter_message:?}"
+            created.is_some_and(|created| Some(created) != main_key) && created_runtime.is_some(),
+            "enter creates the default and opens it; message: {enter_message:?}"
         );
     }
 
     /// T-23-57, the restart half: the repaired row is saved Inactive, so a
-    /// baude restarted over that state file does not launch it, and Enter
-    /// still opens it.
+    /// baude restarted over that state file does not launch it, and Enter on
+    /// the row still opens it. Enter on the parent would create the default
+    /// instead, since no surface falls back to the Main row (plan 24-05).
     #[test]
     fn refresh_default_repair_is_not_launched_on_restart() {
         let fixture = admission_repo("refresh-repair-restart");
@@ -16139,7 +16177,7 @@ mod tests {
             .find(|checkout| checkout.key == primary_key)
             .map(|checkout| checkout.lifecycle().clone());
 
-        press_on_repository(&mut restarted, key, KeyCode::Enter);
+        press_on_checkout(&mut restarted, primary_key, KeyCode::Enter);
         let runtime_after_enter = restarted.runtime_checkouts.get(&primary_key).copied();
         let enter_message = last_message(&restarted).map(str::to_owned);
         kill_all_and_reap(&mut restarted);
@@ -16370,8 +16408,11 @@ mod tests {
     /// could not resolve a default, with its default checkout kept closed
     /// and healthy, the state where `r` on the parent used to reopen. Enter
     /// there is refused and names `r`, and `r` checks the default checkout
-    /// again even when the remote refuses too, so the parent is available
-    /// and Enter opens it.
+    /// again even when the remote refuses too, so the parent is available.
+    /// The default is still unresolved offline, so Enter on the parent shows
+    /// that reason and opens nothing, and Enter on the retained default row
+    /// itself reopens it (plan 24-05: a parent never opens a retained
+    /// checkout as if it were a usable default).
     #[test]
     fn refresh_default_is_the_retry_for_an_unavailable_parent() {
         let fixture = admission_repo_cloned("refresh-retry-parent");
@@ -16407,6 +16448,9 @@ mod tests {
         let saved_after_retry = saved_health_at(&state_root, key);
 
         press_on_repository(&mut app, key, KeyCode::Enter);
+        let parent_runtime = app.runtime_checkouts.get(&primary).copied();
+        let parent_message = last_message(&app).map(str::to_owned);
+        press_on_checkout(&mut app, primary, KeyCode::Enter);
         let runtime_after_enter = app.runtime_checkouts.get(&primary).copied();
         let enter_message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
@@ -16441,9 +16485,16 @@ mod tests {
         );
         assert_eq!(health_after_retry, Some(RepositoryHealth::Available));
         assert_eq!(saved_after_retry, Some(RepositoryHealth::Available));
+        assert_eq!(parent_runtime, None, "the parent opens nothing");
+        assert!(
+            parent_message.as_deref().is_some_and(
+                |m| m.contains("no default branch found") && m.contains("nothing was created")
+            ),
+            "the parent shows the unresolved reason: {parent_message:?}"
+        );
         assert!(
             runtime_after_enter.is_some(),
-            "Enter opens the default checkout; message: {enter_message:?}"
+            "Enter on the retained row opens it; message: {enter_message:?}"
         );
     }
 

@@ -837,35 +837,39 @@ fn checkout_row(
     // reason. A PrimaryDefault row the description does not name reads
     // `main` at the main path and `worktree` elsewhere, so two default
     // labels can never render.
-    let (role, role_style) = match row.role {
-        CheckoutRole::Main => ("main", Style::default().fg(Color::Blue)),
-        CheckoutRole::PrimaryDefault => ("default", Style::default().fg(Color::Cyan)),
-        CheckoutRole::ManagedBranch => ("worktree", Style::default().fg(Color::Magenta)),
-    };
-    let label = match row
-        .default_detail
-        .as_ref()
-        .and_then(|d| d.branch.as_deref())
-    {
-        Some(branch) => format!("{role} · {branch} · "),
-        None => format!("{role} · "),
+    let (role, role_style) = match (&row.default_detail, row.role) {
+        (Some(_), _) => ("default", Style::default().fg(Color::Cyan)),
+        (None, CheckoutRole::Main) => ("main", Style::default().fg(Color::Blue)),
+        (None, CheckoutRole::PrimaryDefault) if row.at_main_path => {
+            ("main", Style::default().fg(Color::Blue))
+        }
+        (None, CheckoutRole::PrimaryDefault | CheckoutRole::ManagedBranch) => {
+            ("worktree", Style::default().fg(Color::Magenta))
+        }
     };
     let reason = row
         .default_detail
         .as_ref()
         .and_then(|detail| detail.reason.clone());
+    // A usable default's branch is its own, shown on the status line; a
+    // retained default with a reason shows the description's branch here,
+    // since its saved branch can be stale (review 24-07 cycle 2 HIGH).
+    let label = match (
+        row.default_detail
+            .as_ref()
+            .and_then(|d| d.branch.as_deref()),
+        &reason,
+    ) {
+        (Some(branch), Some(_)) => format!("{role} · {branch} · "),
+        _ => format!("{role} · "),
+    };
     let dim = Style::default().fg(Color::DarkGray);
-    if let Some(runtime_id) = row.runtime_id {
+    // A default with a reason shows the reason in place of the session
+    // chips: the user has to act on it before the default can be used.
+    if let (Some(runtime_id), None) = (row.runtime_id, &reason) {
         if let Some(session) = app.session(runtime_id) {
             let mut meta = meta_line(session, selected, focused, width);
             meta.spans.insert(2, Span::styled(label, role_style));
-            if let Some(reason) = &reason {
-                let room = width.saturating_sub(Line::from(meta.spans.clone()).width() + 3);
-                if let Some(text) = head_of(reason, room) {
-                    meta.spans
-                        .insert(3, Span::styled(format!("{text} · "), dim));
-                }
-            }
             lines.push(meta);
             return;
         }
@@ -1604,7 +1608,24 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     // Selected session's full path + branch — too wide for the sidebar.
     if let Some(s) = app.selected() {
         let mut loc = format!(" │ {}", tilde_path(&s.cwd));
-        if let Some(b) = s.branch.as_deref().or(s.meta.git_branch.as_deref()) {
+        // The default row shows the description's branch in place of its
+        // own session branch, nothing when the description names none.
+        let default_branch = match app.selected_id {
+            Some(SelId::Checkout(key)) => {
+                app.hierarchy_rows().into_iter().find_map(|row| match row {
+                    LocalRow::Checkout(child) if child.key == key => {
+                        child.default_detail.map(|detail| detail.branch)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        let branch = match default_branch {
+            Some(branch) => branch,
+            None => s.branch.clone().or_else(|| s.meta.git_branch.clone()),
+        };
+        if let Some(b) = branch {
             loc.push_str(&format!(" ⎇ {b}"));
         }
         if used + cell_width(&loc) <= width {
@@ -2216,6 +2237,28 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                     row("sessions", runtime_summary),
                     row("health", format!("{:?}", repository.health)),
                 ];
+                // The default slot as every surface describes it; `i` on a
+                // pending default shows its whole reason here.
+                if let Some(description) = app.default_description(repository.key) {
+                    use baude_core::default_row::DefaultState;
+                    let state = match description.state {
+                        DefaultState::Checkout => "checkout",
+                        DefaultState::NotCreated => "not created · enter to create",
+                        DefaultState::Held => "held",
+                        DefaultState::Unresolved => "unresolved",
+                        DefaultState::Removed => "removed from baude",
+                    };
+                    let value = match &description.branch {
+                        Some(branch) => format!("{branch} · {state}"),
+                        None => state.to_string(),
+                    };
+                    lines.push(row("default", value));
+                    if let Some(reason) = &description.reason {
+                        for (index, text) in wrap_text(reason, 56, 6).into_iter().enumerate() {
+                            lines.push(row(if index == 0 { "why" } else { "" }, text));
+                        }
+                    }
+                }
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled("  press any key to close", dim)));
                 let rect = centered(area, 76, lines.len() as u16 + 2);

@@ -591,18 +591,23 @@ pub fn project_local_with_standalones(
         let name = basename(&main_path);
         let description =
             default_row::describe_default(state, repository.key, defaults.get(&repository.key));
-        let default_capability = children
-            .iter()
-            .copied()
-            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
-            .or_else(|| {
+        // The capability of the checkout a usable default names, and only
+        // that one: a retained Held or Unresolved checkout is no default.
+        let default_key = description
+            .as_ref()
+            .filter(|description| description.state == DefaultState::Checkout)
+            .and_then(|description| description.checkout);
+        let default_capability = default_key
+            .and_then(|key| {
                 children
                     .iter()
                     .copied()
-                    .find(|checkout| checkout.role == CheckoutRole::Main)
+                    .find(|checkout| checkout.key == key)
             })
             .and_then(|checkout| lifecycle_capability(checkout.lifecycle()));
-        let named: Option<CheckoutKey> = None;
+        let named = description
+            .as_ref()
+            .and_then(|description| description.checkout);
         let pending = description.as_ref().filter(|description| {
             description.checkout.is_none()
                 && matches!(
