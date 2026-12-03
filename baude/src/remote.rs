@@ -1877,6 +1877,7 @@ mod tests {
                 path: PathBuf::from("/src/baude"),
             }],
             clearing_failures: Vec::new(),
+            primary_suppressed: Vec::new(),
         }
     }
 

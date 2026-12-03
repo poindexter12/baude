@@ -4198,6 +4198,7 @@ mod tests {
                 persistence: PersistenceOutcome::Planned,
                 cleared: Vec::new(),
                 clearing_failures: Vec::new(),
+                primary_suppressed: Vec::new(),
             }
         }
 

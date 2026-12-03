@@ -11438,6 +11438,47 @@ mod tests {
             );
         }
 
+        /// Review 24 WR-01: a poll that makes the previewed row the default
+        /// again between preview and confirm, here after an agent switched
+        /// the ex-default worktree back to main, answers drift: the run
+        /// would record a removed primary the preview never promised. The
+        /// fresh preview's confirm then writes it.
+        #[tokio::test]
+        async fn default_row_removal_after_a_poll_made_the_row_the_default_again_rechecks() {
+            let made = baude_made_default("default-removal-promoted").await;
+            let fixture = &made.fixture;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+            let report = preview_report(&fixture.app, made.key).await;
+            // Git allows it: the default is not created, so main is free.
+            git(&made.path, &["switch", "-q", "main"]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "primary_default");
+
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::CONFLICT, "drift: {body}");
+            assert!(made.path.is_dir(), "nothing deleted");
+            let config = baude_core::persist::config_dir();
+            assert_eq!(
+                baude_core::suppression::removed_primary(&config, &fixture.topology.common_dir),
+                None,
+                "suppress_primary is not written"
+            );
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!made.path.exists(), "the managed directory is deleted");
+            assert!(baude_core::suppression::removed_primary(
+                &config,
+                &fixture.topology.common_dir
+            )
+            .is_some());
+        }
+
         /// Review 24-04 cycle 3 HIGH, applied to the daemon: a confirm-time
         /// transition whose save fails before replacement refuses the
         /// removal; nothing is deleted or suppressed.

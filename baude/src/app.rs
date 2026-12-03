@@ -4994,15 +4994,14 @@ impl App {
         }
         // D-08: the report is recomputed at confirm time; a difference in
         // what the run would do (the rows, the runtimes it kills, the paths
-        // it deletes) refreshes the modal instead of removing, so the
-        // confirmation never promises less than the run performs (D-05).
-        // `cleared` and `already_removed` are filesystem probes that would
-        // make the recheck flap on advisory state, so they are not compared.
+        // it deletes, the removed primaries it records) refreshes the modal
+        // instead of removing, so the confirmation never promises less than
+        // the run performs (D-05). The removed primaries catch a role a
+        // tick changed between D and this confirm, which the transition
+        // above cannot see because it changes nothing more (review 24
+        // WR-01).
         let fresh = removal::preview_removal(&self.repository_state, target)?;
-        let action_changed = fresh.rows_removed != previewed.rows_removed
-            || fresh.runtimes_killed != previewed.runtimes_killed
-            || fresh.paths_deleted != previewed.paths_deleted;
-        if action_changed {
+        if !fresh.same_action(previewed) {
             return Ok(RemoveProjectOutcome::Recheck(fresh));
         }
         let mut runtimes = self.collect_row_runtimes(&fresh);
@@ -24893,6 +24892,66 @@ mod tests {
         assert!(suppressed, "suppress is written for its path");
         assert_eq!(removed, None, "suppress_primary is not written");
         assert_eq!(default, Some(not_created("main")), "never Removed");
+    }
+
+    /// Review 24 WR-01: a tick that makes the previewed row the default
+    /// again between D and its confirm, here after an agent switched the
+    /// ex-default worktree back to main, is caught by the confirm. The run
+    /// would now record a removed primary the user never saw, so the
+    /// confirm asks again, and only the second confirm writes it.
+    #[test]
+    fn default_row_d_after_a_tick_made_the_row_the_default_again_asks_again() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-promoted");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        tick_now(&mut app);
+        let demoted = checkout_row_by_key(&app, key).role;
+        press_d(&mut app, key);
+        // Git allows it: the default is not created, so main is free.
+        git(&path, &["switch", "-q", "main"]);
+        tick_now(&mut app);
+        let promoted = checkout_row_by_key(&app, key).role;
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let kept = path.is_dir();
+        let removed_after_first = removed_primary_fact(&common_dir_of(&clone));
+        confirm(&mut app);
+        let gone = !path.exists();
+        let removed_after_second = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            demoted,
+            CheckoutRole::ManagedBranch,
+            "previewed as ordinary"
+        );
+        assert_eq!(
+            promoted,
+            CheckoutRole::PrimaryDefault,
+            "the tick promoted it"
+        );
+        assert!(rechecked, "the first confirm asks again");
+        assert!(kept, "nothing is deleted by the first confirm");
+        assert_eq!(removed_after_first, None, "suppress_primary is not written");
+        assert!(gone, "the second confirm removes it");
+        assert!(
+            removed_after_second.is_some(),
+            "the confirmed default removal records a removed primary"
+        );
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
     }
 
     /// Review 24-04 cycle 3 HIGH: when the confirm-time transition's save

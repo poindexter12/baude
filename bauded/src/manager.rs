@@ -1938,15 +1938,15 @@ impl Manager {
             }
         }
         // The report is recomputed under the lock. Only what the run would
-        // do is compared; `cleared` and `already_removed` are filesystem
-        // probes that would make the recheck flap on advisory state.
+        // do is compared, through core's one rule, removed primaries
+        // included: a poll that made the row the default again since the
+        // preview changes nothing the transition above can see, but the run
+        // would record a removed primary the preview never promised (review
+        // 24 WR-01).
         let fresh = self
             .preview_removal(target)
             .map_err(RemoveRowsError::Removal)?;
-        if fresh.rows_removed != previewed.rows_removed
-            || fresh.runtimes_killed != previewed.runtimes_killed
-            || fresh.paths_deleted != previewed.paths_deleted
-        {
+        if !fresh.same_action(previewed) {
             return Err(RemoveRowsError::Drift(Box::new(fresh)));
         }
         // Taken while the removed rows' sessions are still registered. Only
