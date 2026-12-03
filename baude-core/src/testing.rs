@@ -494,6 +494,96 @@ pub fn inventory_path(snapshot: &crate::git::RepositorySnapshot, path: &Path) ->
         })
 }
 
+// ---- default-row fixtures (phase 24) ----
+
+/// A repository the default-row rule runs over: the origin it came from, the
+/// main checkout, and the common directory, every path as
+/// [`crate::git::discover_repository`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRowRepo {
+    /// The fixture directory the repository was built in.
+    pub root: PathBuf,
+    /// The upstream the clone was made from, or the bare origin of the pushed shape.
+    pub origin: PathBuf,
+    /// The main checkout, on `main` as returned.
+    pub clone: PathBuf,
+    /// The main checkout's common directory.
+    pub common_dir: PathBuf,
+}
+
+fn default_row_repo(root: &Path, origin: PathBuf, main: &Path) -> DefaultRowRepo {
+    let snapshot = crate::git::discover_repository(main).expect("discover default-row repository");
+    DefaultRowRepo {
+        root: root.to_path_buf(),
+        origin,
+        clone: snapshot.main_worktree,
+        common_dir: snapshot.common_dir,
+    }
+}
+
+/// A real `git clone` of an upstream with one commit on `main`, so
+/// `refs/remotes/origin/HEAD` is recorded the way a user's clone has it. The
+/// main checkout is left on `main`.
+pub fn default_row_clone(root: &Path) -> DefaultRowRepo {
+    let upstream = root.join("upstream");
+    committed_repo(&upstream, &UPSTREAM_SPEC);
+    let clone = root.join("clone");
+    git_in(
+        root,
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().expect("utf-8 upstream path"),
+            clone.to_str().expect("utf-8 clone path"),
+        ],
+    );
+    default_row_repo(root, upstream, &clone)
+}
+
+/// The shape `gh repo create` leaves: a repository pushed to a bare origin
+/// with `git push -u`, so there is no `refs/remotes/origin/HEAD` and the
+/// default comes from the `origin/main` name fallback. The main checkout is
+/// on `main`.
+pub fn default_row_pushed(root: &Path) -> DefaultRowRepo {
+    let origin = root.join("origin.git");
+    let repo = root.join("repo");
+    pushed_repo(&origin, &repo, &UPSTREAM_SPEC);
+    default_row_repo(root, origin, &repo)
+}
+
+/// `<managed root>/<active workspace>/<name>`: a directory this workspace's
+/// [`crate::git::ManagedScope`] owns, so a worktree placed there is this
+/// workspace's and never another's. The parent is created.
+///
+/// Requires an active [`TestRedirect`] on this thread and panics otherwise,
+/// as [`cloned_topology`] does.
+pub fn managed_worktree_dir(name: &str) -> PathBuf {
+    assert!(
+        worktrees_base_override().is_some(),
+        "managed_worktree_dir requires an active TestRedirect on this thread; without one the \
+         worktree would be created under the real managed root"
+    );
+    let path = crate::git::worktrees_base()
+        .join(&crate::workspace::active().name)
+        .join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create managed worktree parent");
+    }
+    path
+}
+
+/// `git worktree list --porcelain` in `repo`, for asserting that a step left
+/// every worktree exactly as it was. Compare outputs, never Git's stderr.
+pub fn worktree_porcelain(repo: &Path) -> String {
+    git_in(repo, &["worktree", "list", "--porcelain"])
+}
+
+/// Every ref and the object it names in `repo`, for asserting that a step
+/// created, moved and deleted no branch.
+pub fn branch_heads(repo: &Path) -> String {
+    git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
 // ---- per-run fixture repository template ----
 
 /// The repository [`committed_repo`] builds: one file committed once by one
