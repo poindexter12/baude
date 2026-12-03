@@ -198,11 +198,14 @@
     const alreadyRemoved = asArray(source.already_removed);
     const cleared = asArray(source.cleared);
 
+    // A row named with its branch, the same way in every section that names
+    // it, as the TUI's row_label does. Raw text: renderConfirmation escapes.
+    const withBranch = (row) => (row.branch ? `${row.label} ⎇ ${row.branch}` : row.label);
     const sections = [
       {
         label: "rows dropped",
         count: rows.length,
-        lines: rows.map((row) => (row.branch ? `${row.label} ⎇ ${row.branch}` : row.label)),
+        lines: rows.map(withBranch),
       },
     ];
     // Removing the repository's default checkout records that the user
@@ -214,7 +217,7 @@
         label: PRIMARY_SUPPRESSED_HEADING,
         count: primaries.length,
         lines: [
-          ...primaries.map((rowKey) => rowName(rowKey, index).label),
+          ...primaries.map((rowKey) => withBranch(rowName(rowKey, index))),
           PRIMARY_SUPPRESSED_NOTE,
         ],
       });

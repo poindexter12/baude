@@ -206,13 +206,13 @@ mod tests {
             "/sw.js served as {content_type:?}"
         );
         // A new cache name is what makes an installed page drop the shell it
-        // cached before the confirmation named a removed default.
+        // cached before the confirmation named a removed default's branch.
         assert!(
-            worker.contains("\"baude-v10\""),
-            "cache name is not baude-v10"
+            worker.contains("\"baude-v11\""),
+            "cache name is not baude-v11"
         );
         assert!(
-            !worker.contains("baude-v9"),
+            !worker.contains("baude-v10"),
             "the old cache name is still served"
         );
 

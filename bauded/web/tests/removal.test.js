@@ -253,12 +253,16 @@ test("confirmation_view_names_a_removed_default_checkout", () => {
     ["rows dropped", "default checkout removed", "runtimes killed", "paths deleted", "paths kept"],
   );
   assert.equal(view.sections[1].count, 1);
+  // The removed default names its branch the way "rows dropped" above it
+  // and the TUI both do (review 24 iteration 3 IN-01).
   assert.deepStrictEqual(view.sections[1].lines, [
-    "repo:topic",
+    "repo:topic ⎇ refs/heads/topic",
     "baude will not recreate it until its folder is opened again",
   ]);
+  assert.equal(view.sections[1].lines[0], view.sections[0].lines[0]);
   const html = renderConfirmation(view);
   assert.ok(html.includes("default checkout removed (1)"), html);
+  assert.ok(html.includes("<li>repo:topic ⎇ refs/heads/topic</li>"), html);
 
   // An ordinary removal, and a report from a daemon too old to send the
   // field, show no such section.
@@ -266,6 +270,36 @@ test("confirmation_view_names_a_removed_default_checkout", () => {
     const plain = confirmationView(report, rowsIndex(rowsBody()));
     assert.ok(!plain.sections.some((s) => s.label === "default checkout removed"));
   }
+});
+
+// Review 24 iteration 3 IN-01: the removed default's branch is daemon text,
+// so it reaches the page only through escapeHtml, and a row the index cannot
+// name keeps its bare label with no branch.
+test("confirmation_view_escapes_the_removed_default_branch", () => {
+  const { confirmationView, renderConfirmation, rowsIndex } = BaudeRemoval;
+  const hostile = "refs/heads/<img src=x onerror=alert(1)>&\"'";
+  const index = rowsIndex(rowsBody({
+    repositories: [repositoryRow({ checkouts: [checkoutRow({ branch: hostile })] })],
+  }));
+  const view = confirmationView(
+    checkoutReport({ primary_suppressed: [{ checkout: 7 }] }),
+    index,
+  );
+  const section = view.sections.find((s) => s.label === "default checkout removed");
+  assert.equal(section.lines[0], `repo:topic ⎇ ${hostile}`, "the view keeps raw text");
+  const html = renderConfirmation(view);
+  assert.ok(!html.includes("<img"), html);
+  assert.ok(
+    html.includes(`<li>repo:topic ⎇ ${BaudeRemoval.escapeHtml(hostile)}</li>`),
+    html,
+  );
+
+  const unknown = confirmationView(
+    checkoutReport({ primary_suppressed: [{ checkout: 99 }] }),
+    rowsIndex(rowsBody()),
+  );
+  const bare = unknown.sections.find((s) => s.label === "default checkout removed");
+  assert.equal(bare.lines[0], "checkout 99");
 });
 
 test("recheck_notice_says_when_the_row_became_or_stopped_being_the_default", () => {
