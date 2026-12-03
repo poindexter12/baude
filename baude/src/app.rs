@@ -24242,14 +24242,19 @@ mod tests {
     /// Review 24-04 cycle 3 HIGH: with two active rows in one repository the
     /// second reopen computes over the first one's staged change, so
     /// nothing is published when the one write fails, and the App's state
-    /// describes the same default as the file.
+    /// matches the file.
+    ///
+    /// Review 24 iteration 2 WR-04: the match is checked on the rows
+    /// themselves and on a default really decided over each, from the same
+    /// facts Git gives now. With no entry published, describing an
+    /// undecided default is `None` on both sides and would prove nothing.
     #[test]
     fn default_row_restore_two_active_rows_publish_nothing_until_the_write() {
         let fx = relaunch_fixture("default-restore-two-rows");
         std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
         std::fs::create_dir_all(fx.root.join("outside")).unwrap();
         let (main, linked, repository) = relaunch_with_active_rows(&fx, true);
-        assert!(linked.is_some());
+        let linked = linked.expect("linked row");
         // Not `feature`: the fixture has `feature/linked`.
         git(&fx.repo, &["switch", "-q", "-c", "topic"]);
 
@@ -24258,14 +24263,23 @@ mod tests {
         failing.restore();
         let default = failing.default_row(repository).cloned();
         let message = last_message(&failing).map(str::to_owned);
-        let described = baude_core::default_row::describe_default(
-            &failing.repository_state,
-            repository,
-            failing.default_row(repository),
-        );
-        let saved = saved_state_at(&fx.state_root);
-        let on_disk = baude_core::default_row::describe_default(&saved, repository, None);
+        let memory = failing.repository_state.clone();
+        let (main_worktree, common_dir) = failing
+            .repository_paths(repository)
+            .expect("the repository is known");
         kill_all_and_reap(&mut failing);
+        let saved = saved_state_at(&fx.state_root);
+        let facts = baude_core::default_row::gather_default_facts(&main_worktree, &common_dir)
+            .expect("the facts gather");
+        let decided = |state: &RepositoryState| {
+            let plan = baude_core::default_row::plan_default_transition(state, repository, &facts);
+            let described = plan.default_row.as_ref().and_then(|row| {
+                baude_core::default_row::describe_default(state, repository, Some(row))
+            });
+            (plan, described)
+        };
+        let (memory_plan, memory_default) = decided(&memory);
+        let (disk_plan, disk_default) = decided(&saved);
 
         assert_eq!(default, None, "nothing is published");
         assert!(
@@ -24282,7 +24296,46 @@ mod tests {
             main_on_disk.observed_branch.as_deref(),
             Some("refs/heads/main")
         );
-        assert_eq!(described, on_disk, "memory describes what the file holds");
+        for key in [main, linked] {
+            let in_memory = memory
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row is in memory");
+            let on_disk = saved
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row is on disk");
+            assert_eq!(in_memory.role, on_disk.role, "{key:?}");
+            assert_eq!(
+                in_memory.observed_branch, on_disk.observed_branch,
+                "{key:?}"
+            );
+            assert_eq!(in_memory.lifecycle(), on_disk.lifecycle(), "{key:?}");
+            assert_eq!(in_memory.health(), on_disk.health(), "{key:?}");
+            assert_eq!(
+                in_memory.active_intent(),
+                on_disk.active_intent(),
+                "{key:?}"
+            );
+        }
+        // A real decision: the switch to topic leaves the default not
+        // created, so the description is not the `None` of no entry.
+        assert_eq!(
+            disk_plan.default_row,
+            Some(not_created("main")),
+            "{disk_plan:?}"
+        );
+        assert!(disk_default.is_some(), "{disk_plan:?}");
+        assert_eq!(
+            memory_plan, disk_plan,
+            "memory decides the same transition as the file"
+        );
+        assert_eq!(
+            memory_default, disk_default,
+            "memory describes the default the file would"
+        );
     }
 
     /// Review 24-04 cycle 3 HIGH: a restore write refused for one row is
