@@ -2963,6 +2963,12 @@ pub fn find_default_holder(
 
 /// Reuse or create the exact verified default checkout without changing the main checkout.
 ///
+/// Once `git worktree add` has succeeded, any later failure removes that
+/// worktree again with plain `git worktree remove` before the error returns;
+/// when that removal fails too, the error is
+/// [`EnsureDefaultWorktreeError::Uncompensated`] naming the path, so no error
+/// path leaves an unreported worktree behind.
+///
 /// A linked worktree on the default branch that another workspace manages is
 /// refused, never reused: `scope` says which managed directories are not ours.
 /// One of ours that Git records as locked or prunable is refused too, as
@@ -3065,35 +3071,53 @@ pub(crate) fn ensure_default_worktree_with_post_add_hook(
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    after_add(managed_path)?;
-
-    let fresh = discover_repository(managed_path).map_err(EnsureDefaultWorktreeError::Discovery)?;
-    let canonical_managed =
-        managed_path
-            .canonicalize()
-            .map_err(|source| EnsureDefaultWorktreeError::CreateParent {
+    // Git add is the commit boundary (review 24-03 HIGH), as in
+    // activate_branch_worktree: every later failure, discovery,
+    // canonicalization or verification, removes the worktree just added with
+    // plain `git worktree remove`, never forced and never deleting a branch,
+    // before the error returns.
+    let verified = (|| {
+        after_add(managed_path)?;
+        let fresh =
+            discover_repository(managed_path).map_err(EnsureDefaultWorktreeError::Discovery)?;
+        let canonical_managed = managed_path.canonicalize().map_err(|source| {
+            EnsureDefaultWorktreeError::CreateParent {
                 path: managed_path.to_path_buf(),
                 source,
-            })?;
-    if fresh.common_dir != snapshot.common_dir {
-        return Err(EnsureDefaultWorktreeError::Verification(
-            "repository common directory changed".into(),
-        ));
+            }
+        })?;
+        if fresh.common_dir != snapshot.common_dir {
+            return Err(EnsureDefaultWorktreeError::Verification(
+                "repository common directory changed".into(),
+            ));
+        }
+        if fresh.selected_worktree.path != canonical_managed {
+            return Err(EnsureDefaultWorktreeError::Verification(
+                "selected path does not match the managed allocation".into(),
+            ));
+        }
+        if fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str()) {
+            return Err(EnsureDefaultWorktreeError::Verification(format!(
+                "expected branch {}, observed {:?}",
+                default.local_ref, fresh.selected_worktree.branch
+            )));
+        }
+        Ok(fresh)
+    })();
+    match verified {
+        Ok(fresh) => Ok(DefaultWorktreeOutcome::CreatedManaged(
+            fresh.selected_worktree,
+        )),
+        Err(error) => {
+            if remove_added_worktree(&snapshot.main_worktree, managed_path).is_err() {
+                return Err(EnsureDefaultWorktreeError::Uncompensated {
+                    path: managed_path.to_path_buf(),
+                    detail: error.to_string(),
+                });
+            }
+            Err(error)
+        }
     }
-    if fresh.selected_worktree.path != canonical_managed {
-        return Err(EnsureDefaultWorktreeError::Verification(
-            "selected path does not match the managed allocation".into(),
-        ));
-    }
-    if fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str()) {
-        return Err(EnsureDefaultWorktreeError::Verification(format!(
-            "expected branch {}, observed {:?}",
-            default.local_ref, fresh.selected_worktree.branch
-        )));
-    }
-    Ok(DefaultWorktreeOutcome::CreatedManaged(
-        fresh.selected_worktree,
-    ))
 }
 
 /// Git-verified classification of one literal local branch request.

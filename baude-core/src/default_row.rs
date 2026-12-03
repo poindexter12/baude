@@ -16,7 +16,14 @@
 //!   so a refused transition leaves the state byte-for-byte unchanged (BL-07).
 //! - Nothing here runs a Git command that changes a checkout or a worktree:
 //!   no switch, checkout, reset, fetch, `worktree add`, `worktree remove` or
-//!   branch deletion. [`gather_default_facts`] only reads.
+//!   branch deletion. [`gather_default_facts`] only reads. The one exception
+//!   is [`open_default_worktree`], the only path allowed to create a default
+//!   worktree, which runs only on an explicit open: a plain `worktree add`
+//!   through `git::ensure_default_worktree`, and a plain `worktree remove`
+//!   compensating its own failure. It never forces and never switches the
+//!   main checkout.
+//! - [`head_fingerprint`] stats files and starts no process, so callers can
+//!   poll it every tick to notice a `git switch` without running Git.
 //! - A transition writes only existing [`SavedCheckout`] fields: the role,
 //!   the observed branch and the retained session branch, plus a newly
 //!   adopted row. It never writes a lifecycle or an owned runtime. A re-roled
@@ -1131,43 +1138,127 @@ pub fn head_fingerprint(common_dir: &Path) -> HeadFingerprint {
 }
 
 /// A default worktree [`open_default_worktree`] created: the main worktree
-/// to run compensation from and the managed path it created.
+/// to run `git::compensate_created_default_worktree` from, and the managed
+/// path it created. A caller whose own save fails before it replaces its
+/// state removes the worktree again with these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedDefault {
     pub main_worktree: PathBuf,
     pub path: PathBuf,
 }
 
-/// What [`open_default_worktree`] returns.
+/// What [`open_default_worktree`] opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenedDefault {
+    /// The default row's checkout key.
     pub checkout: CheckoutKey,
+    /// `Some` exactly when this call created the worktree.
     pub created: Option<CreatedDefault>,
+    /// The outcome of the last transition this call applied, so the caller
+    /// can update live session branches from `outcome.reobserved` and run
+    /// the verified re-check on it before its one save (review 24-05 cycle 3
+    /// HIGH). On creation it is the transition re-run after the row push.
     pub outcome: DefaultOutcome,
 }
 
-/// Why [`open_default_worktree`] opened no default.
+/// Why [`open_default_worktree`] opened no default. The state is unchanged
+/// in every case.
 #[derive(Debug)]
 pub enum OpenDefaultError {
+    /// The default branch cannot be resolved; the public reason.
     Unresolved(String),
+    /// The default branch is held where baude cannot use it.
     Held(HeldReason),
+    /// The user removed the repository's default checkout from baude.
     Removed,
+    /// `git::ensure_default_worktree` refused or failed, and nothing was left
+    /// behind.
     Ensure(git::EnsureDefaultWorktreeError),
+    /// The saved main worktree could not be read again.
     Discovery(GatherDefaultError),
+    /// The created worktree did not verify, and was removed again.
     Verification(String),
+    /// The transition or its validation refused, and any created worktree
+    /// was removed again.
     Transition(DefaultTransitionError),
+    /// A worktree this call created could not be removed after a later step
+    /// failed, so it remains at `path`. `cause` is the original failure's
+    /// Display, kept for debugging and never shown.
     Uncompensated { path: PathBuf, cause: String },
 }
 
 impl fmt::Display for OpenDefaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Unresolved(reason) => write!(f, "{reason}"),
+            Self::Held(reason) => write!(f, "{reason}"),
+            Self::Removed => write!(f, "the default checkout was removed from baude"),
+            Self::Ensure(error) => write!(f, "{error}"),
+            Self::Discovery(error) => write!(f, "{error}"),
+            Self::Verification(detail) => {
+                write!(
+                    f,
+                    "the created default worktree failed verification: {detail}"
+                )
+            }
+            Self::Transition(error) => write!(f, "{error}"),
+            // No Git stderr, and no parentheses: the text can reach a notice.
+            Self::Uncompensated { path, .. } => write!(
+                f,
+                "the default worktree baude created at {} could not be removed after the open \
+                 failed; remove that folder with git worktree remove",
+                path.display()
+            ),
+        }
     }
 }
 
-impl std::error::Error for OpenDefaultError {}
+impl std::error::Error for OpenDefaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ensure(error) => Some(error),
+            Self::Discovery(error) => Some(error),
+            Self::Transition(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
-/// Open the repository's default row, creating its worktree when none exists.
+/// Open the repository's default row, creating its worktree only when no
+/// checkout holds the default branch. The only code path in phase 24 allowed
+/// to create a default worktree, and it runs only on an explicit open
+/// (CONTEXT Creation, PIN-02, PIN-04).
+///
+/// - An unresolved default is refused with its public reason.
+/// - A usable holder, the main checkout or a verified linked worktree of this
+///   workspace, becomes the default row through [`apply_default_transition`],
+///   and nothing is created.
+/// - A held, unusable, suppressed or removed default is refused with its
+///   reason, and nothing is created.
+/// - Otherwise the worktree is created at `git::managed_default_worktree_path`
+///   with `git::ensure_default_worktree`, verified as admission verifies it,
+///   recorded as a baude-made `PrimaryDefault` row with an Inactive
+///   lifecycle, and the transition is re-run over freshly gathered facts.
+///   The main checkout's HEAD is never touched and no branch is created or
+///   moved when the default branch exists locally.
+///
+/// Concurrency (CONTEXT Concurrency, PIN-05): when the add fails because
+/// another actor created a worktree on the default branch after `facts` were
+/// gathered, or the main checkout went back to it, this rediscovers once and
+/// adopts that holder instead of erroring. It never passes a force flag, so
+/// exactly one worktree is on the default branch afterwards.
+///
+/// Compensation: `git::ensure_default_worktree` removes its own worktree on
+/// any failure after the add. Any failure here after it returned a created
+/// worktree, the row push, the transition or `validate_for_save`, removes it
+/// with `git::compensate_created_default_worktree` and returns the error with
+/// `state` untouched. When a removal fails, at either layer, the error is
+/// [`OpenDefaultError::Uncompensated`] naming the managed path.
+///
+/// Every gather here goes through [`gather_default_facts`] with the saved
+/// repository row's paths, so an identity change refuses instead of
+/// creating. The commit contract on [`apply_default_transition`] applies to
+/// the returned outcome.
 pub fn open_default_worktree(
     state: &mut RepositoryState,
     repository: RepositoryKey,
@@ -1176,14 +1267,196 @@ pub fn open_default_worktree(
     open_default_worktree_with_hooks(state, repository, facts, |_| Ok(()), |_, _| {})
 }
 
+/// [`open_default_worktree`] with two test seams: `after_add` runs inside
+/// `git::ensure_default_worktree` right after its add, and `before_commit`
+/// runs on the staged state just before `validate_for_save`, with the
+/// managed path.
 pub(crate) fn open_default_worktree_with_hooks(
-    _state: &mut RepositoryState,
-    _repository: RepositoryKey,
-    _facts: &DefaultFacts,
-    _after_add: impl FnOnce(&Path) -> Result<(), git::EnsureDefaultWorktreeError>,
-    _before_commit: impl FnOnce(&Path, &mut RepositoryState),
+    state: &mut RepositoryState,
+    repository: RepositoryKey,
+    facts: &DefaultFacts,
+    after_add: impl FnOnce(&Path) -> Result<(), git::EnsureDefaultWorktreeError>,
+    before_commit: impl FnOnce(&Path, &mut RepositoryState),
 ) -> Result<OpenedDefault, OpenDefaultError> {
-    Err(OpenDefaultError::Verification("not implemented".into()))
+    let default = facts
+        .default
+        .as_ref()
+        .map_err(|error| OpenDefaultError::Unresolved(error.public_message()))?;
+    let saved = state
+        .repositories
+        .iter()
+        .find(|saved| saved.key == repository)
+        .ok_or(OpenDefaultError::Transition(
+            DefaultTransitionError::UnknownRepository(repository),
+        ))?;
+    let main_worktree = saved.observed_main_worktree.to_path_buf();
+    let common_dir = saved.observed_common_dir.to_path_buf();
+    let physical_key = saved.physical_key.clone();
+
+    // The same rule the transition applies decides whether anything may be
+    // created: only a default nothing holds, not removed, is created.
+    match plan_default_transition(state, repository, facts).default_row {
+        Some(DefaultRow::Checkout(_)) | None => return adopt_default(state, repository, facts),
+        Some(DefaultRow::Held { reason, .. }) => return Err(OpenDefaultError::Held(reason)),
+        Some(DefaultRow::Removed) => return Err(OpenDefaultError::Removed),
+        Some(DefaultRow::Unresolved { reason }) => {
+            return Err(OpenDefaultError::Unresolved(reason))
+        }
+        Some(DefaultRow::NotCreated { .. }) => {}
+    }
+
+    let mut next = state.clone();
+    let allocation =
+        |error| OpenDefaultError::Transition(DefaultTransitionError::Allocation(error));
+    let key = next.allocate_checkout_key().map_err(allocation)?;
+    let order = next.allocate_first_seen_order().map_err(allocation)?;
+    let path = git::managed_default_worktree_path(&physical_key, key.get());
+    let record = match git::ensure_default_worktree_with_post_add_hook(
+        &facts.snapshot,
+        default,
+        &path,
+        &facts.scope,
+        after_add,
+    ) {
+        Ok(git::DefaultWorktreeOutcome::CreatedManaged(record)) => record,
+        // The snapshot already had a holder: adopt it from fresh facts.
+        Ok(
+            git::DefaultWorktreeOutcome::Main(_) | git::DefaultWorktreeOutcome::ExistingLinked(_),
+        ) => {
+            let fresh = gather_default_facts(&main_worktree, &common_dir)
+                .map_err(OpenDefaultError::Discovery)?;
+            return adopt_default(state, repository, &fresh);
+        }
+        // The add failed: another actor may have taken the default branch
+        // after `facts` were gathered. Rediscover once and adopt it.
+        Err(failure @ git::EnsureDefaultWorktreeError::GitCommand { .. }) => {
+            let fresh = gather_default_facts(&main_worktree, &common_dir)
+                .map_err(OpenDefaultError::Discovery)?;
+            let held = fresh.default.as_ref().is_ok_and(|default| {
+                matches!(
+                    git::find_default_holder(&fresh.snapshot, default, &fresh.scope),
+                    DefaultHolder::Main(_) | DefaultHolder::Linked(_)
+                )
+            });
+            if !held {
+                return Err(OpenDefaultError::Ensure(failure));
+            }
+            return adopt_default(state, repository, &fresh);
+        }
+        Err(git::EnsureDefaultWorktreeError::Uncompensated { path, detail }) => {
+            return Err(OpenDefaultError::Uncompensated {
+                path,
+                cause: detail,
+            });
+        }
+        Err(error) => return Err(OpenDefaultError::Ensure(error)),
+    };
+
+    // Git added and verified the worktree: from here every failure
+    // compensates before it returns.
+    let staged = (|| {
+        let fresh = git::discover_repository(&record.path)
+            .map_err(|error| OpenDefaultError::Discovery(GatherDefaultError::Discovery(error)))?;
+        if fresh.common_dir != common_dir
+            || fresh.selected_worktree.path != record.path
+            || fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str())
+        {
+            return Err(OpenDefaultError::Verification(format!(
+                "expected {} at {}",
+                default.local_ref,
+                record.path.display()
+            )));
+        }
+        let row_path = PersistedPath::from_path(&record.path);
+        next.checkouts.push(SavedCheckout::new(
+            key,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            row_path.clone(),
+            Some(default.local_ref.clone()),
+            order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: folder_name(&main_worktree),
+                cwd: row_path,
+                repo_root: PersistedPath::from_path(&main_worktree),
+                branch: Some(default.local_branch.clone()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        let after = gather_default_facts(&main_worktree, &common_dir)
+            .map_err(OpenDefaultError::Discovery)?;
+        let outcome = apply_default_transition(&mut next, repository, &after)
+            .map_err(OpenDefaultError::Transition)?;
+        if outcome.default_row != DefaultRow::Checkout(key) {
+            return Err(OpenDefaultError::Verification(format!(
+                "the created worktree is not the default row: {:?}",
+                outcome.default_row.state()
+            )));
+        }
+        before_commit(&path, &mut next);
+        next.validate_for_save().map_err(|error| {
+            OpenDefaultError::Transition(DefaultTransitionError::Refused(error))
+        })?;
+        Ok((next, outcome))
+    })();
+    match staged {
+        Ok((next, outcome)) => {
+            *state = next;
+            Ok(OpenedDefault {
+                checkout: key,
+                created: Some(CreatedDefault {
+                    main_worktree,
+                    path,
+                }),
+                outcome,
+            })
+        }
+        Err(error) => match git::compensate_created_default_worktree(&main_worktree, &path) {
+            Ok(()) => Err(error),
+            Err(_) => Err(OpenDefaultError::Uncompensated {
+                path,
+                cause: error.to_string(),
+            }),
+        },
+    }
+}
+
+/// Make the usable holder `facts` describe the default row: apply the
+/// transition on a clone and commit it only when it names a checkout, so a
+/// refusal leaves `state` untouched.
+fn adopt_default(
+    state: &mut RepositoryState,
+    repository: RepositoryKey,
+    facts: &DefaultFacts,
+) -> Result<OpenedDefault, OpenDefaultError> {
+    let mut next = state.clone();
+    let outcome = apply_default_transition(&mut next, repository, facts)
+        .map_err(OpenDefaultError::Transition)?;
+    let checkout = match &outcome.default_row {
+        DefaultRow::Checkout(key) => *key,
+        DefaultRow::Held { reason, .. } => return Err(OpenDefaultError::Held(reason.clone())),
+        DefaultRow::Removed => return Err(OpenDefaultError::Removed),
+        DefaultRow::Unresolved { reason } => {
+            return Err(OpenDefaultError::Unresolved(reason.clone()))
+        }
+        DefaultRow::NotCreated { .. } => {
+            return Err(OpenDefaultError::Verification(
+                "no checkout holds the default branch after rediscovery".into(),
+            ))
+        }
+    };
+    *state = next;
+    Ok(OpenedDefault {
+        checkout,
+        created: None,
+        outcome,
+    })
 }
 
 impl DefaultRow {
