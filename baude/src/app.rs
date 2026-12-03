@@ -23976,4 +23976,688 @@ mod tests {
         assert_eq!(runtime, runtime_result);
         assert_eq!(default, Some(not_created("main")));
     }
+
+    // ---- plan 24-04 Task 3: notices, removal, retries and protections ----
+
+    /// A clone whose main checkout is on `feature`, admitted with its main
+    /// row opened, and its baude-made default worktree on main opened the
+    /// way plan 24-05's Enter opens it, then noticed by one tick.
+    struct BaudeMadeDefault {
+        fixture: AdmissionRepo,
+        app: App,
+        state_root: PathBuf,
+        repository: baude_core::repository::RepositoryKey,
+        key: CheckoutKey,
+        path: PathBuf,
+    }
+
+    fn baude_made_default(name: &str) -> BaudeMadeDefault {
+        let fixture = admission_repo_cloned(name);
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone)
+            .expect("admission")
+            .expect("the main row opens");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        app.last_default_check_ms = 0;
+        app.tick();
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key))
+        );
+        let row = checkout_row_by_key(&app, key);
+        assert!(row.managed_by_baude, "baude made the default worktree");
+        let path = row.observed_path.to_path_buf();
+        BaudeMadeDefault {
+            fixture,
+            app,
+            state_root,
+            repository,
+            key,
+            path,
+        }
+    }
+
+    fn tick_now(app: &mut App) {
+        app.last_default_check_ms = 0;
+        app.tick();
+    }
+
+    /// `D` on `key`, then Enter on the confirmation; the outcome is read
+    /// from the modal and the message.
+    fn press_d(app: &mut App, key: CheckoutKey) {
+        app.selected_id = Some(SelId::Checkout(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(app);
+        assert!(
+            matches!(app.modal, Modal::ConfirmRemove { .. }),
+            "D opens the confirmation; message: {:?}",
+            last_message(app)
+        );
+    }
+
+    fn confirm(app: &mut App) {
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// PIN-03 end to end: a baude-made default worktree switched away shows
+    /// the shared notice on a tick, becomes an available managed branch row,
+    /// and D removes its directory and keeps its branch; the default row is
+    /// re-established as not created.
+    #[test]
+    fn default_row_baude_made_default_switched_away_notifies_and_d_removes_it() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-pin03");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let message = last_message(&app).map(str::to_owned);
+        let expected = baude_core::default_row::DefaultNotice {
+            repository,
+            checkout: key,
+            branch: Some("other".into()),
+            default_branch: "main".into(),
+            resulting: baude_core::default_row::DefaultState::NotCreated,
+            resulting_detail: None,
+        }
+        .message("clone");
+
+        press_d(&mut app, key);
+        confirm(&mut app);
+        let gone = !path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/other").is_some();
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::ManagedBranch);
+        assert!(row.managed_by_baude);
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(row.health(), &CheckoutHealth::Available);
+        assert_eq!(message.as_deref(), Some(expected.as_str()));
+        assert!(gone, "D removed the worktree's directory");
+        assert!(branch_kept, "the branch is kept");
+        assert_eq!(removed, None, "no removed-default fact is written");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// CONTEXT Notices: a main-checkout switch shows no message.
+    #[test]
+    fn default_row_main_switch_shows_no_message() {
+        let fixture = admission_repo_cloned("default-main-quiet");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        app.message = None;
+        tick_now(&mut app);
+        let role = row_at_path(&app, &clone).map(|row| row.role);
+        let message = app.message.clone();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            role,
+            Some(CheckoutRole::Main),
+            "the tick applied the switch"
+        );
+        assert_eq!(message, None, "no message for a main-checkout switch");
+    }
+
+    /// PIN-05 concurrency: a busy repository is skipped with nothing applied
+    /// and its cache entry kept, and the next tick applies.
+    #[test]
+    fn default_row_busy_repository_is_retried_next_tick() {
+        let fixture = admission_repo_cloned("default-busy");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        let before = app.default_row(repository).cloned();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        let guard = app
+            .repository_reservations
+            .reserve(repository)
+            .expect("the test holds the repository");
+        tick_now(&mut app);
+        let busy_role = checkout_row_by_key(&app, key).role;
+        let busy_default = app.default_row(repository).cloned();
+        drop(guard);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, key).role;
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(busy_role, CheckoutRole::PrimaryDefault, "nothing applied");
+        assert_eq!(busy_default, before, "the cache entry is kept");
+        assert_eq!(role, CheckoutRole::Main, "the next tick applies");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// CONTEXT Notices: the user's own worktree as the default row, switched
+    /// away, becomes an ordinary branch row with no message, and D keeps its
+    /// directory.
+    #[test]
+    fn default_row_user_worktree_switched_away_gives_no_message() {
+        let fixture = admission_repo_cloned("default-user-switch");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&app, &wt_main)
+            .expect("the user's worktree row")
+            .key;
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        git(&wt_main, &["switch", "-q", "-c", "other"]);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let message = app.message.clone();
+        press_d(&mut app, key);
+        let (_, report) = confirm_remove_modal(&app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::ManagedBranch);
+        assert!(!row.managed_by_baude, "still the user's worktree");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(message, None, "no message for the user's own worktree");
+        assert!(
+            report.paths_kept.contains(&wt_main.canonicalize().unwrap()),
+            "D keeps the user's directory: {:?}",
+            report.paths_kept
+        );
+    }
+
+    /// Review 24-04 HIGH: a repository whose gather fails every time cannot
+    /// starve the next one, and is not gathered again until its fingerprint
+    /// changes or its entry is older than DEFAULT_RECHECK_MS.
+    #[test]
+    fn default_row_failing_repository_does_not_starve_the_next() {
+        let fixture = admission_repo_cloned("default-starve");
+        let root = fixture.root().to_path_buf();
+        let first_repo = root.join("repo");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&first_repo).expect("first admission");
+        app.admit_repository(&clone).expect("second admission");
+        let failing = repository_key_of(&app, &common_dir_of(&first_repo)).expect("first");
+        let second = repository_key_of(&app, &common_dir_of(&clone)).expect("second");
+        assert!(
+            app.repository_state
+                .repositories
+                .iter()
+                .position(|repository| repository.key == failing)
+                < app
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .position(|repository| repository.key == second),
+            "the failing repository comes first"
+        );
+        let second_main = row_at_path(&app, &clone).expect("second main row").key;
+        std::fs::rename(&first_repo, root.join("repo-moved")).unwrap();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        tick_now(&mut app);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, second_main).role;
+        let failed_at = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms)
+            .expect("the failure is memoized");
+        app.message = None;
+        tick_now(&mut app);
+        tick_now(&mut app);
+        let not_retried = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        let quiet = app.message.clone();
+        if let Some(entry) = app.default_rows.get_mut(&failing) {
+            entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
+        }
+        let aged = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        tick_now(&mut app);
+        let retried = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            role,
+            CheckoutRole::Main,
+            "the second repository is transitioned"
+        );
+        assert_eq!(not_retried, Some(failed_at), "the memo holds");
+        assert_eq!(quiet, None, "the failure is shown once per fingerprint");
+        assert_ne!(retried, aged, "an aged memo is gathered again");
+    }
+
+    /// Review 24-04 HIGH: a re-observation that changes no role is saved.
+    #[test]
+    fn default_row_reobservation_only_change_is_saved() {
+        let fixture = admission_repo_cloned("default-reobserve");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        git(&clone, &["switch", "-q", "-c", "feature2"]);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, key).role;
+        let saved = saved_row(&state_root, key);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(role, CheckoutRole::Main, "the role is unchanged");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/feature2")
+        );
+        assert_eq!(saved.session.branch.as_deref(), Some("feature2"));
+    }
+
+    /// Reviews 24-03 MEDIUM and 24-01 cycle 2 MEDIUM: a suppression the
+    /// daemon wrote for this App's default row, outside Git, is seen once
+    /// the entry is older than DEFAULT_RECHECK_MS: the default is held and
+    /// the row is demoted, and nothing is adopted.
+    #[test]
+    fn default_row_other_client_suppression_is_seen_after_the_recheck() {
+        let fixture = admission_repo_cloned("default-other-suppression");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository");
+        let key = row_at_path(&app, &wt_main).expect("the default row").key;
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        let rows_before = app.repository_state.checkouts.len();
+        baude_core::suppression::suppress(
+            &baude_core::persist::config_dir(),
+            &wt_main.canonicalize().unwrap(),
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        tick_now(&mut app);
+        let before_recheck = app.default_row(repository).cloned();
+        if let Some(entry) = app.default_rows.get_mut(&repository) {
+            entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
+        }
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        let role = checkout_row_by_key(&app, key).role;
+        let described = baude_core::default_row::describe_default(
+            &app.repository_state,
+            repository,
+            app.default_row(repository),
+        );
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            before_recheck,
+            Some(baude_core::default_row::DefaultRow::Checkout(key)),
+            "the fingerprint cannot see the store"
+        );
+        assert!(
+            matches!(
+                &default,
+                Some(baude_core::default_row::DefaultRow::Held {
+                    reason: baude_core::default_row::HeldReason::RemovedFromBaude { .. },
+                    ..
+                })
+            ),
+            "{default:?}"
+        );
+        assert_eq!(role, CheckoutRole::ManagedBranch, "the row is demoted");
+        assert_ne!(
+            described.and_then(|description| description.checkout),
+            Some(key),
+            "the row is not labelled default"
+        );
+        assert_eq!(rows_after, rows_before, "nothing is adopted");
+    }
+
+    /// Review 24-04 cycle 2 HIGH: a tick whose save fails before replacement
+    /// rolls back, publishes nothing and keeps the old entry, so the next
+    /// check retries.
+    #[test]
+    fn default_row_save_failure_publishes_nothing_and_retries() {
+        let fixture = admission_repo_cloned("default-save-fails");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        let before = app.default_row(repository).cloned();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let saved = saved_row(&state_root, key);
+        let live = live_session(&app, key).branch.clone();
+        let default = app.default_row(repository).cloned();
+        let message = last_message(&app).map(str::to_owned);
+
+        app.atomic_failure_for_test = None;
+        tick_now(&mut app);
+        let retried = checkout_row_by_key(&app, key).role;
+        let retried_default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::PrimaryDefault, "memory rolled back");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            saved.role,
+            CheckoutRole::PrimaryDefault,
+            "the file is unchanged"
+        );
+        assert_eq!(live.as_deref(), Some("main"), "the live branch rolled back");
+        assert_eq!(default, before, "the previous entry is kept");
+        assert!(!is_default_notice(message.as_deref()), "{message:?}");
+        assert_eq!(retried, CheckoutRole::Main, "the next check applies");
+        assert_eq!(retried_default, Some(not_created("main")));
+    }
+
+    /// Review 24-04 cycle 2 HIGH: D confirmed after a switch no tick saw runs
+    /// the transition under the removal's guard and asks again, so the row
+    /// is removed as the managed branch row it now is: `suppress`, never
+    /// `suppress_primary`, and the default is not created afterwards.
+    #[test]
+    fn default_row_d_after_a_switch_without_a_tick_rechecks_and_keeps_the_replacement_default() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-recheck");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        press_d(&mut app, key);
+        let stale_role = checkout_row_by_key(&app, key).role;
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let role = checkout_row_by_key(&app, key).role;
+        let branch = checkout_row_by_key(&app, key).observed_branch.clone();
+        confirm(&mut app);
+        let gone = !path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/other").is_some();
+        let suppressed = is_suppressed(&path);
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            stale_role,
+            CheckoutRole::PrimaryDefault,
+            "the modal opened stale"
+        );
+        assert!(rechecked, "the first confirm asks again");
+        assert_eq!(role, CheckoutRole::ManagedBranch);
+        assert_eq!(branch.as_deref(), Some("refs/heads/other"));
+        assert!(gone, "the second confirm removes the directory");
+        assert!(branch_kept, "the branch is kept");
+        assert!(suppressed, "suppress is written for its path");
+        assert_eq!(removed, None, "suppress_primary is not written");
+        assert_eq!(default, Some(not_created("main")), "never Removed");
+    }
+
+    /// Review 24-04 cycle 3 HIGH: when the confirm-time transition's save
+    /// fails before replacement, the rolled-back row reads as the default
+    /// again, so the removal is refused with nothing deleted or suppressed.
+    #[test]
+    fn default_row_d_confirm_is_refused_when_the_transition_save_fails() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            state_root,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-save-fails");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        press_d(&mut app, key);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        confirm(&mut app);
+        let error = match &app.modal {
+            Modal::ConfirmRemove { error, .. } => error.clone(),
+            _ => None,
+        };
+        let exists = path.is_dir();
+        let suppressed = is_suppressed(&path);
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        let role = checkout_row_by_key(&app, key).role;
+        let saved_role = saved_row(&state_root, key).role;
+
+        app.atomic_failure_for_test = None;
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let role_after = checkout_row_by_key(&app, key).role;
+        confirm(&mut app);
+        let gone = !path.exists();
+        let suppressed_after = is_suppressed(&path);
+        let removed_after = removed_primary_fact(&common_dir_of(&clone));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("not saved")),
+            "the confirmation shows the persistence refusal: {error:?}"
+        );
+        assert!(exists, "nothing is deleted");
+        assert!(!suppressed, "no suppression is written");
+        assert_eq!(removed, None);
+        assert_eq!(role, CheckoutRole::PrimaryDefault, "rolled back in memory");
+        assert_eq!(saved_role, CheckoutRole::PrimaryDefault, "and on disk");
+        assert!(rechecked, "after the failure clears, confirm asks again");
+        assert_eq!(role_after, CheckoutRole::ManagedBranch);
+        assert!(gone, "then the removal proceeds");
+        assert!(suppressed_after);
+        assert_eq!(removed_after, None);
+    }
+
+    /// Review 24-02 cycle 2 HIGH through the real caller: a demoted row whose
+    /// stale BranchChanged protection the verified reconcile lifts is
+    /// available on the same tick; one whose folder now belongs to another
+    /// repository stays protected.
+    #[test]
+    fn default_row_demoted_row_stale_protection_lifts_on_the_tick() {
+        for replaced in [false, true] {
+            let name = if replaced {
+                "default-lift-identity"
+            } else {
+                "default-lift-branch"
+            };
+            let BaudeMadeDefault {
+                fixture,
+                mut app,
+                state_root,
+                key,
+                path,
+                ..
+            } = baude_made_default(name);
+            git(&path, &["switch", "-q", "-c", "other"]);
+            if replaced {
+                std::fs::remove_dir_all(&path).unwrap();
+                baude_core::testing::committed_repo(
+                    &path,
+                    &baude_core::testing::CommittedRepo {
+                        branch: Some("other"),
+                        file: "file",
+                        contents: b"unrelated",
+                        name: "Test",
+                        email: "test@example.com",
+                        message: "unrelated",
+                    },
+                );
+            }
+            // The reconcile a reopen would run before the transition.
+            let common = app
+                .repository_paths(checkout_row_by_key(&app, key).repository_key)
+                .expect("paths")
+                .1;
+            let row = checkout_row_by_key(&app, key).clone();
+            let result = baude_core::git::reconcile_checkout(
+                &common,
+                &row.observed_path.to_path_buf(),
+                row.observed_branch.as_deref(),
+            )
+            .map(|_| ());
+            baude_core::lifecycle::record_checkout_reconciliation(
+                &mut app.repository_state,
+                key,
+                &result,
+            )
+            .expect("record the reconcile");
+            app.save_durable().expect("save the protection");
+            let protected = checkout_row_by_key(&app, key).lifecycle().clone();
+            tick_now(&mut app);
+            let row = checkout_row_by_key(&app, key).clone();
+            let saved = saved_row(&state_root, key);
+            kill_all_and_reap(&mut app);
+            drop(fixture);
+
+            assert!(
+                matches!(protected, CheckoutLifecycle::Protected(_)),
+                "{name}: the fixture protects the row first: {protected:?}"
+            );
+            assert_eq!(row.role, CheckoutRole::ManagedBranch, "{name}");
+            if replaced {
+                assert!(
+                    matches!(
+                        row.lifecycle(),
+                        CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged { .. })
+                    ),
+                    "{name}: {:?}",
+                    row.lifecycle()
+                );
+            } else {
+                assert_eq!(row.health(), &CheckoutHealth::Available, "{name}");
+                assert_eq!(row.lifecycle(), &CheckoutLifecycle::Inactive, "{name}");
+                assert_eq!(saved.lifecycle(), &CheckoutLifecycle::Inactive, "{name}");
+                assert_eq!(saved.role, CheckoutRole::ManagedBranch, "{name}");
+            }
+        }
+    }
+
+    /// Review 24-06 cycle 2 HIGH, applied to the TUI: a main folder that now
+    /// holds another repository's worktree is not applied: one message names
+    /// the repository, and a second tick with the same fingerprint adds none.
+    #[test]
+    fn default_row_main_folder_from_another_repository_is_not_applied() {
+        let fixture = admission_repo_cloned("default-identity");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let roles_before: Vec<_> = app
+            .repository_state
+            .checkouts
+            .iter()
+            .map(|row| (row.key, row.role, row.observed_branch.clone()))
+            .collect();
+        let default_before = app.default_row(repository).cloned();
+        let canonical = clone.canonicalize().unwrap();
+        std::fs::rename(&canonical, root.join("clone-aside")).unwrap();
+        let unrelated = root.join("unrelated");
+        baude_core::testing::committed_repo(
+            &unrelated,
+            &baude_core::testing::CommittedRepo {
+                branch: Some("main"),
+                file: "file",
+                contents: b"unrelated",
+                name: "Test",
+                email: "test@example.com",
+                message: "unrelated",
+            },
+        );
+        git(
+            &unrelated,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "elsewhere",
+                canonical.to_str().unwrap(),
+            ],
+        );
+
+        app.message = None;
+        tick_now(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let roles_after: Vec<_> = app
+            .repository_state
+            .checkouts
+            .iter()
+            .map(|row| (row.key, row.role, row.observed_branch.clone()))
+            .collect();
+        let default_after = app.default_row(repository).cloned();
+        app.message = None;
+        tick_now(&mut app);
+        let second = app.message.clone();
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("clone: ") && m.contains("identity changed")),
+            "one message names the repository: {message:?}"
+        );
+        assert_eq!(roles_after, roles_before, "nothing is applied");
+        assert_eq!(default_after, default_before, "the default is unchanged");
+        assert_eq!(second, None, "the same fingerprint shows no new message");
+    }
 }
