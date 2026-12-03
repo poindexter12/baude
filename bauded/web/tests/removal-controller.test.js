@@ -1495,12 +1495,14 @@ test("rows_list_offers_remove_on_all_four_kinds", () => {
   assert.ok(html.indexOf(">folders<") > removeControls(html)[2].at);
   assert.ok(html.indexOf(">folders<") < removeControls(html)[3].at);
 
-  // primary_default is the repository's own checkout too.
+  // With no `default` object in the body, primary_default is the default
+  // row, never folded into `main` (PIN-05).
   const primary = renderList(rowsBody({
     repositories: [repositoryRow({ checkouts: [mainCheckout({ role: "primary_default" })] })],
     standalone: [],
   }), { card });
-  assert.ok(primary.includes('<span class="role">main</span>'));
+  assert.ok(primary.includes('<span class="role">default</span>'));
+  assert.ok(!primary.includes('<span class="role">main</span>'));
   assert.ok(!primary.includes('<span class="role">worktree</span>'));
   assert.ok(!primary.includes(">folders<"), "no heading over an empty section");
 
@@ -1755,4 +1757,136 @@ test("archived_siblings_sort_last_and_carry_the_archived_class", () => {
   ]);
   // The body handed in is not reordered.
   assert.deepEqual(body.repositories[0].checkouts.map((c) => c.checkout_key), [6, 5, 9, 7]);
+});
+
+// ---- Phase 24: the default row ----
+//
+// GET /rows carries `repositories[].default`, the DefaultRowView the daemon
+// serializes from default_row::describe_default: the same description the TUI
+// renders. When it is present it is the only source of the `default` label.
+
+const DEFAULT_TAG = '<span class="role">default</span>';
+
+function defaultView(overrides = {}) {
+  return {
+    state: "checkout",
+    checkout_key: 5,
+    branch: "main",
+    path: REPO_PATH,
+    reason: null,
+    ...overrides,
+  };
+}
+
+// One repository with the given default and checkouts, and no folders.
+function defaultBody(view, checkouts) {
+  return rowsBody({
+    repositories: [repositoryRow({ default: view, checkouts })],
+    standalone: [],
+  });
+}
+
+// The rendered wrapper of one checkout row, found by its remove control.
+function rowChunk(html, key) {
+  const chunk = html.split('<div class="rowwrap').slice(1)
+    .find((part) => part.includes(`data-kind="checkout" data-key="${key}"`));
+  assert.ok(chunk, `no rendered row for checkout ${key}`);
+  return chunk;
+}
+
+// What a row says it is: from its role span to its remove control.
+function tagOf(chunk) {
+  const start = chunk.indexOf('<span class="role">');
+  assert.ok(start >= 0, `no role tag in ${chunk}`);
+  const end = chunk.indexOf('<button type="button" class="rm"', start);
+  return chunk.slice(start, end < 0 ? chunk.length : end);
+}
+
+function occurrences(text, needle) {
+  return text.split(needle).length - 1;
+}
+
+test("default_row_checkout_is_labelled_default", () => {
+  const html = renderList(defaultBody(defaultView(), [
+    mainCheckout({ role: "primary_default", session_id: null }),
+    worktreeCheckout({ session_id: null }),
+  ]));
+
+  assert.ok(rowChunk(html, 5).includes(DEFAULT_TAG), rowChunk(html, 5));
+  assert.ok(rowChunk(html, 7).includes('<span class="role">worktree</span>'));
+  assert.equal(occurrences(html, DEFAULT_TAG), 1);
+});
+
+test("default_row_main_checkout_off_default_is_labelled_main", () => {
+  const html = renderList(defaultBody(
+    defaultView({ state: "not_created", checkout_key: null, path: null }),
+    [mainCheckout({ role: "main", branch: "feature", session_id: null }), worktreeCheckout({ session_id: null })],
+  ));
+
+  const row = rowChunk(html, 5);
+  assert.ok(row.includes('<span class="role">main</span>'), row);
+  assert.ok(!row.includes(DEFAULT_TAG), row);
+});
+
+test("default_row_unresolved_with_a_retained_checkout_has_one_default_label", () => {
+  const reason = "no default branch: run git remote set-head origin -a";
+  const html = renderList(defaultBody(
+    defaultView({ state: "unresolved", branch: null, reason }),
+    [mainCheckout({ role: "primary_default", session_id: null })],
+  ));
+
+  assert.equal(occurrences(html, DEFAULT_TAG), 1, html);
+  assert.ok(rowChunk(html, 5).includes(DEFAULT_TAG));
+  // No pending line: the one checkout is the only row in the block.
+  assert.equal(wrappers(html).length, 1, html);
+  assert.ok(!html.includes("not created"));
+});
+
+test("default_row_live_card_default_tag_carries_the_description_branch", () => {
+  const { card, emitted } = cards([sessionInfo(2, "repo", { branch: "feature" })]);
+  const html = renderList(defaultBody(defaultView(), [
+    mainCheckout({ role: "primary_default", branch: "feature", session_id: 2 }),
+  ]), { card });
+
+  const row = rowChunk(html, 5);
+  assert.equal(emitted.length, 1, "the live checkout renders as the page's card");
+  assert.ok(row.includes(emitted[0]), row);
+  const tag = tagOf(row);
+  assert.ok(tag.startsWith(DEFAULT_TAG), tag);
+  assert.ok(tag.includes("main"), tag);
+  assert.ok(!tag.includes("feature"), tag);
+  // The session's own branch is the card's, and only the card's.
+  assert.equal(occurrences(row, "feature"), occurrences(emitted[0], "feature"));
+});
+
+test("default_row_unresolved_retained_row_shows_its_reason_and_no_saved_branch", () => {
+  const reason = "no default branch: run git remote set-head origin -a";
+  const html = renderList(defaultBody(
+    defaultView({ state: "unresolved", branch: null, reason }),
+    [mainCheckout({ role: "primary_default", branch: "main", session_id: null })],
+  ));
+
+  const row = rowChunk(html, 5);
+  assert.ok(row.includes(BaudeRemoval.escapeHtml(reason)), row);
+  assert.ok(tagOf(row).includes(DEFAULT_TAG));
+  // Neither the tag nor the plain line presents the saved branch.
+  assert.ok(!row.includes("⎇ main"), row);
+  assert.ok(!row.includes("main"), row);
+});
+
+test("default_row_held_retained_row_shows_the_resolved_branch_and_reason", () => {
+  const reason = "/x is locked; unlock it with git worktree unlock to use it as the default";
+  const html = renderList(defaultBody(
+    defaultView({ state: "held", branch: "release", reason }),
+    [mainCheckout({ role: "primary_default", branch: "main", session_id: null })],
+  ));
+
+  const row = rowChunk(html, 5);
+  const tag = tagOf(row);
+  assert.ok(tag.startsWith(DEFAULT_TAG), tag);
+  assert.ok(tag.includes("release"), tag);
+  assert.ok(row.includes(BaudeRemoval.escapeHtml(reason)), row);
+  assert.ok(row.includes("⎇ release"), row);
+  assert.ok(!row.includes("main"), row);
+  assert.equal(occurrences(html, DEFAULT_TAG), 1);
 });
