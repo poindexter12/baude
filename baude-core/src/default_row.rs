@@ -1057,7 +1057,7 @@ mod tests {
     use crate::git::DefaultBranchSource;
     use crate::repository::{
         CheckoutHealth, CheckoutLifecycle, PersistedPath, RepositoryHealth, RetainedSessionState,
-        SavedRepository,
+        SavedRepository, UnavailableCause,
     };
     use crate::testing::{self, git_in, CommittedRepo, DefaultRowRepo};
 
@@ -3046,5 +3046,368 @@ mod tests {
             outcome.notices
         );
         assert_saveable(&d.state);
+    }
+
+    // ---- Plan 24-02, Task 2: every demotion shape, and no Git mutation ----
+
+    #[test]
+    fn demote_detached_default_worktree_is_a_detached_managed_row() {
+        let f = Fixture::new("demote-detached");
+        let mut d = linked_default(&f, true);
+        let lifecycle = row(&d.state, d.default).lifecycle().clone();
+        git_in(&d.worktree, &["switch", "-q", "--detach"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the default worktree detached");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "main".into()
+            }
+        );
+        let demoted = row(&d.state, d.default);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert!(demoted.managed_by_baude);
+        assert_eq!(demoted.observed_branch, None);
+        assert_eq!(demoted.session.branch, None);
+        assert_eq!(demoted.health(), &CheckoutHealth::Available);
+        assert_eq!(demoted.lifecycle(), &lifecycle);
+        assert_eq!(outcome.reobserved, vec![(d.default, None)]);
+        let [notice] = outcome.notices.as_slice() else {
+            panic!("exactly one notice: {:?}", outcome.notices);
+        };
+        assert_eq!(notice.checkout, d.default);
+        assert_eq!(notice.branch, None);
+        assert_eq!(notice.default_branch, "main");
+        let message = notice.message("repo");
+        assert!(message.contains("is now detached"), "{message}");
+        assert_notice_wording(&message);
+        assert_saveable(&d.state);
+    }
+
+    #[test]
+    fn demote_user_owned_default_worktree_gives_no_notice() {
+        let f = Fixture::new("demote-user-owned");
+        let mut d = linked_default(&f, false);
+        git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the user's default worktree switched");
+        let demoted = row(&d.state, d.default);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert!(
+            !demoted.managed_by_baude,
+            "a demotion never makes the user's worktree baude's to delete"
+        );
+        assert_eq!(demoted.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(demoted.health(), &CheckoutHealth::Available);
+        assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+        assert_saveable(&d.state);
+    }
+
+    #[test]
+    fn demote_main_switch_gives_no_notice() {
+        let f = Fixture::new("demote-main-quiet");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, repository) = saved_state(&repo);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &repo.clone,
+            Some("main"),
+        );
+        let mut apply = |state: &mut RepositoryState| {
+            let facts = gather(state, repository);
+            let outcome = apply_default_transition(state, repository, &facts).expect("apply");
+            assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+            outcome
+        };
+        apply(&mut state);
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let outcome = apply(&mut state);
+        assert_eq!(row(&state, primary).role, CheckoutRole::Main);
+        assert_eq!(outcome.changes.len(), 1, "{:?}", outcome.changes);
+        git_in(&repo.clone, &["switch", "-q", "main"]);
+        let outcome = apply(&mut state);
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
+        assert_saveable(&state);
+    }
+
+    /// A runtime record shaped like the one a live baude writes.
+    fn live_runtime() -> crate::repository::OwnedRuntime {
+        crate::repository::OwnedRuntime {
+            generation: crate::repository::RuntimeGeneration::initial(),
+            agent: crate::repository::ProcessIdentity {
+                pid: 41,
+                start_time: 42,
+                process_group: 41,
+                session: 41,
+            },
+            shell: crate::repository::ShellOwnership::Closed,
+        }
+    }
+
+    fn set_running(state: &mut RepositoryState, key: CheckoutKey) {
+        let runtime = live_runtime();
+        let checkout = state
+            .checkouts
+            .iter_mut()
+            .find(|checkout| checkout.key == key)
+            .expect("checkout row");
+        checkout.set_lifecycle(CheckoutLifecycle::Running(runtime.generation));
+        checkout.set_owned_runtime(Some(runtime));
+        assert_saveable(state);
+    }
+
+    #[test]
+    fn demote_running_default_keeps_its_runtime() {
+        // The demoted linked row.
+        let f = Fixture::new("demote-running");
+        let mut d = linked_default(&f, true);
+        set_running(&mut d.state, d.default);
+        let lifecycle = row(&d.state, d.default).lifecycle().clone();
+        let runtime = row(&d.state, d.default).owned_runtime().cloned();
+        git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+        let facts = gather(&d.state, d.repository);
+        apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("a running row is demoted");
+        let demoted = row(&d.state, d.default);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert_eq!(demoted.lifecycle(), &lifecycle);
+        assert_eq!(demoted.owned_runtime().cloned(), runtime);
+        assert_saveable(&d.state);
+
+        // The promoted main-path row: the main checkout returns to main.
+        set_running(&mut d.state, d.main);
+        let lifecycle = row(&d.state, d.main).lifecycle().clone();
+        let runtime = row(&d.state, d.main).owned_runtime().cloned();
+        git_in(&d.repo.clone, &["switch", "-q", "main"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("a running row is promoted");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(d.main));
+        let promoted = row(&d.state, d.main);
+        assert_eq!(promoted.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(promoted.lifecycle(), &lifecycle);
+        assert_eq!(promoted.owned_runtime().cloned(), runtime);
+        assert_saveable(&d.state);
+    }
+
+    fn protect(state: &mut RepositoryState, key: CheckoutKey, cause: UnavailableCause) {
+        state
+            .checkouts
+            .iter_mut()
+            .find(|checkout| checkout.key == key)
+            .expect("checkout row")
+            .set_lifecycle(CheckoutLifecycle::Protected(cause));
+        assert_saveable(state);
+    }
+
+    #[test]
+    fn demote_keeps_protection_until_a_verified_reconcile() {
+        let causes = [
+            (UnavailableCause::IdentityChanged, true),
+            (
+                UnavailableCause::BranchChanged {
+                    expected: Some("refs/heads/main".into()),
+                    observed: Some("refs/heads/other".into()),
+                },
+                true,
+            ),
+            (UnavailableCause::Missing, false),
+        ];
+        for (index, (cause, lifts)) in causes.into_iter().enumerate() {
+            let f = Fixture::new(&format!("demote-protected-{index}"));
+            let mut d = linked_default(&f, true);
+            protect(&mut d.state, d.default, cause.clone());
+            git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+            let facts = gather(&d.state, d.repository);
+            apply_default_transition(&mut d.state, d.repository, &facts)
+                .expect("a protected row is demoted");
+            let demoted = row(&d.state, d.default);
+            assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+            assert_eq!(
+                demoted.lifecycle(),
+                &CheckoutLifecycle::Protected(cause.clone()),
+                "the transition lifts nothing: {cause:?}"
+            );
+            assert_saveable(&d.state);
+
+            let result = reconcile(&d.state, d.default);
+            assert_eq!(result, Ok(()), "the real worktree verifies on {cause:?}");
+            crate::lifecycle::record_checkout_reconciliation(&mut d.state, d.default, &result)
+                .expect("record the verified reconcile");
+            let expected = if lifts {
+                CheckoutLifecycle::Inactive
+            } else {
+                CheckoutLifecycle::Protected(cause.clone())
+            };
+            assert_eq!(row(&d.state, d.default).lifecycle(), &expected, "{cause:?}");
+            assert_saveable(&d.state);
+        }
+    }
+
+    #[test]
+    fn demote_never_lifts_identity_on_inventory_alone() {
+        for default_moved in [false, true] {
+            let f = Fixture::new(&format!("demote-replaced-{default_moved}"));
+            let mut d = linked_default(&f, true);
+            protect(&mut d.state, d.default, UnavailableCause::IdentityChanged);
+            // Another repository now sits at the default worktree's path.
+            std::fs::remove_dir_all(&d.worktree).expect("remove the default worktree folder");
+            std::fs::create_dir_all(&d.worktree).expect("recreate the folder");
+            git_in(&d.worktree, &["init", "-q", "-b", "main"]);
+            testing::set_git_identity(&d.worktree, "Test", "test@example.com");
+            std::fs::write(d.worktree.join("unrelated"), b"unrelated\n").unwrap();
+            git_in(&d.worktree, &["add", "unrelated"]);
+            git_in(&d.worktree, &["commit", "-q", "-m", "unrelated"]);
+            if default_moved {
+                move_remote_default_to_release(&d.repo);
+            }
+            let facts = gather(&d.state, d.repository);
+            let listed = facts
+                .snapshot
+                .worktrees
+                .iter()
+                .find(|record| record.path == d.worktree)
+                .expect("Git's inventory still lists the path");
+            assert_eq!(listed.branch.as_deref(), Some("refs/heads/main"));
+            apply_default_transition(&mut d.state, d.repository, &facts)
+                .expect("the transition applies");
+            let after = row(&d.state, d.default);
+            assert_eq!(
+                after.role,
+                if default_moved {
+                    CheckoutRole::ManagedBranch
+                } else {
+                    CheckoutRole::PrimaryDefault
+                }
+            );
+            assert_eq!(
+                after.lifecycle(),
+                &CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged),
+                "an inventory record never lifts IdentityChanged"
+            );
+            let result = reconcile(&d.state, d.default);
+            assert!(
+                matches!(
+                    result,
+                    Err(ReconciliationUnavailable::IdentityChanged { .. })
+                ),
+                "{result:?}"
+            );
+            let cause =
+                crate::lifecycle::record_checkout_reconciliation(&mut d.state, d.default, &result)
+                    .expect("record the refused reconcile");
+            assert_eq!(cause, Some(UnavailableCause::IdentityChanged));
+            assert_eq!(
+                row(&d.state, d.default).lifecycle(),
+                &CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged)
+            );
+            assert_saveable(&d.state);
+        }
+    }
+
+    /// Every Git fact a transition could disturb: each ref and its object,
+    /// the worktree inventory, and `HEAD` in every listed worktree.
+    fn git_facts(repo: &Path) -> (String, String, Vec<(String, String)>) {
+        let porcelain = testing::worktree_porcelain(repo);
+        let heads = porcelain
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(|path| {
+                (
+                    path.to_owned(),
+                    git_in(Path::new(path), &["rev-parse", "HEAD"]),
+                )
+            })
+            .collect();
+        (testing::branch_heads(repo), porcelain, heads)
+    }
+
+    #[test]
+    fn invariant_no_transition_moves_any_branch_or_head() {
+        let f = Fixture::new("invariant");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, repository) = saved_state(&repo);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        // Each step's Git command has already run; the facts read before the
+        // apply must equal the facts read after it.
+        let mut step = |state: &mut RepositoryState, label: &str| {
+            let before = git_facts(&repo.clone);
+            let facts = gather(state, repository);
+            let outcome = apply_default_transition(state, repository, &facts)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(git_facts(&repo.clone), before, "{label} touched Git");
+            assert_saveable(state);
+            outcome
+        };
+        let outcome = step(&mut state, "initial");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
+
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let outcome = step(&mut state, "main switch");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "main".into()
+            }
+        );
+
+        let linked = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("repository-1/primary-7"),
+            &[],
+            Some("main"),
+        );
+        let outcome = step(&mut state, "adoption");
+        let adopted = outcome.adopted.expect("the linked worktree is adopted");
+
+        git_in(&linked, &["switch", "-q", "-c", "other"]);
+        let outcome = step(&mut state, "linked default switch");
+        assert_eq!(row(&state, adopted).role, CheckoutRole::ManagedBranch);
+        assert!(matches!(outcome.default_row, DefaultRow::NotCreated { .. }));
+
+        git_in(&linked, &["switch", "-q", "main"]);
+        let outcome = step(&mut state, "linked back on main");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(adopted));
+
+        git_in(&linked, &["switch", "-q", "--detach"]);
+        step(&mut state, "detach");
+        assert_eq!(row(&state, adopted).role, CheckoutRole::ManagedBranch);
+        assert_eq!(row(&state, adopted).observed_branch, None);
+
+        let base = crate::git::worktrees_base();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let foreign = add_worktree(
+            &repo.clone,
+            &base.join("other").join("default"),
+            &[],
+            Some("main"),
+        );
+        let outcome = step(&mut state, "held elsewhere");
+        assert!(
+            matches!(
+                held(&outcome).1,
+                HeldReason::OtherWorkspace(held) if held.path == foreign
+            ),
+            "{:?}",
+            outcome.default_row
+        );
+
+        git_in(&foreign, &["switch", "-q", "--detach"]);
+        git_in(&repo.clone, &["switch", "-q", "main"]);
+        let outcome = step(&mut state, "switch back");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
+        assert_eq!(row(&state, primary).role, CheckoutRole::PrimaryDefault);
     }
 }
