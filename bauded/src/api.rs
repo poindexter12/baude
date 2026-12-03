@@ -493,7 +493,14 @@ fn run_refresh_default(
         Err(_) => return refresh_refusal(key, &RefreshFailure::Unreadable),
     };
     match git::apply_default_branch_proposal(&fresh, &proposal) {
-        Ok(default) => Json(RefreshDefaultResponse::new(&default)).into_response(),
+        Ok(default) => {
+            // The refs just recorded may move the default row. The next
+            // default-row pass gathers offline over them, the refs the TUI's
+            // post-refresh transition reads, so both converge (review 24-03
+            // cycle 2 HIGH); this response stays the remote's answer.
+            lock(state).forget_default_row(target.repository);
+            Json(RefreshDefaultResponse::new(&default)).into_response()
+        }
         Err(error) => refresh_refusal(key, &RefreshFailure::Resolve(error)),
     }
 }
@@ -6100,8 +6107,9 @@ mod tests {
 
     /// The field names the `GET /rows` wire contract pins for a repository
     /// parent entry, sorted.
-    const ROWS_REPOSITORY_FIELDS: [&str; 5] = [
+    const ROWS_REPOSITORY_FIELDS: [&str; 6] = [
         "checkouts",
+        "default",
         "display_name",
         "health",
         "path",
@@ -10471,7 +10479,8 @@ mod tests {
         async fn default_row_rows_follow_a_main_checkout_switch() {
             let fixture = default_row_fixture("default-follow");
             let clone = fixture.clone_path();
-            let (id, key, _) = admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let (id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
             // The admission transition is Task 2's; one pass establishes it here.
             poll(&fixture.shared);
 

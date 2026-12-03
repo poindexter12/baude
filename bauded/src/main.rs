@@ -249,6 +249,9 @@ async fn main() -> Result<()> {
                     m.poll();
                     m.list()
                 };
+                // Phase 24: the default-row pass runs its Git work with the
+                // manager lock released, so no request waits on Git.
+                manager::poll_default_rows(&state);
                 let pending = notifier.tick(&infos);
                 if !pending.is_empty() {
                     // Snapshot under the lock; the network sends run outside.
