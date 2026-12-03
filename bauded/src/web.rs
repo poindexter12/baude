@@ -180,13 +180,13 @@ mod tests {
             "/sw.js served as {content_type:?}"
         );
         // A new cache name is what makes an installed page drop the shell it
-        // cached before the removal scripts existed.
+        // cached before the default row labels and toast existed.
         assert!(
-            worker.contains("\"baude-v8\""),
-            "cache name is not baude-v8"
+            worker.contains("\"baude-v9\""),
+            "cache name is not baude-v9"
         );
         assert!(
-            !worker.contains("baude-v7"),
+            !worker.contains("baude-v8"),
             "the old cache name is still served"
         );
 
