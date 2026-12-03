@@ -292,6 +292,11 @@ pub enum SelId {
 #[cfg(test)]
 type CreatedDefaultHook = Box<dyn FnOnce(&Path)>;
 
+/// The review 24 iteration 2 IN-01 test seam run on the state right before
+/// a failed restore write reverts what restore staged.
+#[cfg(test)]
+type RestoreRevertHook = Box<dyn FnOnce(&mut RepositoryState)>;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SidebarRefusal {
     RepositoryClose,
@@ -1079,6 +1084,12 @@ pub struct App {
     /// `git switch` after the facts were read (review 24 WR-04 seam).
     #[cfg(test)]
     after_default_facts_hook_for_test: Option<Box<dyn FnOnce()>>,
+    /// Runs once on the state, right before a failed restore write reverts
+    /// what restore staged, so a test can change a staged row in between
+    /// the way a runtime attaching to it would (review 24 iteration 2 IN-01
+    /// seam).
+    #[cfg(test)]
+    before_restore_revert_hook_for_test: Option<RestoreRevertHook>,
     #[cfg(test)]
     spawn_error_for_test: Option<String>,
     #[cfg(test)]
@@ -1393,6 +1404,8 @@ impl App {
             created_default_hook_for_test: None,
             #[cfg(test)]
             after_default_facts_hook_for_test: None,
+            #[cfg(test)]
+            before_restore_revert_hook_for_test: None,
             #[cfg(test)]
             spawn_error_for_test: None,
             #[cfg(test)]
@@ -2109,6 +2122,10 @@ impl App {
                         // revert the default-row fields it staged, so no
                         // cache entry or role names a default that is not
                         // on disk (review 24-04 cycle 3 HIGH).
+                        #[cfg(test)]
+                        if let Some(hook) = self.before_restore_revert_hook_for_test.take() {
+                            hook(&mut self.repository_state);
+                        }
                         self.revert_deferred_defaults();
                         self.restore_total = 0;
                         self.restore_released = 0;
@@ -10177,28 +10194,40 @@ impl App {
     /// Restore Phase A's write failed for good: drop the memo and revert, in
     /// reverse order, the default-row fields it staged, the protection lifts
     /// its verified re-checks recorded, and the rows it adopted, so memory
-    /// matches the file again (review 24 WR-06). A lifecycle something else
-    /// changed since the lift is left to the existing failure path.
+    /// matches the file again (review 24 WR-06).
+    ///
+    /// Each row is reverted whole or not at all (review 24 iteration 2
+    /// IN-01). A row whose lifecycle, active intent or health something else
+    /// changed since the re-check keeps everything the transition gave it,
+    /// role and branch included, because putting the role and branch back
+    /// over the newer lifecycle would pair the old default with a lifted
+    /// protection, a row that never existed. Persistence is then marked
+    /// dirty, so the next save writes that row as a deliberate decision.
     fn revert_deferred_defaults(&mut self) {
         let deferred = std::mem::take(&mut self.deferred_default_publications);
         for memo in deferred.into_iter().rev() {
             for staged in memo.staged.into_iter().rev() {
-                if let Some(row) = self
-                    .repository_state
-                    .checkouts
-                    .iter_mut()
-                    .find(|row| row.key == staged.key)
-                {
-                    row.role = staged.role;
-                    row.observed_branch = staged.observed_branch;
-                    row.session.branch = staged.session_branch.clone();
-                }
-                default_row::revert_reverified_lifecycle(
+                let reverted = default_row::revert_reverified_lifecycle(
                     &mut self.repository_state,
                     staged.key,
                     &staged.before,
                     &staged.after,
                 );
+                let Some(row) = self
+                    .repository_state
+                    .checkouts
+                    .iter_mut()
+                    .find(|row| row.key == staged.key)
+                else {
+                    continue;
+                };
+                if !reverted {
+                    self.persistence_dirty = true;
+                    continue;
+                }
+                row.role = staged.role;
+                row.observed_branch = staged.observed_branch;
+                row.session.branch = staged.session_branch.clone();
                 if let Some(id) = self.runtime_checkouts.get(&staged.key).copied() {
                     if let Some(session) = self.session_mut(id) {
                         session.branch = staged.session_branch;
@@ -24193,6 +24222,71 @@ mod tests {
         assert_eq!(in_memory.lifecycle(), on_disk.lifecycle());
         assert_eq!(in_memory.health(), on_disk.health());
         assert_eq!(in_memory.active_intent(), on_disk.active_intent());
+    }
+
+    /// Review 24 iteration 2 IN-01: when the lifted row changed again before
+    /// the failed write's revert, here because a runtime became active on
+    /// it, the revert keeps the whole row as the transition left it instead
+    /// of putting the role and branch back over the newer lifecycle, and
+    /// marks persistence dirty so the next save records it deliberately.
+    /// Memory never holds the protected default's role and branch with the
+    /// protection lifted.
+    #[test]
+    fn default_row_restore_failed_write_keeps_a_row_changed_since_whole() {
+        let fx = relaunch_fixture("default-restore-lift-changed");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        first.ensure_primary(linked).expect("open the linked row");
+        close_row_session(&mut first, main);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        let common = common_dir_of(&fx.repo);
+        let row = checkout_row_by_key(&first, main).clone();
+        let result = baude_core::git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        baude_core::lifecycle::record_checkout_reconciliation(
+            &mut first.repository_state,
+            main,
+            &result,
+        )
+        .expect("record the reconcile");
+        first.save_durable().expect("save the protection");
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let on_disk = saved_row(&fx.state_root, main);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            baude_core::lifecycle::mark_checkout_active(state, main)
+                .expect("the lifted row can become active");
+        }));
+        failing.restore();
+        let in_memory = checkout_row_by_key(&failing, main).clone();
+        let dirty = failing.persistence_dirty;
+        kill_all_and_reap(&mut failing);
+
+        assert_eq!(on_disk.role, CheckoutRole::PrimaryDefault, "{on_disk:?}");
+        assert!(on_disk.lifecycle().is_protected(), "{on_disk:?}");
+        assert_eq!(in_memory.lifecycle(), &CheckoutLifecycle::Active);
+        assert_eq!(
+            in_memory.role,
+            CheckoutRole::Main,
+            "the transition's role is kept with the newer lifecycle"
+        );
+        assert_eq!(
+            in_memory.observed_branch.as_deref(),
+            Some("refs/heads/topic")
+        );
+        assert!(dirty, "the next save records the kept row");
     }
 
     /// Review 24-04 cycle 2 HIGH: restore's transitions are published only
