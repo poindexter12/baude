@@ -183,10 +183,35 @@ fn route_plain_admission(
 pub const EVENTS_CAPACITY: usize = 64;
 
 /// A daemon-wide event, published to every `GET /events` subscriber.
+///
+/// SSE drops the oldest events for a subscriber that falls more than
+/// [`EVENTS_CAPACITY`] behind, so an event is a notice, never the record:
+/// `GET /rows` is authoritative for what exists and for the default row.
 #[derive(Clone, Debug)]
 pub enum DaemonEvent {
     /// One committed `POST /removals`, carrying the report that call returned.
     RowsRemoved(RemovalReport),
+    /// PIN-03: a baude-made default worktree was switched away and is now an
+    /// ordinary managed branch row. Published only after the one save that
+    /// committed that demotion wrote, or failed after replacement, never for
+    /// a refused or rolled-back transition, and never for a main-checkout
+    /// switch or the user's own worktree.
+    DefaultRowMoved(DefaultRowMovedEvent),
+}
+
+/// The data of a `default_row_moved` event.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DefaultRowMovedEvent {
+    pub repository_key: u64,
+    /// The demoted row, now `managed_branch`.
+    pub checkout_key: u64,
+    /// The short branch the worktree is now on, `null` when detached.
+    pub branch: Option<String>,
+    /// The resolved default branch, short.
+    pub default_branch: String,
+    /// `DefaultNotice::message` for the repository's display name, the one
+    /// wording the TUI and the PWA show too. It never carries Git stderr.
+    pub message: String,
 }
 
 impl DaemonEvent {
@@ -194,6 +219,7 @@ impl DaemonEvent {
     pub fn name(&self) -> &'static str {
         match self {
             DaemonEvent::RowsRemoved(_) => "rows_removed",
+            DaemonEvent::DefaultRowMoved(_) => "default_row_moved",
         }
     }
 
@@ -201,6 +227,7 @@ impl DaemonEvent {
     pub fn data(&self) -> serde_json::Result<String> {
         match self {
             DaemonEvent::RowsRemoved(report) => serde_json::to_string(report),
+            DaemonEvent::DefaultRowMoved(moved) => serde_json::to_string(moved),
         }
     }
 }
@@ -5759,13 +5786,27 @@ impl Manager {
 
     /// The one place a cache entry and its notices become visible. Called
     /// only by [`Self::commit_default_facts`], after its save rule allowed it.
+    /// Each notice becomes one `default_row_moved` event, worded by
+    /// `DefaultNotice::message` for the name `GET /rows` gives the
+    /// repository. The caller holds the manager lock, so no reader sees the
+    /// entry before the event is queued, as with `rows_removed`.
     fn publish_default(
         &mut self,
         repository: RepositoryKey,
         entry: DefaultCacheEntry,
-        _notices: &[DefaultNotice],
+        notices: &[DefaultNotice],
     ) {
         self.default_rows.insert(repository, entry);
+        let name = self.repository_display_name(repository);
+        for notice in notices {
+            self.publish(DaemonEvent::DefaultRowMoved(DefaultRowMovedEvent {
+                repository_key: notice.repository.get(),
+                checkout_key: notice.checkout.get(),
+                branch: notice.branch.clone(),
+                default_branch: notice.default_branch.clone(),
+                message: notice.message(&name),
+            }));
+        }
     }
 }
 
