@@ -2112,4 +2112,494 @@ mod tests {
         );
         assert_eq!(state, before);
     }
+
+    // ---- Task 3: one description for every surface ----
+
+    #[test]
+    fn parity_tui_and_daemon_state_shapes_describe_the_same_default() {
+        let f = Fixture::new("parity-shapes");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let kept = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("kept"),
+            &["-b", "topic/kept"],
+            None,
+        );
+        // The TUI writes a PrimaryDefault at the main path plus sweep rows;
+        // the daemon stores one Main row.
+        let (mut tui, tui_repository) = saved_state(&repo);
+        push_row(
+            &mut tui,
+            tui_repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        push_row(
+            &mut tui,
+            tui_repository,
+            CheckoutRole::ManagedBranch,
+            false,
+            &kept,
+            Some("topic/kept"),
+        );
+        let (mut daemon, daemon_repository) = saved_state(&repo);
+        push_row(
+            &mut daemon,
+            daemon_repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+
+        for (step, switch, expected) in [
+            ("unswitched", None, DefaultState::Checkout),
+            (
+                "switched away",
+                Some(&["switch", "-q", "-c", "feature"][..]),
+                DefaultState::NotCreated,
+            ),
+            (
+                "switched back",
+                Some(&["switch", "-q", "main"][..]),
+                DefaultState::Checkout,
+            ),
+        ] {
+            if let Some(args) = switch {
+                git_in(&repo.clone, args);
+            }
+            let facts = gather(&tui, tui_repository);
+            let tui_row =
+                apply_default_transition(&mut tui, tui_repository, &facts).expect("tui apply");
+            let daemon_row = apply_default_transition(&mut daemon, daemon_repository, &facts)
+                .expect("daemon apply");
+            let tui_view = describe_default(&tui, tui_repository, Some(&tui_row.default_row))
+                .expect("tui description");
+            let daemon_view =
+                describe_default(&daemon, daemon_repository, Some(&daemon_row.default_row))
+                    .expect("daemon description");
+            assert_eq!(tui_view.state, expected, "{step}");
+            assert_eq!(tui_view.state, daemon_view.state, "{step}");
+            assert_eq!(tui_view.path, daemon_view.path, "{step}");
+            assert_eq!(tui_view.branch, daemon_view.branch, "{step}");
+            assert_eq!(tui_view.reason, daemon_view.reason, "{step}");
+            assert_saveable(&tui);
+            assert_saveable(&daemon);
+        }
+    }
+
+    /// Every Task 1 and Task 2 Git shape, with the rows each starts from.
+    fn idempotence_scenario(f: &Fixture, label: &str) -> (RepositoryState, RepositoryKey) {
+        let main_row = |state: &mut RepositoryState, repository, repo: &DefaultRowRepo| {
+            push_row(
+                state,
+                repository,
+                CheckoutRole::Main,
+                false,
+                &repo.clone,
+                Some("feature"),
+            );
+        };
+        match label {
+            "main-off" | "main-on" | "removed-primary" => {
+                let repo = testing::default_row_clone(&f.subdir("repo"));
+                let (mut state, repository) = saved_state(&repo);
+                let role = if label == "main-on" {
+                    CheckoutRole::Main
+                } else {
+                    CheckoutRole::PrimaryDefault
+                };
+                push_row(
+                    &mut state,
+                    repository,
+                    role,
+                    false,
+                    &repo.clone,
+                    Some("main"),
+                );
+                if label != "main-on" {
+                    git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+                }
+                if label == "removed-primary" {
+                    crate::suppression::suppress_primary(
+                        &config(),
+                        &f.root.join("gone-primary"),
+                        &repo.common_dir,
+                        1,
+                    )
+                    .unwrap();
+                }
+                (state, repository)
+            }
+            "held-other" => {
+                let repo = testing::default_row_clone(&f.subdir("repo"));
+                git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+                let base = crate::git::worktrees_base();
+                std::fs::create_dir_all(base.join("other")).unwrap();
+                add_worktree(
+                    &repo.clone,
+                    &base.join("other").join("default"),
+                    &[],
+                    Some("main"),
+                );
+                let (mut state, repository) = saved_state(&repo);
+                push_row(
+                    &mut state,
+                    repository,
+                    CheckoutRole::PrimaryDefault,
+                    false,
+                    &repo.clone,
+                    Some("main"),
+                );
+                (state, repository)
+            }
+            _ => {
+                let (repo, linked) = main_off_default_with_linked(f, "default");
+                let (mut state, repository) = saved_state(&repo);
+                main_row(&mut state, repository, &repo);
+                let linked_role = match label {
+                    "linked-row" | "unverified" => Some(CheckoutRole::ManagedBranch),
+                    "adopt" => None,
+                    _ => Some(CheckoutRole::PrimaryDefault),
+                };
+                if let Some(role) = linked_role {
+                    push_row(&mut state, repository, role, true, &linked, Some("main"));
+                }
+                match label {
+                    "locked-retained" => {
+                        git_in(&repo.clone, &["worktree", "lock", linked.to_str().unwrap()]);
+                    }
+                    "missing-retained" | "missing-moved" => {
+                        git_in(
+                            &repo.clone,
+                            &["worktree", "remove", linked.to_str().unwrap()],
+                        );
+                        if label == "missing-moved" {
+                            move_remote_default_to_release(&repo);
+                        }
+                    }
+                    "suppressed" => {
+                        crate::suppression::suppress(&config(), &linked, &repo.common_dir, 1)
+                            .unwrap();
+                    }
+                    "unverified" => {
+                        std::fs::remove_dir_all(&linked).unwrap();
+                        testing::committed_repo(
+                            &linked,
+                            &CommittedRepo {
+                                branch: Some("main"),
+                                file: "impostor",
+                                contents: b"impostor\n",
+                                name: "Test",
+                                email: "test@example.com",
+                                message: "impostor",
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+                (state, repository)
+            }
+        }
+    }
+
+    #[test]
+    fn parity_transition_is_idempotent_and_interruption_safe() {
+        for label in [
+            "main-on",
+            "main-off",
+            "removed-primary",
+            "held-other",
+            "linked-row",
+            "adopt",
+            "locked-retained",
+            "missing-retained",
+            "missing-moved",
+            "suppressed",
+            "unverified",
+        ] {
+            let f = Fixture::new(&format!("parity-idempotent-{label}"));
+            let (mut state, repository) = idempotence_scenario(&f, label);
+            // What a crash between apply and save leaves on disk.
+            let saved_before = state.clone();
+            let facts = gather(&state, repository);
+            let first = apply_default_transition(&mut state, repository, &facts)
+                .unwrap_or_else(|error| panic!("{label}: first apply: {error}"));
+            let after_first = state.clone();
+
+            let second = apply_default_transition(&mut state, repository, &facts)
+                .unwrap_or_else(|error| panic!("{label}: second apply: {error}"));
+            assert!(second.changes.is_empty(), "{label}: {:?}", second.changes);
+            assert_eq!(second.adopted, None, "{label}");
+            assert!(
+                second.reobserved.is_empty(),
+                "{label}: {:?}",
+                second.reobserved
+            );
+            assert_eq!(second.default_row, first.default_row, "{label}");
+            assert_eq!(state, after_first, "{label}");
+
+            // The crash case: the next run starts from the saved state and
+            // recomputes the same result from fresh facts over the same Git.
+            let mut recovered = saved_before;
+            let fresh = gather(&recovered, repository);
+            let replay = apply_default_transition(&mut recovered, repository, &fresh)
+                .unwrap_or_else(|error| panic!("{label}: replay: {error}"));
+            assert_eq!(replay.default_row, first.default_row, "{label}");
+            assert_eq!(recovered, after_first, "{label}");
+        }
+    }
+
+    /// A state over fixed paths for the pure description tests: no Git runs.
+    fn described_state() -> (RepositoryState, RepositoryKey, DefaultRowRepo) {
+        let repo = DefaultRowRepo {
+            root: PathBuf::from("/fixture"),
+            origin: PathBuf::from("/fixture/origin"),
+            clone: PathBuf::from("/fixture/repo"),
+            common_dir: PathBuf::from("/fixture/repo/.git"),
+        };
+        let (state, repository) = saved_state(&repo);
+        (state, repository, repo)
+    }
+
+    #[test]
+    fn parity_describe_default_from_roles_before_first_transition() {
+        let (mut state, repository, repo) = described_state();
+        let main = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        assert_eq!(
+            describe_default(&state, repository, None),
+            None,
+            "a Main row is never the default"
+        );
+        state.checkouts.retain(|checkout| checkout.key != main);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        assert_eq!(
+            describe_default(&state, repository, None),
+            Some(DefaultDescription {
+                state: DefaultState::Checkout,
+                checkout: Some(primary),
+                path: Some(repo.clone.clone()),
+                branch: Some("main".into()),
+                reason: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parity_describe_default_names_each_state() {
+        let (mut state, repository, repo) = described_state();
+        let linked = repo.root.join("linked");
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &linked,
+            Some("main"),
+        );
+        let detached = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::ManagedBranch,
+            false,
+            &repo.root.join("detached"),
+            None,
+        );
+        let held_reason = HeldReason::RemovedFromBaude {
+            path: linked.clone(),
+        };
+
+        assert_eq!(
+            describe_default(
+                &state,
+                repository,
+                Some(&DefaultRow::NotCreated {
+                    branch: "main".into()
+                })
+            ),
+            Some(DefaultDescription {
+                state: DefaultState::NotCreated,
+                checkout: None,
+                path: None,
+                branch: Some("main".into()),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            describe_default(
+                &state,
+                repository,
+                Some(&DefaultRow::Held {
+                    branch: "main".into(),
+                    reason: held_reason.clone(),
+                    retained: None,
+                })
+            ),
+            Some(DefaultDescription {
+                state: DefaultState::Held,
+                checkout: None,
+                path: None,
+                branch: Some("main".into()),
+                reason: Some(held_reason.to_string()),
+            })
+        );
+        let unusable = HeldReason::Unusable {
+            path: linked.clone(),
+            locked: true,
+        };
+        assert_eq!(
+            describe_default(
+                &state,
+                repository,
+                Some(&DefaultRow::Held {
+                    branch: "main".into(),
+                    reason: unusable.clone(),
+                    retained: Some(primary),
+                })
+            ),
+            Some(DefaultDescription {
+                state: DefaultState::Held,
+                checkout: Some(primary),
+                path: Some(linked.clone()),
+                branch: Some("main".into()),
+                reason: Some(unusable.to_string()),
+            })
+        );
+        assert_eq!(
+            describe_default(&state, repository, Some(&DefaultRow::Removed)),
+            Some(DefaultDescription {
+                state: DefaultState::Removed,
+                checkout: None,
+                path: None,
+                branch: None,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            describe_default(&state, repository, Some(&DefaultRow::Checkout(primary))),
+            Some(DefaultDescription {
+                state: DefaultState::Checkout,
+                checkout: Some(primary),
+                path: Some(linked.clone()),
+                branch: Some("main".into()),
+                reason: None,
+            })
+        );
+        let detached_view =
+            describe_default(&state, repository, Some(&DefaultRow::Checkout(detached)))
+                .expect("a description");
+        assert_eq!(
+            detached_view.branch, None,
+            "a detached checkout has no branch"
+        );
+
+        // Unresolved with no PrimaryDefault row names a reason only.
+        state.checkouts.retain(|checkout| checkout.key != primary);
+        assert_eq!(
+            describe_default(
+                &state,
+                repository,
+                Some(&DefaultRow::Unresolved {
+                    reason: "no default".into()
+                })
+            ),
+            Some(DefaultDescription {
+                state: DefaultState::Unresolved,
+                checkout: None,
+                path: None,
+                branch: None,
+                reason: Some("no default".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn parity_unresolved_names_the_retained_default_checkout() {
+        let (mut state, repository, repo) = described_state();
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        let description = describe_default(
+            &state,
+            repository,
+            Some(&DefaultRow::Unresolved {
+                reason: "no default branch found".into(),
+            }),
+        )
+        .expect("a description");
+        assert_eq!(description.state, DefaultState::Unresolved);
+        assert_eq!(description.checkout, Some(primary));
+        assert_eq!(description.path, Some(repo.clone.clone()));
+        assert_eq!(description.branch, None, "no branch is guessed");
+        assert_eq!(
+            description.reason.as_deref(),
+            Some("no default branch found")
+        );
+        // The shared render rule: a pending line only when no checkout is
+        // named, so the one default label is this checkout's.
+        let pending_line = description.checkout.is_none()
+            && matches!(
+                description.state,
+                DefaultState::NotCreated | DefaultState::Held | DefaultState::Unresolved
+            );
+        assert!(!pending_line);
+    }
+
+    #[test]
+    fn parity_retained_unusable_default_carries_the_resolved_branch_not_the_saved_one() {
+        let (mut state, repository, repo) = described_state();
+        let linked = repo.root.join("linked");
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &linked,
+            Some("main"),
+        );
+        let reason = HeldReason::Unusable {
+            path: linked.clone(),
+            locked: true,
+        };
+        let description = describe_default(
+            &state,
+            repository,
+            Some(&DefaultRow::Held {
+                branch: "release".into(),
+                reason: reason.clone(),
+                retained: Some(primary),
+            }),
+        )
+        .expect("a description");
+        assert_eq!(description.checkout, Some(primary));
+        assert_eq!(description.path, Some(linked));
+        assert_eq!(description.branch.as_deref(), Some("release"));
+        assert_eq!(description.reason, Some(reason.to_string()));
+        assert_ne!(
+            description.branch.as_deref(),
+            row(&state, primary).session.branch.as_deref(),
+            "the retained row's saved branch never appears as the default branch"
+        );
+    }
 }
