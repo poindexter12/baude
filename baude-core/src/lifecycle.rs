@@ -501,6 +501,7 @@ pub fn mark_checkout_active(
 pub enum BranchBinding {
     Follows,
     Pinned,
+    Transitions,
 }
 
 pub fn branch_binding(checkout: &SavedCheckout) -> BranchBinding {
@@ -4015,20 +4016,80 @@ mod tests {
         .map(|_| ())
     }
 
-    /// SQ-5, the reported shape: the user runs `git switch` in their own
-    /// primary checkout. The row re-observes the branch and stays available,
-    /// and the rest of the topology is untouched.
+    /// Gather the default-row facts for row 0's repository and apply the
+    /// shared transition, as the TUI and the daemon do before reconciling.
+    fn transition(state: &mut RepositoryState) -> crate::default_row::DefaultOutcome {
+        let repository = state.repositories[0].key;
+        let facts = crate::default_row::gather_default_facts(
+            &state.repositories[0].observed_main_worktree.to_path_buf(),
+            &state.repositories[0].observed_common_dir.to_path_buf(),
+        )
+        .expect("gather default facts");
+        crate::default_row::apply_default_transition(state, repository, &facts)
+            .expect("apply the default-row transition")
+    }
+
+    /// A real clone on `main` with a linked worktree on `feature/kept`, so
+    /// the default branch resolves from `origin/HEAD`. `drift_repo` has no
+    /// remote, so no default resolves there and a transition changes no role.
+    /// Returns (main worktree, linked worktree), both as Git reports them.
+    fn cloned_drift_repo(fixture: &LifecycleFixture) -> (PathBuf, PathBuf) {
+        let repo = crate::testing::default_row_clone(&fixture.subdir("repo"));
+        let linked = fixture.root().join("linked");
+        git_in(
+            &repo.clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/kept",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let snapshot = git::discover_repository(&repo.clone).unwrap();
+        let linked = crate::testing::inventory_path(&snapshot, &linked);
+        (snapshot.main_worktree, linked)
+    }
+
+    /// SQ-5 inverted by phase 24: the user runs `git switch` in their own
+    /// primary checkout. Reconciliation alone no longer drags the default row
+    /// along; it protects it. The default-row transition then makes it the
+    /// main row on its real branch and lifts nothing, and only the verified
+    /// reconcile after it lifts the protection.
     #[test]
-    fn unmanaged_primary_follows_a_real_git_switch_and_stays_available() {
-        use super::record_checkout_reconciliation;
+    fn unmanaged_primary_is_not_dragged_by_a_git_switch() {
+        use super::{branch_binding, record_checkout_reconciliation, BranchBinding};
+        use crate::repository::UnavailableCause;
         let fixture = LifecycleFixture::new("primary-switch");
-        let (repo, linked) = drift_repo(&fixture);
+        let (repo, linked) = cloned_drift_repo(&fixture);
         let mut state = drift_state(&repo, CheckoutRole::PrimaryDefault, false, &repo, "main");
         let checkout = state.checkouts[0].key;
+        assert_eq!(
+            branch_binding(&state.checkouts[0]),
+            BranchBinding::Transitions
+        );
+        let facts = crate::default_row::gather_default_facts(
+            &state.repositories[0].observed_main_worktree.to_path_buf(),
+            &state.repositories[0].observed_common_dir.to_path_buf(),
+        )
+        .expect("gather default facts");
+        assert_eq!(
+            facts
+                .default
+                .as_ref()
+                .map(|default| default.local_branch.as_str()),
+            Ok("main"),
+            "the real clone resolves its default"
+        );
         assert_eq!(reconcile_row(&state), Ok(()), "fixture reconciles on main");
 
         git_in(&repo, &["switch", "-q", "-c", "other"]);
         let reconciliation = reconcile_row(&state);
+        let moved = UnavailableCause::BranchChanged {
+            expected: Some("refs/heads/main".into()),
+            observed: Some("refs/heads/other".into()),
+        };
         assert_eq!(
             reconciliation,
             Err(ReconciliationUnavailable::BranchChanged {
@@ -4038,28 +4099,52 @@ mod tests {
             "real Git refuses the recorded branch; the role decides what that means"
         );
 
-        let unavailable =
-            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap();
-        assert_eq!(unavailable, None);
+        // Reconciliation alone protects and does not re-observe.
+        assert_eq!(
+            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
+            Some(moved.clone())
+        );
         let row = &state.checkouts[0];
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            row.lifecycle(),
+            &CheckoutLifecycle::Protected(moved.clone())
+        );
+        assert!(state.validate_for_save().is_ok());
+
+        // The transition re-roles and re-observes, and lifts nothing.
+        transition(&mut state);
+        let row = &state.checkouts[0];
+        assert_eq!(row.role, CheckoutRole::Main);
         assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
         assert_eq!(row.session.branch.as_deref(), Some("other"));
+        assert_eq!(
+            row.lifecycle(),
+            &CheckoutLifecycle::Protected(moved.clone()),
+            "the transition leaves the lifecycle exactly as reconciliation wrote it"
+        );
+
+        // Only the following verified reconcile lifts it.
+        let reconciliation = reconcile_row(&state);
+        assert_eq!(reconciliation, Ok(()));
+        assert_eq!(
+            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
+            None
+        );
+        let row = &state.checkouts[0];
         assert_eq!(row.lifecycle(), &CheckoutLifecycle::Inactive);
         assert_eq!(row.health(), &CheckoutHealth::Available);
         assert!(state.validate_for_save().is_ok());
-        assert_eq!(
-            reconcile_row(&state),
-            Ok(()),
-            "the re-observed row reconciles cleanly against real Git"
-        );
         let common = state.repositories[0].observed_common_dir.to_path_buf();
         assert!(
             git::reconcile_checkout(&common, &linked, Some("refs/heads/feature/kept")).is_ok(),
             "the linked worktree's topology is intact"
         );
 
-        // Detaching HEAD is the same ordinary use for a following row.
+        // Detaching HEAD: transition first, then the main row follows.
         git_in(&repo, &["switch", "-q", "--detach"]);
+        transition(&mut state);
+        assert_eq!(state.checkouts[0].role, CheckoutRole::Main);
         let reconciliation = reconcile_row(&state);
         assert_eq!(reconciliation, Err(ReconciliationUnavailable::Detached));
         assert_eq!(
@@ -4070,18 +4155,126 @@ mod tests {
         assert_eq!(state.checkouts[0].session.branch, None);
         assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
 
-        // And back onto a branch from detached.
+        // And back onto the default branch: transition first, then reconcile.
         git_in(&repo, &["switch", "-q", "main"]);
+        transition(&mut state);
+        assert_eq!(state.checkouts[0].role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            state.checkouts[0].observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
         let reconciliation = reconcile_row(&state);
-        assert!(reconciliation.is_err());
+        assert_eq!(reconciliation, Ok(()));
         assert_eq!(
             record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
             None
+        );
+        assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
+        assert!(state.validate_for_save().is_ok());
+    }
+
+    /// Phase 24: `plan_reopen` never re-observes a default row's drift in
+    /// place either; the transition moves it, so a reopen before it is
+    /// blocked with the branch cause and leaves the recorded branch alone.
+    #[test]
+    fn reopen_of_a_drifted_default_is_not_dragged() {
+        use crate::repository::UnavailableCause;
+        let fixture = LifecycleFixture::new("reopen-drifted-default");
+        let (repo, _linked) = drift_repo(&fixture);
+        let mut state = drift_state(&repo, CheckoutRole::PrimaryDefault, false, &repo, "main");
+        git_in(&repo, &["switch", "-q", "-c", "other"]);
+        let blocked = reopen_row(&mut state).expect_err("a drifted default is not dragged");
+        assert_eq!(
+            blocked.cause,
+            UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/main".into()),
+                observed: Some("refs/heads/other".into()),
+            }
         );
         assert_eq!(
             state.checkouts[0].observed_branch.as_deref(),
             Some("refs/heads/main")
         );
+        assert_eq!(state.checkouts[0].session.branch.as_deref(), Some("main"));
+        assert!(state.validate_for_save().is_ok());
+    }
+
+    /// A managed row recorded detached, as a demoted detached default is,
+    /// reconciles as consistent on a detached worktree on every binding: it
+    /// is not protected, and it reopens.
+    #[test]
+    fn managed_branch_recorded_detached_reconciles_as_consistent() {
+        use super::record_checkout_reconciliation;
+        let fixture = LifecycleFixture::new("managed-recorded-detached");
+        let (repo, linked) = drift_repo(&fixture);
+        git_in(&linked, &["switch", "-q", "--detach"]);
+        let detached = || {
+            let mut state = drift_state(
+                &repo,
+                CheckoutRole::ManagedBranch,
+                true,
+                &linked,
+                "feature/kept",
+            );
+            state.checkouts[0].observed_branch = None;
+            state.checkouts[0].session.branch = None;
+            assert!(state.validate_for_save().is_ok());
+            state
+        };
+        let mut state = detached();
+        let checkout = state.checkouts[0].key;
+        let reconciliation = reconcile_row(&state);
+        assert_eq!(reconciliation, Err(ReconciliationUnavailable::Detached));
+        assert_eq!(
+            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
+            None
+        );
+        assert_eq!(state.checkouts[0].lifecycle(), &CheckoutLifecycle::Inactive);
+        assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
+        assert!(state.validate_for_save().is_ok());
+
+        let mut state = detached();
+        reopen_row(&mut state).expect("a detached row recorded detached reopens");
+        assert_eq!(state.checkouts[0].lifecycle(), &CheckoutLifecycle::Active);
+        assert_eq!(state.checkouts[0].observed_branch, None);
+    }
+
+    /// A refusal on a row with a live runtime is reported, never written as
+    /// `Protected`: Protected beside a runtime record fails every save.
+    #[test]
+    fn reconciliation_never_protects_a_row_with_a_runtime() {
+        use super::record_checkout_reconciliation;
+        use crate::repository::UnavailableCause;
+        let fixture = LifecycleFixture::new("runtime-not-protected");
+        let (repo, linked) = drift_repo(&fixture);
+        let mut state = drift_state(
+            &repo,
+            CheckoutRole::ManagedBranch,
+            true,
+            &linked,
+            "feature/kept",
+        );
+        let checkout = state.checkouts[0].key;
+        let runtime = stale_runtime();
+        state.checkouts[0].set_lifecycle(CheckoutLifecycle::Running(runtime.generation));
+        state.checkouts[0].set_owned_runtime(Some(runtime.clone()));
+        assert!(state.validate_for_save().is_ok(), "the running shape");
+
+        git_in(&linked, &["switch", "-q", "-c", "moved"]);
+        let reconciliation = reconcile_row(&state);
+        assert_eq!(
+            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
+            Some(UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/feature/kept".into()),
+                observed: Some("refs/heads/moved".into()),
+            })
+        );
+        assert_eq!(
+            state.checkouts[0].lifecycle(),
+            &CheckoutLifecycle::Running(runtime.generation)
+        );
+        assert_eq!(state.checkouts[0].owned_runtime(), Some(&runtime));
+        assert!(state.validate_for_save().is_ok());
     }
 
     /// SQ-5, the strict half: a managed branch worktree exists to hold its
@@ -4356,31 +4549,64 @@ mod tests {
         )
     }
 
-    /// SQ-14: a default worktree baude created FOLLOWS its branch. Switched
-    /// away it stays available and shows the new branch, and a row of that
-    /// kind persisted at any branch-shaped protection, the four live
-    /// iarx-com rows included, lifts on the next clean reconcile with no
-    /// hand edit, through both the admission and the reopen paths.
+    /// A cloned repository whose main checkout is on `chore/workspace` and a
+    /// baude-made default worktree on `main` at the managed default path.
+    /// Returns (main worktree, default worktree), both as Git reports them.
+    fn cloned_default(fixture: &LifecycleFixture) -> (PathBuf, PathBuf) {
+        let repo = crate::testing::default_row_clone(&fixture.subdir("repo"));
+        git_in(&repo.clone, &["switch", "-q", "-c", "chore/workspace"]);
+        let default = crate::testing::managed_worktree_dir("repository-1/primary-1");
+        git_in(
+            &repo.clone,
+            &["worktree", "add", "-q", default.to_str().unwrap(), "main"],
+        );
+        let snapshot = git::discover_repository(&repo.clone).unwrap();
+        let default = crate::testing::inventory_path(&snapshot, &default);
+        (snapshot.main_worktree, default)
+    }
+
+    /// SQ-14 inverted by phase 24: a default worktree baude created is no
+    /// longer dragged along by reconciliation. Switched away it is protected
+    /// by reconciliation alone; the transition makes it an ordinary managed
+    /// branch row on its real branch with that protection still stored, and
+    /// only the verified reconcile after it lifts the protection, through
+    /// both the admission and the reopen paths.
     #[test]
-    fn baude_made_default_worktree_follows_and_stale_protection_lifts() {
+    fn baude_made_default_worktree_is_not_dragged_and_stale_protection_lifts() {
         use super::record_checkout_reconciliation;
         use super::{branch_binding, BranchBinding};
         use crate::repository::UnavailableCause;
         let fixture = LifecycleFixture::new("sq14-default");
-        let (main, default, _managed) = cloned_topology(&fixture);
+        let (main, default) = cloned_default(&fixture);
         let row = || drift_state(&main, CheckoutRole::PrimaryDefault, true, &default, "main");
-        assert_eq!(branch_binding(&row().checkouts[0]), BranchBinding::Follows);
+        assert_eq!(
+            branch_binding(&row().checkouts[0]),
+            BranchBinding::Transitions
+        );
 
-        // Switched away: available, showing the new branch.
+        // Switched away: reconciliation alone protects and does not follow.
         git_in(&default, &["switch", "-q", "-c", "chore/default-moved"]);
+        let moved = UnavailableCause::BranchChanged {
+            expected: Some("refs/heads/main".into()),
+            observed: Some("refs/heads/chore/default-moved".into()),
+        };
         let mut state = row();
         let checkout = state.checkouts[0].key;
         let reconciliation = reconcile_row(&state);
         assert_eq!(
             record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
-            None
+            Some(moved.clone())
         );
-        assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
+        assert_eq!(
+            state.checkouts[0].observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+
+        // The transition re-roles it with the protection still stored.
+        let outcome = transition(&mut state);
+        assert_eq!(outcome.notices.len(), 1, "{:?}", outcome.notices);
+        assert_eq!(state.checkouts[0].role, CheckoutRole::ManagedBranch);
+        assert!(state.checkouts[0].managed_by_baude);
         assert_eq!(
             state.checkouts[0].observed_branch.as_deref(),
             Some("refs/heads/chore/default-moved")
@@ -4389,21 +4615,40 @@ mod tests {
             state.checkouts[0].session.branch.as_deref(),
             Some("chore/default-moved")
         );
+        assert_eq!(
+            state.checkouts[0].lifecycle(),
+            &CheckoutLifecycle::Protected(moved.clone())
+        );
 
+        // The verified reconcile after it lifts it.
+        let reconciliation = reconcile_row(&state);
+        assert_eq!(reconciliation, Ok(()));
+        assert_eq!(
+            record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
+            None
+        );
+        assert_eq!(state.checkouts[0].lifecycle(), &CheckoutLifecycle::Inactive);
+        assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
+        assert!(state.validate_for_save().is_ok());
+
+        // Every stale branch-shaped cause, persisted by an older baude with
+        // the folder intact, lifts once the transition and then a verified
+        // reconcile have run, in that order, on admission and on reopen.
         let stale_causes = [
             UnavailableCause::IdentityChanged,
-            UnavailableCause::BranchChanged {
-                expected: Some("refs/heads/main".into()),
-                observed: Some("refs/heads/chore/default-moved".into()),
-            },
+            moved.clone(),
             UnavailableCause::Detached,
         ];
-
-        // Every stale cause lifts while the worktree is still switched away
-        // (the row adopts the branch) ...
-        for cause in stale_causes.clone() {
+        for cause in stale_causes {
             let mut state = row();
             persisted_protection(&mut state, cause.clone());
+            transition(&mut state);
+            assert_eq!(state.checkouts[0].role, CheckoutRole::ManagedBranch);
+            assert_eq!(
+                state.checkouts[0].lifecycle(),
+                &CheckoutLifecycle::Protected(cause.clone()),
+                "{cause:?} is still stored after the transition"
+            );
             let reconciliation = reconcile_row(&state);
             assert_eq!(
                 record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
@@ -4415,6 +4660,7 @@ mod tests {
 
             let mut state = row();
             persisted_protection(&mut state, cause.clone());
+            transition(&mut state);
             reopen_row(&mut state).unwrap_or_else(|blocked| {
                 panic!("{cause:?} lifts on reopen, blocked: {blocked:?}")
             });
@@ -4425,29 +4671,6 @@ mod tests {
                 Some("refs/heads/chore/default-moved")
             );
         }
-
-        // ... and after it is switched back to the recorded branch.
-        git_in(&default, &["switch", "-q", "main"]);
-        for cause in stale_causes.clone() {
-            let mut state = row();
-            persisted_protection(&mut state, cause.clone());
-            let reconciliation = reconcile_row(&state);
-            assert_eq!(reconciliation, Ok(()));
-            assert_eq!(
-                record_checkout_reconciliation(&mut state, checkout, &reconciliation).unwrap(),
-                None,
-                "{cause:?} lifts once the default is back on main"
-            );
-            assert_eq!(state.checkouts[0].health(), &CheckoutHealth::Available);
-        }
-
-        // Detached HEAD in the default worktree is followed too.
-        git_in(&default, &["switch", "-q", "--detach"]);
-        let mut state = row();
-        persisted_protection(&mut state, UnavailableCause::IdentityChanged);
-        reopen_row(&mut state).expect("a detached default reopens");
-        assert_eq!(state.checkouts[0].observed_branch, None);
-        assert_eq!(state.checkouts[0].lifecycle(), &CheckoutLifecycle::Active);
     }
 
     /// SQ-14 on a pinned row: a `ManagedBranch` worktree switched away is

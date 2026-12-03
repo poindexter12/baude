@@ -899,6 +899,25 @@ pub fn apply_default_transition(
     })
 }
 
+/// Re-check every protected row a transition re-roled or re-observed.
+pub fn reverify_transitioned_rows(
+    state: &RepositoryState,
+    repository: RepositoryKey,
+    outcome: &DefaultOutcome,
+) -> Vec<(CheckoutKey, Result<(), ReconciliationUnavailable>)> {
+    let _ = (state, repository, outcome);
+    Vec::new()
+}
+
+/// Record the results of [`reverify_transitioned_rows`].
+pub fn record_reverified_rows(
+    state: &mut RepositoryState,
+    results: &[(CheckoutKey, Result<(), ReconciliationUnavailable>)],
+) -> Result<usize, DefaultTransitionError> {
+    let _ = (state, results);
+    Ok(0)
+}
+
 impl DefaultRow {
     /// The [`DefaultState`] this default row is in.
     pub fn state(&self) -> DefaultState {
@@ -3409,5 +3428,106 @@ mod tests {
         let outcome = step(&mut state, "switch back");
         assert_eq!(outcome.default_row, DefaultRow::Checkout(primary));
         assert_eq!(row(&state, primary).role, CheckoutRole::PrimaryDefault);
+    }
+
+    // ---- Plan 24-02, Task 3: the verified re-check after a transition ----
+
+    #[test]
+    fn reverify_lifts_a_stale_protection_on_a_demoted_row() {
+        let f = Fixture::new("reverify-lifts");
+        let mut d = linked_default(&f, true);
+        git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+        protect(
+            &mut d.state,
+            d.default,
+            UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/main".into()),
+                observed: Some("refs/heads/other".into()),
+            },
+        );
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the switch");
+        assert_eq!(row(&d.state, d.default).role, CheckoutRole::ManagedBranch);
+        assert!(row(&d.state, d.default).lifecycle().is_protected());
+
+        let results = reverify_transitioned_rows(&d.state, d.repository, &outcome);
+        assert_eq!(results, vec![(d.default, Ok(()))]);
+        assert_eq!(record_reverified_rows(&mut d.state, &results), Ok(1));
+        let lifted = row(&d.state, d.default);
+        assert_eq!(lifted.lifecycle(), &CheckoutLifecycle::Inactive);
+        assert_eq!(lifted.health(), &CheckoutHealth::Available);
+        assert_saveable(&d.state);
+    }
+
+    #[test]
+    fn reverify_keeps_identity_changed_on_a_replaced_folder() {
+        let f = Fixture::new("reverify-replaced");
+        let mut d = linked_default(&f, true);
+        protect(&mut d.state, d.default, UnavailableCause::IdentityChanged);
+        std::fs::remove_dir_all(&d.worktree).expect("remove the default worktree folder");
+        std::fs::create_dir_all(&d.worktree).expect("recreate the folder");
+        git_in(&d.worktree, &["init", "-q", "-b", "main"]);
+        testing::set_git_identity(&d.worktree, "Test", "test@example.com");
+        std::fs::write(d.worktree.join("unrelated"), b"unrelated\n").unwrap();
+        git_in(&d.worktree, &["add", "unrelated"]);
+        git_in(&d.worktree, &["commit", "-q", "-m", "unrelated"]);
+        // The resolved default moves, so the transition demotes the row and
+        // names it in its changes.
+        move_remote_default_to_release(&d.repo);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the folder was replaced");
+        assert!(
+            outcome
+                .changes
+                .iter()
+                .any(|change| change.checkout == d.default),
+            "{:?}",
+            outcome.changes
+        );
+
+        let results = reverify_transitioned_rows(&d.state, d.repository, &outcome);
+        let [(key, result)] = results.as_slice() else {
+            panic!("exactly one re-check: {results:?}");
+        };
+        assert_eq!(*key, d.default);
+        assert!(
+            matches!(
+                result,
+                Err(ReconciliationUnavailable::IdentityChanged { .. })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(record_reverified_rows(&mut d.state, &results), Ok(0));
+        assert_eq!(
+            row(&d.state, d.default).lifecycle(),
+            &CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged)
+        );
+        assert_saveable(&d.state);
+    }
+
+    #[test]
+    fn reverify_skips_rows_that_are_not_protected() {
+        let f = Fixture::new("reverify-skips");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(outcome.changes.len(), 1, "{:?}", outcome.changes);
+        let before = state.clone();
+        let results = reverify_transitioned_rows(&state, repository, &outcome);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(record_reverified_rows(&mut state, &results), Ok(0));
+        assert_eq!(state, before);
     }
 }
