@@ -718,24 +718,38 @@ pub fn poll_default_rows(shared: &Shared) -> usize {
                 .repository_reservations
                 .generation(candidate.repository)
         };
+        #[cfg(test)]
+        default_poll_pause(shared, DefaultPollPoint::Gathering);
         let facts = match default_row::gather_default_facts(
             &candidate.main_worktree,
             &candidate.common_dir,
         ) {
             Ok(facts) => facts,
             Err(error) => {
-                lock(shared).refuse_default(candidate.repository, fingerprint, &error);
+                lock(shared).refuse_default_unless_moved(
+                    candidate.repository,
+                    generation,
+                    fingerprint,
+                    &error,
+                );
                 continue;
             }
         };
         #[cfg(test)]
         default_poll_pause(shared, DefaultPollPoint::Gathered);
-        let staged = lock(shared).stage_default_facts(candidate.repository, &facts);
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                lock(shared).refuse_default(candidate.repository, fingerprint, &error);
-                continue;
+        let staged = {
+            let mut manager = lock(shared);
+            match manager.stage_default_facts(candidate.repository, &facts) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    manager.refuse_default_unless_moved(
+                        candidate.repository,
+                        generation,
+                        fingerprint,
+                        &error,
+                    );
+                    continue;
+                }
             }
         };
         let verified = if staged.protected.is_empty() {
@@ -758,8 +772,9 @@ pub fn poll_default_rows(shared: &Shared) -> usize {
             Err(_) => {
                 // A user action reserved the repository after the gather:
                 // these facts may predate what it committed. Leave the
-                // repository due; the next pass gathers afresh.
-                manager.mark_default_due(candidate.repository);
+                // repository due, or drop its entry if it is gone; the next
+                // pass gathers afresh.
+                manager.forget_default_row(candidate.repository);
                 continue;
             }
         };
@@ -779,11 +794,13 @@ pub fn poll_default_rows(shared: &Shared) -> usize {
     applied
 }
 
-/// Test-only: where a poll pass parks, so a test can act between the
-/// gather and the staging lock, or while the pass verifies a protected row.
+/// Test-only: where a poll pass parks, so a test can act before the
+/// gather, between the gather and the staging lock, or while the pass
+/// verifies a protected row.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DefaultPollPoint {
+    Gathering,
     Gathered,
     Verifying,
 }
@@ -5459,17 +5476,49 @@ impl Manager {
         }
     }
 
+    /// The poll's failure path under the generation rule its commit follows
+    /// (review 24 iteration 2 WR-03). When a user action reserved
+    /// `repository` since the pass read `generation`, the failure may be one
+    /// that action caused, and a memo would overwrite the due mark it left:
+    /// the entry is forgotten instead, which keeps it due, or drops it when
+    /// the repository is gone. Otherwise the failure is memoized.
+    fn refuse_default_unless_moved(
+        &mut self,
+        repository: RepositoryKey,
+        generation: u64,
+        fingerprint: HeadFingerprint,
+        error: &dyn std::fmt::Display,
+    ) {
+        let moved = self.repository_reservations.is_reserved(repository)
+            || self.repository_reservations.generation(repository) != generation;
+        if moved {
+            self.forget_default_row(repository);
+        } else {
+            self.refuse_default(repository, fingerprint, error);
+        }
+    }
+
     /// Record a failure memo for `repository`: the previous row is kept and
     /// the new fingerprint and time are recorded, so the same fingerprint is
     /// not gathered again until it changes or DEFAULT_RECHECK_MS passes. The
     /// error is logged once per new fingerprint, naming the repository.
-    /// Nothing `GET /rows` serves changes.
+    /// Nothing `GET /rows` serves changes. A repository no longer in state
+    /// gets no memo and loses its entry, as in `forget_default_row`.
     fn refuse_default(
         &mut self,
         repository: RepositoryKey,
         fingerprint: HeadFingerprint,
         error: &dyn std::fmt::Display,
     ) {
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if !known {
+            self.default_rows.remove(&repository);
+            return;
+        }
         let previous = self.default_rows.get(&repository);
         let new = previous.is_none_or(|entry| entry.fingerprint != fingerprint);
         let row = previous.and_then(|entry| entry.row.clone());

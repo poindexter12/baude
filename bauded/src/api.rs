@@ -11133,6 +11133,143 @@ mod tests {
             );
         }
 
+        /// Review 24 iteration 2 WR-03: a repository removed while a pass is
+        /// parked after its gather makes the pass's staging fail. That
+        /// failure follows the same generation rule as a commit, so it
+        /// records no failure memo, logs nothing, and leaves no cache entry
+        /// for the repository that is gone.
+        #[tokio::test]
+        async fn default_row_paused_poll_leaves_no_entry_for_a_repository_removed_after_its_gather()
+        {
+            let fixture = default_row_fixture("default-paused-repo-staged");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            // A switch makes the repository due for the parked pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks after its gather"
+            );
+            let target = serde_json::json!({ "repository": repository.get() });
+            let report = preview_target(&fixture.app, &target).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                None,
+                "no cache entry for a removed repository"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
+        /// Review 24 iteration 2 WR-03: the same for a gather that fails
+        /// because the user removed the repository from baude and deleted
+        /// its folder while the pass was about to read it.
+        #[tokio::test]
+        async fn default_row_paused_poll_leaves_no_entry_for_a_repository_removed_during_its_gather(
+        ) {
+            let fixture = default_row_fixture("default-paused-repo-gathering");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks before its gather"
+            );
+            let target = serde_json::json!({ "repository": repository.get() });
+            let report = preview_target(&fixture.app, &target).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            std::fs::remove_dir_all(&clone).expect("the user deletes the folder");
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                None,
+                "no cache entry for a removed repository"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
+        /// Review 24 iteration 2 WR-03: a pass whose gather fails after a
+        /// removal committed in the repository during it, here because the
+        /// user was moving the repository's folder at that moment, records
+        /// no failure memo over the removal's due mark. The next pass
+        /// gathers afresh instead of trusting the entry for another 30 s.
+        #[tokio::test]
+        async fn default_row_paused_poll_failure_keeps_the_due_mark_of_a_removal_during_its_gather()
+        {
+            let fixture = default_row_fixture("default-paused-failure-due");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            let topic = fixture.root.join("wt-topic");
+            git(
+                &clone,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "topic",
+                    topic.to_str().unwrap(),
+                ],
+            );
+            let (_, topic_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &topic, None).await;
+            // The recheck interval passes, so the next pass is due.
+            crate::manager::lock(&fixture.shared)
+                .age_default_row_for_test(repository, baude_core::default_row::DEFAULT_RECHECK_MS);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks before its gather"
+            );
+            let report = preview_report(&fixture.app, topic_key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            let due = crate::manager::lock(&fixture.shared).default_checked_at_for_test(repository);
+            let moved = fixture.root.join("clone-moving");
+            std::fs::rename(&clone, &moved).expect("the user moves the folder");
+            pause.release();
+            let applied = pass.join().unwrap();
+            std::fs::rename(&moved, &clone).expect("and moves it back");
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(due, Some(0), "the removal made the entry due");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                Some(0),
+                "the failed pass left the entry due"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
         /// Review 24 WR-03: background housekeeping never refuses a user. A
         /// `POST /sessions` for a repository whose pass is parked in its Git
         /// work is admitted at once, and the pass, which saw the repository
