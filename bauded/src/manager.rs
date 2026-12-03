@@ -650,17 +650,18 @@ pub enum RefreshCommitRefusal {
 /// is, gathered, committed and published, whether or not their state changed.
 ///
 /// No Git runs under the manager lock here. `rows()` and every request take
-/// that lock, so they must never wait on Git: the same rule
-/// `run_refresh_default` follows by holding a repository reservation, not
-/// the lock, across its Git work (review 24-06 HIGH). Per repository:
+/// that lock, so they must never wait on Git (review 24-06 HIGH). Nor does
+/// the pass hold the repository reservation across its Git work: removal,
+/// admission, activation and reopen take that reservation and refuse a
+/// busy repository, so a background pass holding it would refuse users for
+/// no action of theirs (review 24 WR-03). Per repository:
 ///
 /// 1. With no lock, stat its [`default_row::head_fingerprint`]. A repository
 ///    whose fingerprint equals its cache entry's and whose entry is younger
 ///    than [`default_row::DEFAULT_RECHECK_MS`] is skipped.
-/// 2. Under a brief lock take the repository reservation, the one removal,
-///    activation and admission take. Busy skips it with its cache unchanged;
-///    a later pass applies it. The guard is Arc-backed and outlives the lock.
-/// 3. With the lock released and the guard held, gather the facts through
+/// 2. Under a brief lock, skip it when a reservation holds it now, and
+///    otherwise read its reservation generation.
+/// 3. With the lock released and nothing held, gather the facts through
 ///    [`default_row::gather_default_facts`] with the saved main worktree and
 ///    common directory, which refuses a main folder now holding another
 ///    repository (review 24-06 cycle 2 HIGH). An error records a failure
@@ -670,20 +671,24 @@ pub enum RefreshCommitRefusal {
 /// 5. When the staged result re-roled a row stored `Protected` with a cause
 ///    a fresh reconcile can lift, run
 ///    [`default_row::reverify_transitioned_rows`] on the clone, again with
-///    the lock released and the guard held.
-/// 6. Under the lock, [`Manager::commit_default_facts`] applies the same
-///    facts and the verification results to the latest live state and saves
-///    once; publication follows the rule documented there.
+///    the lock released.
+/// 6. Under the lock, reserve the repository only if its generation has not
+///    moved since step 2
+///    ([`lifecycle::RepositoryReservations::reserve_unchanged_since`]), and
+///    then [`Manager::commit_default_facts`] applies the same facts and the
+///    verification results to the latest live state and saves once;
+///    publication follows the rule documented there.
 ///
-/// Holding the reservation from before the gather until after the commit
-/// means a removal, admission or activation of this repository can never
-/// commit in between, so facts gathered before a committed removal can
-/// never undo it. No pass runs while persistence is blocked, because
-/// nothing it decided could be saved.
+/// A user action that reserved the repository after step 2, whether it
+/// still holds it or has already committed, makes step 6 discard the facts
+/// and leave the repository due, so facts gathered before a committed
+/// removal or admission never undo it, and the next pass gathers afresh.
+/// No pass runs while persistence is blocked, because nothing it decided
+/// could be saved.
 ///
-/// An eligible repository whose reservation is free is gathered in every
-/// completed pass. The default-row thread sleeps after its work rather than on a
-/// fixed beat, so no wall-clock bound is promised.
+/// An eligible repository that no reservation holds is gathered in every
+/// completed pass. The default-row thread sleeps after its work rather than
+/// on a fixed beat, so no wall-clock bound is promised.
 pub fn poll_default_rows(shared: &Shared) -> usize {
     let candidates = {
         let manager = lock(shared);
@@ -698,18 +703,20 @@ pub fn poll_default_rows(shared: &Shared) -> usize {
         if !candidate.due(&fingerprint, now_unix_ms()) {
             continue;
         }
-        let reservation = {
+        let generation = {
             let manager = lock(shared);
             if manager.persistence_blocked {
                 break;
             }
-            match manager
+            if manager
                 .repository_reservations
-                .reserve(candidate.repository)
+                .is_reserved(candidate.repository)
             {
-                Ok(reservation) => reservation,
-                Err(_) => continue,
+                continue;
             }
+            manager
+                .repository_reservations
+                .generation(candidate.repository)
         };
         let facts = match default_row::gather_default_facts(
             &candidate.main_worktree,
@@ -742,17 +749,32 @@ pub fn poll_default_rows(shared: &Shared) -> usize {
                 &staged.outcome,
             )
         };
-        let committed = lock(shared).commit_default_facts(
+        let mut manager = lock(shared);
+        let reservation = match manager
+            .repository_reservations
+            .reserve_unchanged_since(candidate.repository, generation)
+        {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                // A user action reserved the repository after the gather:
+                // these facts may predate what it committed. Leave the
+                // repository due; the next pass gathers afresh.
+                manager.mark_default_due(candidate.repository);
+                continue;
+            }
+        };
+        let committed = manager.commit_default_facts(
             candidate.repository,
             fingerprint,
             &facts,
             &verified,
             &reservation,
         );
+        drop(reservation);
+        drop(manager);
         if matches!(committed, DefaultCommit::Published { .. }) {
             applied += 1;
         }
-        drop(reservation);
     }
     applied
 }
@@ -5405,6 +5427,14 @@ impl Manager {
         self.default_rows.remove(&repository);
     }
 
+    /// Make `repository`'s cache entry due for the next pass, keeping the
+    /// row it last published.
+    fn mark_default_due(&mut self, repository: RepositoryKey) {
+        if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = 0;
+        }
+    }
+
     /// The display name `GET /rows` gives `repository`: its main worktree's
     /// folder name, or the full path for a root.
     fn repository_display_name(&self, repository: RepositoryKey) -> String {
@@ -5489,7 +5519,7 @@ impl Manager {
 
     /// Apply `facts` for `repository` to a clone of the state and return it
     /// with the touched rows that need the verified re-check. Changes
-    /// nothing live and takes no reservation; the caller holds it. Checks
+    /// nothing live and takes no reservation. Checks
     /// only that the repository row still exists: its identity was proven
     /// by `gather_default_facts` against the saved main worktree and common
     /// directory (review 24-06 cycle 2 HIGH).
@@ -5529,7 +5559,9 @@ impl Manager {
 
     /// Commit a staged transition to the latest live state under the lock,
     /// with the reservation the caller holds: apply the same `facts`, which
-    /// the reservation makes deterministic for this repository, record the
+    /// no reservation-taking mutation of this repository has overtaken,
+    /// because the caller held the reservation across the gather or took it
+    /// only if nobody reserved the repository since the gather; record the
     /// `verified` results of `reverify_transitioned_rows`, set each
     /// re-observed row's live session branch, and save once when the state
     /// changed. Rows of other repositories written meanwhile are kept,

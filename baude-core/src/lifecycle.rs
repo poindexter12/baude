@@ -2866,9 +2866,17 @@ pub enum LifecycleOutcome {
 }
 
 /// Cloneable reservation registry. Guards release their repository on drop.
+///
+/// Each repository also counts the reservations ever granted for it, its
+/// generation. Work that reads a repository without holding it, such as the
+/// daemon's default-row poll gathering Git facts, records the generation
+/// first and reserves only to commit: a generation that moved in between
+/// means a mutation may have run, so the facts are discarded rather than
+/// committed over it, and nobody had to be refused as busy meanwhile.
 #[derive(Clone, Debug, Default)]
 pub struct RepositoryReservations {
     held: Arc<Mutex<HashMap<RepositoryKey, ReservationKind>>>,
+    generations: Arc<Mutex<HashMap<RepositoryKey, u64>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2887,6 +2895,7 @@ impl RepositoryReservations {
             return Err(LifecycleOutcome::Busy { repository });
         }
         held.insert(repository, ReservationKind::Mutation);
+        self.bump_generation(repository);
         drop(held);
         Ok(RepositoryReservation {
             held: Arc::clone(&self.held),
@@ -2908,6 +2917,7 @@ impl RepositoryReservations {
             None => {}
         }
         held.insert(repository, ReservationKind::Reopen(checkout));
+        self.bump_generation(repository);
         drop(held);
         Ok(RepositoryReservation {
             held: Arc::clone(&self.held),
@@ -2922,6 +2932,58 @@ impl RepositoryReservations {
             .unwrap_or_else(|error| error.into_inner())
             .contains_key(&repository)
     }
+
+    /// How many reservations of either kind have been granted for
+    /// `repository` so far. It only grows, so an unchanged generation
+    /// between two reads means nobody reserved the repository in between.
+    pub fn generation(&self, repository: RepositoryKey) -> u64 {
+        self.generations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&repository)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Reserve `repository` only when nobody has reserved it since
+    /// `generation` was read: the commit half of the read-then-reserve
+    /// pattern described on the type. `Busy` when a guard holds it now,
+    /// `Moved` when one was granted and released in between.
+    pub fn reserve_unchanged_since(
+        &self,
+        repository: RepositoryKey,
+        generation: u64,
+    ) -> Result<RepositoryReservation, ReservationMoved> {
+        let reservation = self
+            .reserve(repository)
+            .map_err(|_| ReservationMoved::Busy)?;
+        // Our own grant is the one bump allowed since `generation`.
+        if self.generation(repository) != generation + 1 {
+            return Err(ReservationMoved::Moved);
+        }
+        Ok(reservation)
+    }
+
+    /// Called with `held` locked, so a grant and its bump are one step for
+    /// every other reserver.
+    fn bump_generation(&self, repository: RepositoryKey) {
+        *self
+            .generations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(repository)
+            .or_insert(0) += 1;
+    }
+}
+
+/// Why [`RepositoryReservations::reserve_unchanged_since`] refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReservationMoved {
+    /// A guard holds the repository now.
+    Busy,
+    /// A guard was granted, and may have committed, since the generation
+    /// was read.
+    Moved,
 }
 
 #[derive(Debug)]
@@ -3805,6 +3867,53 @@ mod tests {
         );
         drop(guard);
         assert!(reservations.reserve(repository).is_ok());
+    }
+
+    /// Review 24 WR-03: work that read a repository without holding it
+    /// commits only when nobody reserved the repository in between, and is
+    /// refused busy only while a guard holds it.
+    #[test]
+    fn reserve_unchanged_since_refuses_a_reservation_granted_in_between() {
+        use super::ReservationMoved;
+        let state = close_state();
+        let checkout = state.checkouts[0].key;
+        let repository = state.checkouts[0].repository_key;
+        let reservations = RepositoryReservations::default();
+
+        let read = reservations.generation(repository);
+        assert!(reservations
+            .reserve_unchanged_since(repository, read)
+            .is_ok());
+
+        let read = reservations.generation(repository);
+        drop(reservations.reserve(repository).unwrap());
+        assert_eq!(
+            reservations
+                .reserve_unchanged_since(repository, read)
+                .unwrap_err(),
+            ReservationMoved::Moved,
+            "a mutation granted and released in between"
+        );
+
+        let read = reservations.generation(repository);
+        drop(reservations.reserve_reopen(repository, checkout).unwrap());
+        assert_eq!(
+            reservations
+                .reserve_unchanged_since(repository, read)
+                .unwrap_err(),
+            ReservationMoved::Moved,
+            "a reopen granted and released in between"
+        );
+
+        let read = reservations.generation(repository);
+        let held = reservations.reserve(repository).unwrap();
+        assert_eq!(
+            reservations
+                .reserve_unchanged_since(repository, read)
+                .unwrap_err(),
+            ReservationMoved::Busy
+        );
+        drop(held);
     }
 
     #[test]

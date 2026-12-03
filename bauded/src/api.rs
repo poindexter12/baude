@@ -11074,12 +11074,15 @@ mod tests {
             );
         }
 
-        /// Review 24-06 HIGH and cycle 2 MEDIUM: a removal attempted while a
-        /// paused pass holds the repository between gather and apply is
-        /// refused busy; after the pass it succeeds, writes the removed
-        /// primary, and the next pass serves exactly removed.
+        /// Review 24 WR-03, replacing the 24-06 rule that refused it busy: a
+        /// removal confirmed while a pass is parked between its gather and
+        /// its commit succeeds at once, because the pass holds no
+        /// reservation across its Git work. The pass then sees that the
+        /// repository was reserved since its gather and discards its facts,
+        /// so facts read before the removal never undo it, and the next pass
+        /// serves exactly removed.
         #[tokio::test]
-        async fn default_row_paused_poll_blocks_a_removal_until_apply() {
+        async fn default_row_paused_poll_lets_a_removal_through_and_discards_its_facts() {
             let fixture = default_row_fixture("default-paused-removal");
             let clone = fixture.clone_path();
             git(&clone, &["switch", "-q", "-c", "feature"]);
@@ -11109,14 +11112,13 @@ mod tests {
             let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
             pause.release();
             let applied = pass.join().unwrap();
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert!(body.contains("busy"), "{body}");
-            assert_eq!(applied, 1);
-
-            let report = preview_report(&fixture.app, key).await;
-            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                applied, 0,
+                "the pass discarded facts read before the removal"
+            );
             assert!(wt.is_dir(), "the user's directory is kept");
+
             assert_eq!(poll(&fixture.shared), 1);
             let parent = only_repository(&fixture.app).await;
             assert_eq!(parent["default"]["state"], "removed", "{parent}");
@@ -11129,6 +11131,68 @@ mod tests {
                 .map(|path| path.canonicalize().unwrap_or(path)),
                 Some(wt.clone())
             );
+        }
+
+        /// Review 24 WR-03: background housekeeping never refuses a user. A
+        /// `POST /sessions` for a repository whose pass is parked in its Git
+        /// work is admitted at once, and the pass, which saw the repository
+        /// reserved since its gather, commits nothing over the admission.
+        #[tokio::test]
+        async fn default_row_paused_poll_lets_a_new_session_in() {
+            let fixture = default_row_fixture("default-paused-session");
+            let clone = fixture.clone_path();
+            let (main_id, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // A switch makes the repository due for the parked pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks after its gather"
+            );
+            let body = serde_json::json!({ "repo": clone, "worktree": "topic" });
+            let response = fixture
+                .app
+                .clone()
+                .oneshot(post_json("/sessions", &body.to_string()))
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::CREATED, "{text}");
+            assert_eq!(
+                applied, 0,
+                "the pass discarded facts read before the admission"
+            );
+            let info: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let topic_id = info["id"].as_u64().unwrap();
+            let topic_key = crate::manager::lock(&fixture.shared)
+                .checkout_key_for_runtime_for_test(topic_id)
+                .expect("the new session has a row");
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            let main = checkout_entry(&parent, main_key);
+            assert_eq!(main["role"], "main", "{parent}");
+            assert_eq!(main["branch"], "feature", "{parent}");
+            assert_eq!(main["session_id"], main_id, "{parent}");
+            assert_eq!(checkout_entry(&parent, topic_key)["branch"], "topic");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
         }
 
         /// Review 24-06 cycle 2 HIGH: a main folder that now holds another
