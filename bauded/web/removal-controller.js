@@ -469,11 +469,19 @@
       + `aria-label="${label}" title="${label}">✕</button>`;
   }
 
-  // A row with no live session: nothing to open, so nothing to tap.
-  function plainLine(removal, row) {
+  function nonEmptyString(value) {
+    return typeof value === "string" && value !== "";
+  }
+
+  // A row with no live session: nothing to open, so nothing to tap. The row
+  // the repository's `default` names takes its branch from that description,
+  // never from its own saved branch, so a retained default whose description
+  // has no branch shows none.
+  function plainLine(removal, row, defaultDetail) {
     const esc = removal.escapeHtml;
+    const branch = isRecord(defaultDetail) ? defaultDetail.branch : row.branch;
     const detail = [
-      typeof row.branch === "string" && row.branch !== "" ? `⎇ ${esc(row.branch)}` : null,
+      nonEmptyString(branch) ? `⎇ ${esc(branch)}` : null,
       esc(row.path),
     ].filter(Boolean).join(" · ");
     return `<div class="rowline">`
@@ -488,12 +496,29 @@
     return typeof html === "string" && html !== "" ? html : null;
   }
 
-  // What a checkout is, in the two words a user has for it. The repository's
-  // own checkout is `main` whichever of its two roles the daemon gave it.
+  // What a checkout is, from its role alone: the fallback for a body that
+  // carries no `default` object. primary_default is the default row, not the
+  // repository's main checkout (PIN-05).
   function roleLabel(role) {
-    if (role === "main" || role === "primary_default") return "main";
+    if (role === "main") return "main";
+    if (role === "primary_default") return "default";
     if (role === "managed_branch") return "worktree";
     return "";
+  }
+
+  // What a checkout is when its repository carries a `default` object, the
+  // description the TUI renders too. That object is then the only source of
+  // the `default` label: exactly the checkout it names reads `default`,
+  // whatever its role. Any other primary_default checkout reads `main` at the
+  // repository's own path and `worktree` elsewhere, so the page never shows
+  // two default rows even when a role and the description disagree.
+  function describedLabel(repository, checkout) {
+    const named = repository.default.checkout_key;
+    if (Number.isSafeInteger(named) && checkout.checkout_key === named) return "default";
+    if (checkout.role === "primary_default") {
+      return checkout.path === repository.path ? "main" : "worktree";
+    }
+    return roleLabel(checkout.role);
   }
 
   // The rows of one group in the order served, archived ones after the rest.
@@ -526,11 +551,27 @@
 
   // One row: its card when it has a live session the page knows, else its
   // name and path, then what it is, then its remove control.
-  function rowHtml(removal, kind, key, row, role, options) {
+  //
+  // defaultDetail is the repository's `default` object, passed only for the
+  // checkout it names. That row shows the description, not its own fields:
+  // the tag carries the description's branch, the plain line takes its branch
+  // from it, and its reason follows the body. A live card is left as the page
+  // renders it, since its branch is the session's own live fact; the tag
+  // beside it still names the default branch.
+  function rowHtml(removal, kind, key, row, role, options, defaultDetail) {
+    const esc = removal.escapeHtml;
+    const detail = isRecord(defaultDetail) ? defaultDetail : null;
     const card = cardFor(options, row.session_id);
-    const body = card !== null ? card : plainLine(removal, row);
-    const tag = role !== "" ? `<span class="role">${removal.escapeHtml(role)}</span>` : "";
-    return `<div class="rowwrap${row.archived === true ? " archived" : ""}">${body}${tag}`
+    const body = card !== null ? card : plainLine(removal, row, detail);
+    const reason = detail !== null && nonEmptyString(detail.reason)
+      ? `<div class="reason">${esc(detail.reason)}</div>`
+      : "";
+    const main = reason === "" ? body : `<div class="rowmain">${body}${reason}</div>`;
+    let tag = role !== "" ? `<span class="role">${esc(role)}</span>` : "";
+    if (detail !== null && nonEmptyString(detail.branch)) {
+      tag += `<span class="rolebranch">${esc(detail.branch)}</span>`;
+    }
+    return `<div class="rowwrap${row.archived === true ? " archived" : ""}">${main}${tag}`
       + `${removeControl(removal, kind, key, row.display_name)}</div>`;
   }
 
@@ -555,8 +596,11 @@
         + `<span class="path">${esc(repository.path)}</span></div>`
         + `${removeControl(removal, "repository", repository.repository_key, repository.display_name)}`
         + `</div>`;
+      const described = isRecord(repository.default);
       for (const checkout of archivedLast(repository.checkouts)) {
-        html += rowHtml(removal, "checkout", checkout.checkout_key, checkout, roleLabel(checkout.role), options);
+        const label = described ? describedLabel(repository, checkout) : roleLabel(checkout.role);
+        const detail = described && label === "default" ? repository.default : null;
+        html += rowHtml(removal, "checkout", checkout.checkout_key, checkout, label, options, detail);
       }
       html += "</div>";
     }

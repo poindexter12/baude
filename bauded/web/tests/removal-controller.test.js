@@ -1806,6 +1806,11 @@ function occurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
+// The words a row shows, markup removed, so a class name never reads as text.
+function textOf(html) {
+  return html.replace(/<[^>]*>/g, " ");
+}
+
 test("default_row_checkout_is_labelled_default", () => {
   const html = renderList(defaultBody(defaultView(), [
     mainCheckout({ role: "primary_default", session_id: null }),
@@ -1871,7 +1876,7 @@ test("default_row_unresolved_retained_row_shows_its_reason_and_no_saved_branch",
   assert.ok(tagOf(row).includes(DEFAULT_TAG));
   // Neither the tag nor the plain line presents the saved branch.
   assert.ok(!row.includes("⎇ main"), row);
-  assert.ok(!row.includes("main"), row);
+  assert.ok(!/\bmain\b/.test(textOf(row)), row);
 });
 
 test("default_row_held_retained_row_shows_the_resolved_branch_and_reason", () => {
@@ -1887,6 +1892,6 @@ test("default_row_held_retained_row_shows_the_resolved_branch_and_reason", () =>
   assert.ok(tag.includes("release"), tag);
   assert.ok(row.includes(BaudeRemoval.escapeHtml(reason)), row);
   assert.ok(row.includes("⎇ release"), row);
-  assert.ok(!row.includes("main"), row);
+  assert.ok(!/\bmain\b/.test(textOf(row)), row);
   assert.equal(occurrences(html, DEFAULT_TAG), 1);
 });
