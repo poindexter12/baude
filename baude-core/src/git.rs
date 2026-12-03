@@ -6509,8 +6509,10 @@ mod tests {
             }
         }
 
-        /// Adjacency edge: the main branch's upstream remote is origin, so the
-        /// two candidate entries merge and origin is listed and asked once.
+        /// Adjacency edge: origin is listed and asked once. The checked-out
+        /// `topic` tracking origin no longer feeds the order (review 24-03
+        /// HIGH), and origin names no candidate branch here, so the list is
+        /// the anchor alone; the expectation is the same as before.
         #[test]
         fn origin_is_asked_once_when_it_is_also_the_upstream() {
             let fixture = GitFixture::new();
