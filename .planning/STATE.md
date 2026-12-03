@@ -5,17 +5,17 @@ milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
 current_plan: 8
-status: executing
-stopped_at: Completed 24-07-PLAN.md
-last_updated: "2026-12-03T09:22:54.301Z"
+status: verifying
+stopped_at: Completed 24-08-PLAN.md; human check pending
+last_updated: "2026-12-03T09:39:42.901Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: 8d71b121c1d5a3096a8e6e88981907fa99a3a0f4
+state_head: 33ad700c0833199a806f18c2e5fa694e51b387ed
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 15
-  completed_plans: 14
+  completed_plans: 15
   percent: 25
 ---
 
@@ -33,7 +33,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 Phase: 24 — Pinned Default Rows
 Current Plan: 8
 Total Plans in Phase: 8
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-03 — Completed 24-05; plans 24-01 to 24-06 done, 24-07 next
 
 Progress: [███░░░░░░░] 25%
@@ -150,6 +150,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 24 P06 | 26min | 3 tasks | 3 files |
 | Phase 24 P05 | 46min | 3 tasks | 3 files |
 | Phase 24 P07 | 10min | 2 tasks | 4 files |
+| Phase 24 P08 | 16min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -392,6 +393,8 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: The PWA default row reads only repository.default for its label; roles are the fallback when no default object is served
 - [Phase 24]: The named default row shows the description's branch beside its tag and its reason under its body; a live card keeps the session's own branch
 - [Phase 24]: default_row_moved reloads through refetchRows so an in-flight GET /rows is never reused as the reload
+- [Phase 24]: 24-08: PWA shell cache bumped to baude-v9 with the phase, because 24-07 changed shell files and the project bumps on every shell change
+- [Phase 24]: 24-08: PIN-01 to PIN-05 marked complete on green gates; the live TUI, daemon and PWA comparison and the separate TUI and phone notice checks are pending human verification
 
 ### Pending Todos
 
@@ -497,8 +500,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T09:22:54.192Z
-Stopped at: Completed 24-07-PLAN.md
+Last session: 2026-12-03T09:39:42.789Z
+Stopped at: Completed 24-08-PLAN.md; human check pending
 Resume file: None
 
 ## Operator Next Steps
