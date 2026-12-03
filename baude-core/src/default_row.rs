@@ -324,6 +324,14 @@ pub struct DefaultNotice {
     pub resulting_detail: Option<String>,
 }
 
+impl DefaultNotice {
+    /// The one wording every surface shows for this notice.
+    pub fn message(&self, repository_name: &str) -> String {
+        let _ = repository_name;
+        String::new()
+    }
+}
+
 /// What an applied transition did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultOutcome {
@@ -914,7 +922,8 @@ mod tests {
     use super::*;
     use crate::git::DefaultBranchSource;
     use crate::repository::{
-        CheckoutLifecycle, PersistedPath, RepositoryHealth, RetainedSessionState, SavedRepository,
+        CheckoutHealth, CheckoutLifecycle, PersistedPath, RepositoryHealth, RetainedSessionState,
+        SavedRepository,
     };
     use crate::testing::{self, git_in, CommittedRepo, DefaultRowRepo};
 
@@ -2642,5 +2651,266 @@ mod tests {
             row(&state, primary).session.branch.as_deref(),
             "the retained row's saved branch never appears as the default branch"
         );
+    }
+
+    // ---- Plan 24-02, Task 1: a linked default worktree switched away ----
+
+    /// A linked default worktree on `main` at the path baude gives a
+    /// repository's default worktree, with the main checkout on `feature`.
+    struct LinkedDefault {
+        repo: DefaultRowRepo,
+        worktree: PathBuf,
+        state: RepositoryState,
+        repository: RepositoryKey,
+        main: CheckoutKey,
+        default: CheckoutKey,
+    }
+
+    /// Build a [`LinkedDefault`] whose default row has `managed_by_baude`,
+    /// and prove it is the default row before any switch.
+    fn linked_default(f: &Fixture, managed_by_baude: bool) -> LinkedDefault {
+        let (repo, worktree) = main_off_default_with_linked(f, "repository-1/primary-7");
+        let (mut state, repository) = saved_state(&repo);
+        let main = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let default = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            managed_by_baude,
+            &worktree,
+            Some("main"),
+        );
+        assert_saveable(&state);
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts)
+            .expect("apply before any switch");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(default));
+        assert!(outcome.changes.is_empty(), "{:?}", outcome.changes);
+        assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+        LinkedDefault {
+            repo,
+            worktree,
+            state,
+            repository,
+            main,
+            default,
+        }
+    }
+
+    /// `git::reconcile_checkout` for `key` exactly as a caller runs it: the
+    /// repository row's common directory, the row's path and branch.
+    fn reconcile(
+        state: &RepositoryState,
+        key: CheckoutKey,
+    ) -> Result<(), ReconciliationUnavailable> {
+        let checkout = row(state, key);
+        let repository = state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == checkout.repository_key)
+            .expect("repository row");
+        git::reconcile_checkout(
+            &repository.observed_common_dir.to_path_buf(),
+            &checkout.observed_path.to_path_buf(),
+            checkout.observed_branch.as_deref(),
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn demote_baude_made_default_switched_away_becomes_a_managed_branch_row() {
+        let f = Fixture::new("demote-switch");
+        let mut d = linked_default(&f, true);
+        let lifecycle = row(&d.state, d.default).lifecycle().clone();
+
+        git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the default worktree switched");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "main".into()
+            }
+        );
+        assert_eq!(
+            outcome.changes,
+            vec![RoleChange {
+                checkout: d.default,
+                from: CheckoutRole::PrimaryDefault,
+                to: CheckoutRole::ManagedBranch,
+            }]
+        );
+        assert_eq!(outcome.reobserved, vec![(d.default, Some("other".into()))]);
+        assert_eq!(outcome.adopted, None);
+        let demoted = row(&d.state, d.default);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert!(
+            demoted.managed_by_baude,
+            "a demotion never changes ownership"
+        );
+        assert_eq!(demoted.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(demoted.session.branch.as_deref(), Some("other"));
+        assert_eq!(demoted.health(), &CheckoutHealth::Available);
+        assert_eq!(demoted.lifecycle(), &lifecycle);
+        assert_eq!(
+            outcome.notices,
+            vec![DefaultNotice {
+                repository: d.repository,
+                checkout: d.default,
+                branch: Some("other".into()),
+                default_branch: "main".into(),
+                resulting: DefaultState::NotCreated,
+                resulting_detail: None,
+            }]
+        );
+        assert_saveable(&d.state);
+        assert_eq!(
+            reconcile(&d.state, d.default),
+            Ok(()),
+            "the demoted row reconciles cleanly as an ordinary managed row"
+        );
+        let demoted = row(&d.state, d.default).clone();
+
+        // The main checkout returns to the default branch: it becomes the
+        // default row, and the demoted row is left alone with no notice.
+        git_in(&d.repo.clone, &["switch", "-q", "main"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the main checkout returned");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(d.main));
+        assert_eq!(row(&d.state, d.main).role, CheckoutRole::PrimaryDefault);
+        assert_eq!(row(&d.state, d.default), &demoted);
+        assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+        assert_saveable(&d.state);
+    }
+
+    fn assert_notice_wording(message: &str) {
+        assert!(!message.contains("back"), "never says back: {message}");
+        assert!(
+            !message.contains('(') && !message.contains(')'),
+            "no parentheses: {message}"
+        );
+        assert!(
+            !message.contains("safe"),
+            "never calls removal safe: {message}"
+        );
+    }
+
+    #[test]
+    fn demote_notice_message_names_what_happened() {
+        let mut keys = RepositoryState::default();
+        let repository = keys.allocate_repository_key().expect("repository key");
+        let checkout = keys.allocate_checkout_key().expect("checkout key");
+        let notice = |branch: Option<&str>, resulting, detail: Option<&str>| DefaultNotice {
+            repository,
+            checkout,
+            branch: branch.map(str::to_owned),
+            default_branch: "main".into(),
+            resulting,
+            resulting_detail: detail.map(str::to_owned),
+        };
+
+        let not_created = notice(Some("other"), DefaultState::NotCreated, None).message("repo");
+        for expected in ["repo", "other", "main", "remove with D", "not created"] {
+            assert!(not_created.contains(expected), "{expected}: {not_created}");
+        }
+        assert_notice_wording(&not_created);
+
+        let held = notice(
+            Some("other"),
+            DefaultState::Held,
+            Some("the worktree is locked"),
+        )
+        .message("repo");
+        for expected in [
+            "repo",
+            "other",
+            "main",
+            "remove with D",
+            "held",
+            "is locked",
+        ] {
+            assert!(held.contains(expected), "{expected}: {held}");
+        }
+        assert_notice_wording(&held);
+
+        let removed = notice(Some("other"), DefaultState::Removed, None).message("repo");
+        for expected in ["repo", "other", "main", "removed from baude"] {
+            assert!(removed.contains(expected), "{expected}: {removed}");
+        }
+        assert_notice_wording(&removed);
+
+        // A real Checkout result: the default worktree switched away and the
+        // main checkout returned to the default branch before one apply, so
+        // the demotion and the promotion land together.
+        let f = Fixture::new("demote-message");
+        let mut d = linked_default(&f, true);
+        git_in(&d.worktree, &["switch", "-q", "-c", "other"]);
+        git_in(&d.repo.clone, &["switch", "-q", "main"]);
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("demotion and promotion apply together");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(d.main));
+        assert_eq!(row(&d.state, d.main).role, CheckoutRole::PrimaryDefault);
+        assert_eq!(row(&d.state, d.default).role, CheckoutRole::ManagedBranch);
+        assert_saveable(&d.state);
+        let [notice] = outcome.notices.as_slice() else {
+            panic!("exactly one notice: {:?}", outcome.notices);
+        };
+        assert_eq!(notice.resulting, DefaultState::Checkout);
+        let folder = folder_name(&d.repo.clone);
+        assert_eq!(notice.resulting_detail.as_deref(), Some(folder.as_str()));
+        let checkout = notice.message("repo");
+        for expected in ["repo", "other", "main", "remove with D", folder.as_str()] {
+            assert!(checkout.contains(expected), "{expected}: {checkout}");
+        }
+        assert_notice_wording(&checkout);
+    }
+
+    #[test]
+    fn demote_default_change_without_a_switch_gives_no_notice() {
+        let f = Fixture::new("demote-default-moved");
+        let mut d = linked_default(&f, true);
+        let before = row(&d.state, d.default).clone();
+        move_remote_default_to_release(&d.repo);
+
+        let facts = gather(&d.state, d.repository);
+        let outcome = apply_default_transition(&mut d.state, d.repository, &facts)
+            .expect("apply after the resolved default moved");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "release".into()
+            }
+        );
+        assert_eq!(
+            outcome.changes,
+            vec![RoleChange {
+                checkout: d.default,
+                from: CheckoutRole::PrimaryDefault,
+                to: CheckoutRole::ManagedBranch,
+            }]
+        );
+        let demoted = row(&d.state, d.default);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert!(demoted.managed_by_baude);
+        assert_eq!(demoted.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(demoted.session.branch, before.session.branch);
+        assert_eq!(demoted.lifecycle(), before.lifecycle());
+        assert!(outcome.reobserved.is_empty(), "{:?}", outcome.reobserved);
+        assert!(
+            outcome.notices.is_empty(),
+            "the worktree did not move, so no notice: {:?}",
+            outcome.notices
+        );
+        assert_saveable(&d.state);
     }
 }
