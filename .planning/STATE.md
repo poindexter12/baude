@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 24
 current_phase_name: Pinned Default Rows
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 24-04-PLAN.md
-last_updated: "2026-12-03T07:51:33.997Z"
+stopped_at: Completed 24-06-PLAN.md
+last_updated: "2026-12-03T08:22:55.751Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: 7179b7f353ba0e84ec91f77aff840f687771d382
+state_head: 894fc574bc6e5fa82d3508f4c3d1f76804aabc45
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 15
-  completed_plans: 11
+  completed_plans: 12
   percent: 25
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 24 — Pinned Default Rows
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-03 — Executing 24-01
@@ -147,6 +147,7 @@ Progress: [███░░░░░░░] 25%
 | Phase 24 P02 | 27min | 3 tasks | 2 files |
 | Phase 24 P03 | 27min | 3 tasks | 4 files |
 | Phase 24 P04 | 51min | 3 tasks | 3 files |
+| Phase 24 P06 | 26min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -379,6 +380,10 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: Admission saves once against the state before ensure_repository_row and opens the default when it is the main path's row, else the admitted path's row
 - [Phase 24]: DefaultFacts::read_verified extracted in core so admission and refresh verify a linked holder without discovering again
 - [Phase 24]: A suppression lift that removed an entry clears every cached default in the TUI
+- [Phase 24]: 24-06: poll_default_rows takes no manager lock across Git; it reserves the repository, gathers and verifies unlocked, and commits to the latest live state with one save
+- [Phase 24]: 24-06: admission, reopen and checkout removal run the default-row transition under the lock as explicit user actions; removal answers drift on a saved change and blocked on a pre-replacement save failure
+- [Phase 24]: 24-06: GET /rows gains an additive default object per repository from describe_default; default_row_moved is a notice and GET /rows stays authoritative
+- [Phase 24]: 24-06: a primary_default row at the main path holds the main role for a second plain admission
 
 ### Pending Todos
 
@@ -484,8 +489,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T07:51:33.824Z
-Stopped at: Completed 24-04-PLAN.md
+Last session: 2026-12-03T08:22:55.632Z
+Stopped at: Completed 24-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
