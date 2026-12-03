@@ -150,7 +150,7 @@ Plans:
   4. No transition switches, resets or deletes anything in any checkout or worktree; when the default branch is checked out where baude cannot use it (for example another workspace's managed worktree, per #149), the default row shows that reason instead of a guessed branch
   5. For every repository and after each of the switches above, the TUI sidebar, the daemon `GET /rows` response and the PWA name the same default row on the same branch
 
-**Plans:** 5/8 plans executed
+**Plans:** 6/8 plans executed
 **UI hint**: yes
 
 Plans:
@@ -168,7 +168,7 @@ Plans:
 - [x] 24-06-PLAN.md — daemon poll pass with Git outside the lock, transition at reopen and admission, GET /rows `default` object, default_row_moved event
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 24-05-PLAN.md — TUI not-created default row, Enter creates it, held and unresolved reasons, D refused, no Main fallback, variant round-trip invariant
+- [x] 24-05-PLAN.md — TUI not-created default row, Enter creates it, held and unresolved reasons, D refused, no Main fallback, variant round-trip invariant
 - [ ] 24-07-PLAN.md — PWA labels and pending lines from the `default` object, escaped reasons, default_row_moved toast, remote client parse test
 
 **Wave 6** *(blocked on Wave 5 completion)*
@@ -215,7 +215,7 @@ Plans:
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
-| 24. Pinned Default Rows | v3.0 | 5/8 | In Progress | - |
+| 24. Pinned Default Rows | v3.0 | 6/8 | In Progress | - |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
