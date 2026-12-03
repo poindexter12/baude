@@ -651,6 +651,16 @@ fn short_branch(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
+/// Describe `repository`'s default row for every surface.
+pub fn describe_default(
+    state: &RepositoryState,
+    repository: RepositoryKey,
+    cached: Option<&DefaultRow>,
+) -> Option<DefaultDescription> {
+    let _ = (state, repository, cached);
+    None
+}
+
 #[allow(dead_code)]
 fn row_of(state: &RepositoryState, key: CheckoutKey) -> Option<&SavedCheckout> {
     state.checkouts.iter().find(|checkout| checkout.key == key)
@@ -665,7 +675,7 @@ mod tests {
     use crate::repository::{
         CheckoutLifecycle, PersistedPath, RepositoryHealth, RetainedSessionState, SavedRepository,
     };
-    use crate::testing::{self, git_in, DefaultRowRepo};
+    use crate::testing::{self, git_in, CommittedRepo, DefaultRowRepo};
 
     /// One case's root, redirect and workspace identity. Fields drop in
     /// declaration order, so the identity is restored while the root redirect
@@ -994,5 +1004,912 @@ mod tests {
             Some("refs/heads/main")
         );
         assert_saveable(&state);
+    }
+
+    // ---- Task 2: every holder of the default branch ----
+
+    /// A real clone whose main checkout is on `feature`, plus a linked
+    /// worktree of this workspace on `main` at `managed_worktree_dir(name)`.
+    fn main_off_default_with_linked(f: &Fixture, name: &str) -> (DefaultRowRepo, PathBuf) {
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let linked = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir(name),
+            &[],
+            Some("main"),
+        );
+        (repo, linked)
+    }
+
+    /// The upstream gains `release`, and the clone fetches it and records it
+    /// as origin/HEAD, so the resolved default becomes `release`.
+    fn move_remote_default_to_release(repo: &DefaultRowRepo) {
+        git_in(&repo.origin, &["branch", "release"]);
+        git_in(&repo.clone, &["fetch", "-q", "origin"]);
+        git_in(&repo.clone, &["remote", "set-head", "origin", "release"]);
+    }
+
+    fn config() -> PathBuf {
+        crate::persist::config_dir()
+    }
+
+    fn held(outcome: &DefaultOutcome) -> (&str, &HeldReason, Option<CheckoutKey>) {
+        match &outcome.default_row {
+            DefaultRow::Held {
+                branch,
+                reason,
+                retained,
+            } => (branch.as_str(), reason, *retained),
+            other => panic!("expected a held default, got {other:?}"),
+        }
+    }
+
+    fn roles(state: &RepositoryState) -> Vec<(CheckoutKey, CheckoutRole)> {
+        state
+            .checkouts
+            .iter()
+            .map(|checkout| (checkout.key, checkout.role))
+            .collect()
+    }
+
+    #[test]
+    fn holder_existing_linked_row_becomes_the_default_row() {
+        for managed_by_baude in [false, true] {
+            let f = Fixture::new(&format!("holder-existing-{managed_by_baude}"));
+            let (repo, linked) = main_off_default_with_linked(&f, "default");
+            let (mut state, repository) = saved_state(&repo);
+            let primary = push_row(
+                &mut state,
+                repository,
+                CheckoutRole::PrimaryDefault,
+                false,
+                &repo.clone,
+                Some("main"),
+            );
+            let existing = push_row(
+                &mut state,
+                repository,
+                CheckoutRole::ManagedBranch,
+                managed_by_baude,
+                &linked,
+                Some("main"),
+            );
+            let facts = gather(&state, repository);
+            let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+            assert_eq!(outcome.default_row, DefaultRow::Checkout(existing));
+            assert_eq!(outcome.adopted, None);
+            assert_eq!(
+                outcome.changes,
+                vec![
+                    RoleChange {
+                        checkout: primary,
+                        from: CheckoutRole::PrimaryDefault,
+                        to: CheckoutRole::Main,
+                    },
+                    RoleChange {
+                        checkout: existing,
+                        from: CheckoutRole::ManagedBranch,
+                        to: CheckoutRole::PrimaryDefault,
+                    },
+                ]
+            );
+            let promoted = row(&state, existing);
+            assert_eq!(promoted.role, CheckoutRole::PrimaryDefault);
+            assert_eq!(promoted.managed_by_baude, managed_by_baude);
+            assert_eq!(promoted.observed_branch.as_deref(), Some("refs/heads/main"));
+            assert_eq!(row(&state, primary).role, CheckoutRole::Main);
+            assert_eq!(
+                row(&state, primary).observed_branch.as_deref(),
+                Some("refs/heads/feature")
+            );
+            assert_saveable(&state);
+        }
+    }
+
+    #[test]
+    fn holder_unrowed_linked_worktree_is_adopted_as_the_default_row() {
+        let f = Fixture::new("holder-adopt");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        let adopted = outcome.adopted.expect("the unrowed worktree is adopted");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(adopted));
+        let new_row = row(&state, adopted);
+        assert_eq!(new_row.role, CheckoutRole::PrimaryDefault);
+        assert!(
+            !new_row.managed_by_baude,
+            "adoption never invents ownership"
+        );
+        assert_eq!(new_row.lifecycle(), &CheckoutLifecycle::Inactive);
+        assert_eq!(new_row.observed_path.to_path_buf(), linked);
+        assert_eq!(new_row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(new_row.session.branch.as_deref(), Some("main"));
+        assert!(new_row.session.is_worktree);
+        assert_saveable(&state);
+
+        let before = state.clone();
+        let again = apply_default_transition(&mut state, repository, &facts).expect("reapply");
+        assert_eq!(again.adopted, None);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+        assert_eq!(again.default_row, DefaultRow::Checkout(adopted));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn holder_default_held_by_another_workspace_is_held_with_its_reason() {
+        let f = Fixture::new("holder-other");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let base = crate::git::worktrees_base();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let foreign = add_worktree(
+            &repo.clone,
+            &base.join("other").join("default"),
+            &[],
+            Some("main"),
+        );
+        let (mut state, repository) = saved_state(&repo);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let mut facts = gather(&state, repository);
+        facts.scope = ManagedScope::new(base, "this");
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        let (branch, reason, retained) = held(&outcome);
+        assert_eq!(branch, "main");
+        assert_eq!(retained, None);
+        match reason {
+            HeldReason::OtherWorkspace(held) => {
+                assert_eq!(held.workspace, "other");
+                assert_eq!(held.path, foreign);
+            }
+            other => panic!("expected OtherWorkspace, got {other:?}"),
+        }
+        assert!(reason.to_string().contains("workspace other"), "{reason}");
+        assert_eq!(outcome.adopted, None);
+        assert_eq!(state.checkouts.len(), 1, "no row is created");
+        assert_eq!(row(&state, primary).role, CheckoutRole::Main);
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    #[test]
+    fn holder_suppressed_worktree_on_default_is_held_not_readopted() {
+        let f = Fixture::new("holder-suppressed");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let mut facts = gather(&state, repository);
+        facts.suppressed = vec![linked.clone()];
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        let (branch, reason, retained) = held(&outcome);
+        assert_eq!(branch, "main");
+        assert_eq!(
+            reason,
+            &HeldReason::RemovedFromBaude {
+                path: linked.clone()
+            }
+        );
+        assert_eq!(retained, None);
+        assert_eq!(outcome.adopted, None);
+        assert_eq!(state.checkouts.len(), 1);
+    }
+
+    #[test]
+    fn holder_removed_primary_with_nothing_on_default_is_removed() {
+        let f = Fixture::new("holder-removed");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let (mut state, repository) = saved_state(&repo);
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        let mut facts = gather(&state, repository);
+        facts.removed_primary = Some(f.root.join("gone-primary"));
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(outcome.default_row, DefaultRow::Removed);
+        assert_eq!(row(&state, primary).role, CheckoutRole::Main);
+        assert_saveable(&state);
+    }
+
+    #[test]
+    fn holder_unresolved_default_changes_no_roles() {
+        let f = Fixture::new("holder-unresolved");
+        let root = f.subdir("repo");
+        let spec = CommittedRepo {
+            branch: Some("trunk"),
+            file: "tracked",
+            contents: b"one\n",
+            name: "Test",
+            email: "test@example.com",
+            message: "initial",
+        };
+        testing::pushed_repo(&root.join("origin.git"), &root.join("repo"), &spec);
+        let snapshot = git::discover_repository(&root.join("repo")).unwrap();
+        let repo = DefaultRowRepo {
+            root: root.clone(),
+            origin: root.join("origin.git"),
+            clone: snapshot.main_worktree.clone(),
+            common_dir: snapshot.common_dir.clone(),
+        };
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("trunk"),
+        );
+        let facts = gather(&state, repository);
+        let error = facts
+            .default
+            .clone()
+            .expect_err("neither main nor master exists");
+        let before = state.clone();
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Unresolved {
+                reason: error.public_message()
+            }
+        );
+        assert!(outcome.changes.is_empty());
+        assert_eq!(outcome.adopted, None);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn holder_missing_default_worktree_is_retained_with_its_reason() {
+        let f = Fixture::new("holder-missing");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &linked,
+            Some("main"),
+        );
+        git_in(
+            &repo.clone,
+            &["worktree", "remove", linked.to_str().unwrap()],
+        );
+        git_in(&repo.clone, &["worktree", "prune"]);
+        let before = state.clone();
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        let expected_reason = HeldReason::Unusable {
+            path: linked.clone(),
+            locked: false,
+        };
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: expected_reason.clone(),
+                retained: Some(primary),
+            }
+        );
+        assert!(outcome.changes.is_empty());
+        assert_eq!(state, before);
+        let description = describe_default(&state, repository, Some(&outcome.default_row))
+            .expect("a description");
+        assert_eq!(description.state, DefaultState::Held);
+        assert_eq!(description.checkout, Some(primary));
+        assert_eq!(description.path, Some(linked));
+        assert_eq!(description.branch.as_deref(), Some("main"));
+        assert_eq!(description.reason, Some(expected_reason.to_string()));
+    }
+
+    #[test]
+    fn holder_missing_former_default_after_the_remote_default_changes() {
+        let f = Fixture::new("holder-missing-moved");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &linked,
+            Some("main"),
+        );
+        git_in(
+            &repo.clone,
+            &["worktree", "remove", linked.to_str().unwrap()],
+        );
+        git_in(&repo.clone, &["worktree", "prune"]);
+        move_remote_default_to_release(&repo);
+        let lifecycle = row(&state, primary).lifecycle().clone();
+        let facts = gather(&state, repository);
+        assert_eq!(
+            facts.default.as_ref().map(|d| d.local_branch.as_str()),
+            Ok("release")
+        );
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::NotCreated {
+                branch: "release".into()
+            }
+        );
+        let demoted = row(&state, primary);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert_eq!(demoted.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert!(demoted.managed_by_baude);
+        assert_eq!(demoted.lifecycle(), &lifecycle);
+        assert_saveable(&state);
+        let description = describe_default(&state, repository, Some(&outcome.default_row))
+            .expect("a description");
+        assert_eq!(description.state, DefaultState::NotCreated);
+        assert_eq!(description.branch.as_deref(), Some("release"));
+    }
+
+    #[test]
+    fn holder_locked_worktree_on_default_is_held_not_promoted() {
+        let f = Fixture::new("holder-locked");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        git_in(&repo.clone, &["worktree", "lock", linked.to_str().unwrap()]);
+        let locked_reason = HeldReason::Unusable {
+            path: linked.clone(),
+            locked: true,
+        };
+
+        // No row there: nothing is adopted.
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: locked_reason.clone(),
+                retained: None,
+            }
+        );
+        assert_eq!(outcome.adopted, None);
+        assert_eq!(state.checkouts.len(), 1);
+        let default = facts.default.clone().expect("default resolves");
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let refused = git::ensure_default_worktree(
+            &facts.snapshot,
+            &default,
+            &testing::managed_worktree_dir("never-created"),
+            &ManagedScope::active(),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(git::EnsureDefaultWorktreeError::HolderUnavailable { locked: true, .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+
+        // A ManagedBranch row there is not promoted.
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let branch_row = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::ManagedBranch,
+            false,
+            &linked,
+            Some("main"),
+        );
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: locked_reason.clone(),
+                retained: None,
+            }
+        );
+        assert_eq!(row(&state, branch_row).role, CheckoutRole::ManagedBranch);
+
+        // A PrimaryDefault row there is retained, unusable and unwritten.
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &linked,
+            Some("main"),
+        );
+        let before = state.clone();
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: locked_reason,
+                retained: Some(primary),
+            }
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn holder_locked_retained_default_with_a_stale_branch_names_the_resolved_branch() {
+        let f = Fixture::new("holder-locked-stale");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &linked,
+            Some("main"),
+        );
+        move_remote_default_to_release(&repo);
+        git_in(&linked, &["switch", "-q", "release"]);
+        git_in(&repo.clone, &["worktree", "lock", linked.to_str().unwrap()]);
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        let reason = HeldReason::Unusable {
+            path: linked.clone(),
+            locked: true,
+        };
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "release".into(),
+                reason: reason.clone(),
+                retained: Some(primary),
+            }
+        );
+        assert_eq!(
+            row(&state, primary).observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "no field of the retained row is written"
+        );
+        let description = describe_default(&state, repository, Some(&outcome.default_row))
+            .expect("a description");
+        assert_eq!(description.state, DefaultState::Held);
+        assert_eq!(description.checkout, Some(primary));
+        assert_eq!(description.branch.as_deref(), Some("release"));
+        assert_eq!(description.reason, Some(reason.to_string()));
+    }
+
+    #[test]
+    fn holder_prunable_worktree_on_default_is_held_not_adopted() {
+        let f = Fixture::new("holder-prunable");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        std::fs::remove_dir_all(&linked).unwrap();
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: HeldReason::Unusable {
+                    path: linked,
+                    locked: false,
+                },
+                retained: None,
+            }
+        );
+        assert_eq!(outcome.adopted, None);
+        assert_eq!(state.checkouts.len(), 1);
+    }
+
+    #[test]
+    fn holder_other_client_suppression_keeps_a_local_row_from_the_default() {
+        for (label, role, primary_entry) in [
+            ("branch", CheckoutRole::ManagedBranch, false),
+            ("primary", CheckoutRole::PrimaryDefault, false),
+            ("removed", CheckoutRole::PrimaryDefault, true),
+        ] {
+            let f = Fixture::new(&format!("holder-other-client-{label}"));
+            let (repo, linked) = main_off_default_with_linked(&f, "default");
+            let (mut state, repository) = saved_state(&repo);
+            push_row(
+                &mut state,
+                repository,
+                CheckoutRole::Main,
+                false,
+                &repo.clone,
+                Some("feature"),
+            );
+            let kept = push_row(&mut state, repository, role, true, &linked, Some("main"));
+            let lifecycle = row(&state, kept).lifecycle().clone();
+            // The other client's removal writes the shared store and leaves
+            // this client's row in place.
+            if primary_entry {
+                crate::suppression::suppress_primary(&config(), &linked, &repo.common_dir, 1)
+                    .unwrap();
+            } else {
+                crate::suppression::suppress(&config(), &linked, &repo.common_dir, 1).unwrap();
+            }
+            let facts = gather(&state, repository);
+            let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+            if primary_entry {
+                assert_eq!(outcome.default_row, DefaultRow::Removed, "{label}");
+            } else {
+                assert_eq!(
+                    outcome.default_row,
+                    DefaultRow::Held {
+                        branch: "main".into(),
+                        reason: HeldReason::RemovedFromBaude {
+                            path: linked.clone()
+                        },
+                        retained: None,
+                    },
+                    "{label}"
+                );
+            }
+            let kept_row = row(&state, kept);
+            assert_eq!(kept_row.role, CheckoutRole::ManagedBranch, "{label}");
+            assert!(kept_row.managed_by_baude, "{label}");
+            assert_eq!(kept_row.lifecycle(), &lifecycle, "{label}");
+            assert_eq!(outcome.adopted, None, "{label}");
+            assert_saveable(&state);
+        }
+    }
+
+    #[test]
+    fn holder_gather_refuses_a_main_folder_from_another_repository() {
+        let f = Fixture::new("holder-identity");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (state, repository) = saved_state(&repo);
+        let before = state.clone();
+        std::fs::rename(&repo.clone, repo.root.join("clone-aside")).unwrap();
+        let other = f.root.join("other");
+        testing::committed_repo(
+            &other,
+            &CommittedRepo {
+                branch: Some("main"),
+                file: "other",
+                contents: b"other\n",
+                name: "Test",
+                email: "test@example.com",
+                message: "other",
+            },
+        );
+        git_in(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "intruder",
+                repo.clone.to_str().unwrap(),
+            ],
+        );
+        let other_common = git::discover_repository(&other).unwrap().common_dir;
+        let saved = &state.repositories[0];
+        let result = gather_default_facts(
+            &saved.observed_main_worktree.to_path_buf(),
+            &saved.observed_common_dir.to_path_buf(),
+        );
+        match result {
+            Err(GatherDefaultError::IdentityChanged {
+                expected_common_dir,
+                observed_common_dir,
+                ..
+            }) => {
+                assert_eq!(expected_common_dir, repo.common_dir);
+                assert_eq!(observed_common_dir, other_common);
+            }
+            other => panic!("expected IdentityChanged, got {other:?}"),
+        }
+        let _ = repository;
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn holder_unverified_linked_worktree_is_held_not_promoted() {
+        let replacement = CommittedRepo {
+            branch: Some("main"),
+            file: "impostor",
+            contents: b"impostor\n",
+            name: "Test",
+            email: "test@example.com",
+            message: "impostor",
+        };
+        for (label, role) in [
+            ("none", None),
+            ("branch", Some(CheckoutRole::ManagedBranch)),
+            ("primary", Some(CheckoutRole::PrimaryDefault)),
+        ] {
+            let f = Fixture::new(&format!("holder-unverified-{label}"));
+            let (repo, linked) = main_off_default_with_linked(&f, "default");
+            std::fs::remove_dir_all(&linked).unwrap();
+            testing::committed_repo(&linked, &replacement);
+            let (mut state, repository) = saved_state(&repo);
+            push_row(
+                &mut state,
+                repository,
+                CheckoutRole::Main,
+                false,
+                &repo.clone,
+                Some("feature"),
+            );
+            let at_linked = role
+                .map(|role| push_row(&mut state, repository, role, false, &linked, Some("main")));
+            let facts = gather(&state, repository);
+            match &facts.holder_check {
+                Some((path, Err(_))) => assert_eq!(path, &linked, "{label}"),
+                other => panic!("{label}: expected a failed holder check, got {other:?}"),
+            }
+            let roles_before = roles(&state);
+            let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+            let retained = if role == Some(CheckoutRole::PrimaryDefault) {
+                at_linked
+            } else {
+                None
+            };
+            assert_eq!(
+                outcome.default_row,
+                DefaultRow::Held {
+                    branch: "main".into(),
+                    reason: HeldReason::Unverified {
+                        path: linked.clone()
+                    },
+                    retained,
+                },
+                "{label}"
+            );
+            assert_eq!(outcome.adopted, None, "{label}");
+            assert_eq!(roles(&state), roles_before, "{label}");
+        }
+
+        // An intact holder verifies and becomes the default.
+        let f = Fixture::new("holder-unverified-intact");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let existing = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::ManagedBranch,
+            false,
+            &linked,
+            Some("main"),
+        );
+        let facts = gather(&state, repository);
+        assert!(
+            matches!(&facts.holder_check, Some((path, Ok(()))) if path == &linked),
+            "{:?}",
+            facts.holder_check
+        );
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(outcome.default_row, DefaultRow::Checkout(existing));
+    }
+
+    #[test]
+    fn holder_suppressed_locked_retained_row_is_not_retained() {
+        let f = Fixture::new("holder-suppressed-locked");
+        let (repo, linked) = main_off_default_with_linked(&f, "default");
+        git_in(&repo.clone, &["worktree", "lock", linked.to_str().unwrap()]);
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let primary = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            true,
+            &linked,
+            Some("main"),
+        );
+        let lifecycle = row(&state, primary).lifecycle().clone();
+        crate::suppression::suppress(&config(), &linked, &repo.common_dir, 1).unwrap();
+        let facts = gather(&state, repository);
+        let outcome = apply_default_transition(&mut state, repository, &facts).expect("apply");
+        assert_eq!(
+            outcome.default_row,
+            DefaultRow::Held {
+                branch: "main".into(),
+                reason: HeldReason::RemovedFromBaude {
+                    path: linked.clone()
+                },
+                retained: None,
+            }
+        );
+        let demoted = row(&state, primary);
+        assert_eq!(demoted.role, CheckoutRole::ManagedBranch);
+        assert!(demoted.managed_by_baude);
+        assert_eq!(demoted.lifecycle(), &lifecycle);
+        assert_saveable(&state);
+    }
+
+    #[test]
+    fn holder_owned_default_removed_by_one_client_reads_removed_in_both() {
+        let f = Fixture::new("holder-paired-removal");
+        let (repo, linked) = main_off_default_with_linked(&f, "repository-1/primary-9");
+        let shaped = |main_branch: &str| {
+            let (mut state, repository) = saved_state(&repo);
+            push_row(
+                &mut state,
+                repository,
+                CheckoutRole::Main,
+                false,
+                &repo.clone,
+                Some(main_branch),
+            );
+            let primary = push_row(
+                &mut state,
+                repository,
+                CheckoutRole::PrimaryDefault,
+                true,
+                &linked,
+                Some("main"),
+            );
+            (state, repository, primary)
+        };
+        let (mut daemon, daemon_repository, daemon_primary) = shaped("feature");
+        let (mut tui, tui_repository, tui_primary) = shaped("feature");
+
+        crate::removal::remove(
+            &mut daemon,
+            crate::removal::RemovalTarget::Checkout(daemon_primary),
+            &mut Vec::new(),
+            |_: &crate::persist::StateFile| Ok(()),
+        )
+        .expect("core removal of the owned default");
+        assert!(!linked.exists(), "the owned default's folder is deleted");
+        assert!(row(&tui, tui_primary).role == CheckoutRole::PrimaryDefault);
+
+        let facts = gather(&daemon, daemon_repository);
+        assert!(facts.is_removed_primary(&linked));
+        let daemon_outcome =
+            apply_default_transition(&mut daemon, daemon_repository, &facts).expect("daemon");
+        let tui_outcome = apply_default_transition(&mut tui, tui_repository, &facts).expect("tui");
+        assert_eq!(daemon_outcome.default_row, DefaultRow::Removed);
+        assert_eq!(tui_outcome.default_row, DefaultRow::Removed);
+        assert_eq!(row(&tui, tui_primary).role, CheckoutRole::ManagedBranch);
+        for (state, repository, outcome) in [
+            (&daemon, daemon_repository, &daemon_outcome),
+            (&tui, tui_repository, &tui_outcome),
+        ] {
+            let description = describe_default(state, repository, Some(&outcome.default_row))
+                .expect("a description");
+            assert_eq!(description.state, DefaultState::Removed);
+            assert_saveable(state);
+        }
+    }
+
+    #[test]
+    fn holder_refused_transition_leaves_state_unchanged() {
+        let f = Fixture::new("holder-refused");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let stray_path = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("stray"),
+            &["-b", "topic/stray"],
+            None,
+        );
+        let (mut state, repository) = saved_state(&repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &repo.clone,
+            Some("main"),
+        );
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &stray_path,
+            Some("topic/stray"),
+        );
+        assert_saveable(&state);
+        git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let facts = gather(&state, repository);
+        let before = state.clone();
+        let result = apply_default_transition(&mut state, repository, &facts);
+        assert!(
+            matches!(result, Err(DefaultTransitionError::Refused(_))),
+            "{result:?}"
+        );
+        assert_eq!(state, before);
     }
 }
