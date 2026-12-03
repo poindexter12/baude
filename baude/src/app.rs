@@ -1068,6 +1068,11 @@ pub struct App {
     /// its creation and the save (plan 24-05 compensation-failure seam).
     #[cfg(test)]
     created_default_hook_for_test: Option<CreatedDefaultHook>,
+    /// Runs once, right after admission or a refresh has read the Git facts
+    /// its default-row transition decides from, so a test can land a
+    /// `git switch` after the facts were read (review 24 WR-04 seam).
+    #[cfg(test)]
+    after_default_facts_hook_for_test: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     spawn_error_for_test: Option<String>,
     #[cfg(test)]
@@ -1380,6 +1385,8 @@ impl App {
             atomic_failure_for_test: None,
             #[cfg(test)]
             created_default_hook_for_test: None,
+            #[cfg(test)]
+            after_default_facts_hook_for_test: None,
             #[cfg(test)]
             spawn_error_for_test: None,
             #[cfg(test)]
@@ -2921,7 +2928,9 @@ impl App {
         // derivation, so naming a removed primary's own folder derives it
         // again here.
         self.lift_suppression(path);
-        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen)
+        // The common directory is known only once `snapshot` is read, so no
+        // fingerprint can predate it; admission publishes its entry due.
+        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen, None)
     }
 
     /// The repository row for `snapshot`'s common dir, pushed with health
@@ -3003,11 +3012,20 @@ impl App {
     /// it names a checkout; otherwise nothing, with a message. A removed
     /// default follows the same rule and also shows the removed message;
     /// opening a sibling lifts no suppression.
+    ///
+    /// `fingerprint` is the repository's [`default_row::head_fingerprint`]
+    /// as the caller took it before it discovered `snapshot`, when it knew
+    /// the common directory beforehand. The published entry must never
+    /// claim a fingerprint taken after the facts it decided, or a switch in
+    /// between would read as already seen (review 24 WR-04). With none, the
+    /// fingerprint is taken here and the entry is published already due, so
+    /// the next check or reopen gathers once more.
     fn admit_with(
         &mut self,
         snapshot: git::RepositorySnapshot,
         default: DefaultChoice,
         open: PrimaryOpen,
+        fingerprint: Option<HeadFingerprint>,
     ) -> Result<Option<u64>> {
         let state_before = self.repository_state.clone();
         let common = PersistedPath::from_path(&snapshot.common_dir);
@@ -3060,7 +3078,14 @@ impl App {
             },
             PrimaryOpen::SaveOnly => None,
         };
-        let fingerprint = default_row::head_fingerprint(&snapshot.common_dir);
+        #[cfg(test)]
+        if let Some(hook) = self.after_default_facts_hook_for_test.take() {
+            hook();
+        }
+        let (fingerprint, due_at_once) = match fingerprint {
+            Some(fingerprint) => (fingerprint, false),
+            None => (default_row::head_fingerprint(&snapshot.common_dir), true),
+        };
         let live_before = self.live_branches(repository_key);
         if let Err(error) = self.admit_existing_worktrees(repository_key, &snapshot) {
             self.repository_state = state_before;
@@ -3074,6 +3099,7 @@ impl App {
             repository_key,
             &facts,
             fingerprint,
+            due_at_once,
             state_before,
             live_before,
         ) {
@@ -7336,6 +7362,9 @@ impl App {
         // selects the new checkout and restores pane focus before it returns,
         // so selection and focus are captured before anything can move them.
         let (prev_sel, prev_focus) = (self.selected_id, self.focus);
+        // Before discovery, so the admission's entry never claims to have
+        // seen a switch that landed after its facts (review 24 WR-04).
+        let fingerprint = default_row::head_fingerprint(identity.common_dir());
         let fresh = match git::discover_repository(&path) {
             Ok(fresh)
                 if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
@@ -7373,7 +7402,12 @@ impl App {
                 };
                 self.lift_suppression(&path);
                 self.set_message(format!("{name}: {}", default.summary()));
-                self.admit_with(fresh, DefaultChoice::Recorded, PrimaryOpen::Reopen)
+                self.admit_with(
+                    fresh,
+                    DefaultChoice::Recorded,
+                    PrimaryOpen::Reopen,
+                    Some(fingerprint),
+                )
             }
             Err(error) => {
                 self.refuse_add(&path, &fresh, &name, &error);
@@ -7571,6 +7605,11 @@ impl App {
                 return;
             }
         };
+        // Before discovery, never after: the published entry must not claim
+        // to have seen a switch that lands once the facts are read (review 24
+        // WR-04). The proposal written below changes it too, so the next
+        // check regathers once over the recorded refs.
+        let fingerprint = default_row::head_fingerprint(identity.common_dir());
         let fresh = match git::discover_repository(&main_worktree) {
             Ok(fresh)
                 if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
@@ -7584,6 +7623,10 @@ impl App {
                 return;
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = self.after_default_facts_hook_for_test.take() {
+            hook();
+        }
         // A proposal Git refuses to apply, for example over a stale
         // `HEAD.lock`, is a refusal like one the remote gave, so it takes
         // the same arm: the default checkout is checked again and a
@@ -7606,10 +7649,9 @@ impl App {
         let mut transitioned = None;
         if has_rows {
             self.forget_default_row(repository);
-            let fingerprint = default_row::head_fingerprint(&fresh.common_dir);
             let offline = git::resolve_default_branch(&fresh);
             let facts = DefaultFacts::read_verified(fresh.clone(), offline);
-            match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+            match self.apply_default_facts_reserved(repository, &facts, fingerprint.clone()) {
                 Ok(applied) => transitioned = Some((applied.outcome.default_row, facts.default)),
                 Err(error) => {
                     let prefix = match &result {
@@ -7656,9 +7698,12 @@ impl App {
                     // Creation); the transition resolves offline over the
                     // refs just recorded.
                     let offline = git::resolve_default_branch(&fresh);
-                    if let Err(error) =
-                        self.admit_with(fresh, DefaultChoice::Recorded, PrimaryOpen::SaveOnly)
-                    {
+                    if let Err(error) = self.admit_with(
+                        fresh,
+                        DefaultChoice::Recorded,
+                        PrimaryOpen::SaveOnly,
+                        Some(fingerprint),
+                    ) {
                         self.set_message(format!("{summary}; {error}"));
                         return;
                     }
@@ -9850,6 +9895,10 @@ impl App {
                 ));
                 return Ok(None);
             };
+            // Taken before the facts, never after them, so a switch that
+            // lands once they are read leaves the published entry due
+            // (review 24 WR-04).
+            let fingerprint = default_row::head_fingerprint(&common_dir);
             let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
                 Ok(facts) => facts,
                 Err(error) => {
@@ -9905,7 +9954,11 @@ impl App {
                     Err(error) if error.replacement_committed() => {
                         // The durable file holds the new state.
                         self.persistence_dirty = true;
-                        self.publish_opened_default(repository, &common_dir, &opened.outcome);
+                        self.publish_opened_default(
+                            repository,
+                            fingerprint.clone(),
+                            &opened.outcome,
+                        );
                         self.set_message(format!(
                             "{name}: the default worktree was saved but the state file may not be durable: {error}; repair persistence, then press enter to open it"
                         ));
@@ -9938,7 +9991,7 @@ impl App {
                 ));
                 return Ok(None);
             }
-            self.publish_opened_default(repository, &common_dir, &opened.outcome);
+            self.publish_opened_default(repository, fingerprint.clone(), &opened.outcome);
             opened.checkout
         };
         let runtime = self.ensure_primary(checkout)?;
@@ -9947,12 +10000,15 @@ impl App {
         Ok(runtime)
     }
 
-    /// Publish what `open_pending_default` saved, with a fresh fingerprint,
-    /// through the one publication point.
+    /// Publish what `open_pending_default` saved, through the one
+    /// publication point, under the `fingerprint` taken before its facts
+    /// were gathered. A worktree it created changes the fingerprint, so the
+    /// next check regathers once and sees any switch that landed meanwhile
+    /// (review 24 WR-04).
     fn publish_opened_default(
         &mut self,
         repository: RepositoryKey,
-        common_dir: &Path,
+        fingerprint: HeadFingerprint,
         outcome: &DefaultOutcome,
     ) {
         let name = self.repository_name(repository);
@@ -9964,7 +10020,7 @@ impl App {
         self.publish_default(
             repository,
             DefaultCacheEntry {
-                fingerprint: default_row::head_fingerprint(common_dir),
+                fingerprint,
                 row: Some(outcome.default_row.clone()),
                 checked_at_ms: now_unix_ms(),
             },
@@ -10157,7 +10213,7 @@ impl App {
     ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
         let baseline = self.repository_state.clone();
         let live_before = self.live_branches(repository);
-        self.commit_default_transition(repository, facts, fingerprint, baseline, live_before)
+        self.commit_default_transition(repository, facts, fingerprint, false, baseline, live_before)
     }
 
     /// [`App::apply_default_facts_reserved`] against a `baseline` the caller
@@ -10166,11 +10222,15 @@ impl App {
     /// transition are saved, or rolled back, together (review 24-04 cycle 2
     /// HIGH). A refusal or a failed save restores `baseline` and
     /// `live_before`.
+    ///
+    /// `due_at_once` publishes the entry already due, for a caller whose
+    /// `fingerprint` could only be taken after its facts were read.
     fn commit_default_transition(
         &mut self,
         repository: RepositoryKey,
         facts: &DefaultFacts,
         fingerprint: HeadFingerprint,
+        due_at_once: bool,
         baseline: RepositoryState,
         live_before: Vec<(u64, Option<String>)>,
     ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
@@ -10207,7 +10267,7 @@ impl App {
         let entry = DefaultCacheEntry {
             fingerprint,
             row: Some(outcome.default_row.clone()),
-            checked_at_ms: now_unix_ms(),
+            checked_at_ms: if due_at_once { 0 } else { now_unix_ms() },
         };
         let messages: Vec<String> = outcome
             .notices
@@ -24952,6 +25012,86 @@ mod tests {
             Some(baude_core::default_row::DefaultRow::Removed),
             "{default:?}"
         );
+    }
+
+    /// Review 24 WR-04: a `git switch` that lands after admission read its
+    /// facts and before anything else looks is still seen by the next
+    /// check, because the published entry never claims a fingerprint taken
+    /// after the facts it decided.
+    #[test]
+    fn default_row_switch_after_admission_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("default-late-switch-admission");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let late = clone.clone();
+        app.after_default_facts_hook_for_test = Some(Box::new(move || {
+            git(&late, &["switch", "-q", "-c", "feature"]);
+        }));
+        let admitted = app
+            .admit_repository(&clone)
+            .map_err(|error| error.to_string());
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        tick_now(&mut app);
+        let main = row_at_path(&app, &clone).expect("the main row");
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(admitted.is_ok(), "{admitted:?}");
+        assert_eq!(main.role, CheckoutRole::Main, "{main:?}");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// Review 24 WR-04: the same for a refresh, whose transition decides
+    /// from the snapshot it discovered.
+    #[test]
+    fn default_row_switch_after_refresh_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("default-late-switch-refresh");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, repository) = refresh_app(&fixture);
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let late = clone.clone();
+        app.after_default_facts_hook_for_test = Some(Box::new(move || {
+            git(&late, &["switch", "-q", "-c", "feature"]);
+        }));
+        press_on_repository(&mut app, repository, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        tick_now(&mut app);
+        let main = row_at_path(&app, &clone).expect("the main row");
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(main.role, CheckoutRole::Main, "{main:?}");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// Review 24 WR-04: a switch of the default worktree Enter just created,
+    /// landing before its save and publication, is seen by the next check,
+    /// which demotes it with the PIN-03 notice.
+    #[test]
+    fn pending_default_switch_after_enter_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("pending-late-switch");
+        let (mut app, _state_root, _clone, repository) = pending_default_app(&fixture);
+        app.created_default_hook_for_test = Some(Box::new(|path: &Path| {
+            git(path, &["switch", "-q", "-c", "other"]);
+        }));
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let key = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|row| row.managed_by_baude)
+            .map(|row| row.key);
+        tick_now(&mut app);
+        let row = key.map(|key| checkout_row_by_key(&app, key).clone());
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        let row = row.expect("Enter created the default worktree");
+        assert_eq!(row.role, CheckoutRole::ManagedBranch, "{row:?}");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(default, Some(not_created("main")));
     }
 
     /// Review 24-04 cycle 3 HIGH: when the confirm-time transition's save
