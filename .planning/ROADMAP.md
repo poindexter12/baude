@@ -92,7 +92,7 @@ MILESTONES.md.
 **Naming:** "v3" in the requirements means baude 3.0. The state file baude 3.0 writes is schema 4; today's state is schema 3 (`SCHEMA_VERSION` in `baude-core/src/persist.rs`).
 
 - [x] **Phase 23: Remote-Authoritative Default Branch** - The default branch comes from the remote's own HEAD, then `<remote>/main` or `<remote>/master`, never from the branch a checkout happens to be on (completed 2026-12-01)
-- [ ] **Phase 24: Pinned Default Rows** - A `git switch` no longer drags the default row off the default branch, and TUI, daemon and PWA agree on it
+- [x] **Phase 24: Pinned Default Rows** - A `git switch` no longer drags the default row off the default branch, and TUI, daemon and PWA agree on it (completed 2026-12-03)
 - [ ] **Phase 25: v3 State Migration** - Drifted default rows in existing state move to the default branch on first load, crash-safe and with a v2 backup
 - [ ] **Phase 26: Validation and v3.0.0 Release** - Proven on realistic fixtures and on live state, documented as breaking, shipped as v3.0.0
 
@@ -150,7 +150,7 @@ Plans:
   4. No transition switches, resets or deletes anything in any checkout or worktree; when the default branch is checked out where baude cannot use it (for example another workspace's managed worktree, per #149), the default row shows that reason instead of a guessed branch
   5. For every repository and after each of the switches above, the TUI sidebar, the daemon `GET /rows` response and the PWA name the same default row on the same branch
 
-**Plans:** 8/8 plans executed
+**Plans:** 8/8 plans complete
 **UI hint**: yes
 
 Plans:
@@ -215,7 +215,7 @@ Plans:
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
-| 24. Pinned Default Rows | v3.0 | 8/8 | In Progress | - |
+| 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
 | 25. v3 State Migration | v3.0 | 0/? | Not started | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 

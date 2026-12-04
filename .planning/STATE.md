@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v3.0
 milestone_name: Default Branch Fidelity
-current_phase: 24
-current_phase_name: Pinned Default Rows
-current_plan: 8
-status: verifying
-stopped_at: Completed 24-08-PLAN.md; human check pending
-last_updated: "2026-12-03T09:39:42.901Z"
+current_phase: 25
+current_phase_name: v3 State Migration
+current_plan: Not started
+status: planning
+stopped_at: Phase 24 complete, ready to plan Phase 25
+last_updated: "2026-12-04T00:56:50.016Z"
 last_activity: 2026-12-03
-last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: 33ad700c0833199a806f18c2e5fa694e51b387ed
+last_activity_desc: Phase 24 complete, transitioned to Phase 25
+state_head: 01cb3c772264e2772de76e61667143f03ed526e6
 progress:
   total_phases: 4
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 15
   completed_plans: 15
-  percent: 25
+  percent: 50
 ---
 
 # Project State
@@ -30,13 +30,13 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 24 — Pinned Default Rows
-Current Plan: 8
+Phase: 25 — v3 State Migration
+Current Plan: Not started
 Total Plans in Phase: 8
-Status: Phase complete — ready for verification
-Last activity: 2026-12-03 — Completed 24-05; plans 24-01 to 24-06 done, 24-07 next
+Status: Ready to plan
+Last activity: 2026-12-03 — Phase 24 complete, transitioned to Phase 25
 
-Progress: [███░░░░░░░] 25%
+Progress: [█████░░░░░] 50%
 
 
 ## Performance Metrics
@@ -67,6 +67,7 @@ Progress: [███░░░░░░░] 25%
 | 22.1 | 11 | - | - |
 | 22 | 8 | - | - |
 | 23 | 7 | - | - |
+| 24 | 8 | - | - |
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
@@ -501,7 +502,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-03T09:39:42.789Z
-Stopped at: Completed 24-08-PLAN.md; human check pending
+Stopped at: Phase 24 complete, ready to plan Phase 25
 Resume file: None
 
 ## Operator Next Steps
