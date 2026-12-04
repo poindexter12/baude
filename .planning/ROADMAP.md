@@ -193,16 +193,16 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 25-01-PLAN.md — tracer: the loader reports schema 3, one baude-core function secures a usable backup, applies the Phase 24 rule and writes the staged file once at schema 4 itself, wired at the TUI and daemon load; usable-backup rule with no-replace publication, loader edges, newer-version refusal, GATE_LINUX_TARGET_DIR
+- [ ] 25-01-PLAN.md — tracer: the loader reports schema 3 through a source only the locked loader builds, one baude-core function secures a usable backup, applies the Phase 24 rule and writes the staged file once at schema 4 itself, wired at the TUI and daemon load; usable-backup rule, backup published only whole by hard link or exclusive rename else refused, migration temp namespace on every attempt, unconfirmed read-back, newer-version refusal, GATE_LINUX_TARGET_DIR
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 25-02-PLAN.md — per-repository outcomes over every audit shape, held and unresolved counted as left, record-stage rollback, the one four-form message, the schema 3 golden produced at v2.8.1
 - [ ] 25-03-PLAN.md — leak scanner reads the `.schema3.bak` backup by the writer's usable-backup rule as a reference source, and unmigrated schema 3 files; unusable backups, look-alikes and crash temps stay uncertain
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 25-04-PLAN.md — TUI: seeded defaults with no tick, one message drawn after restore and behind restore errors, left reasons in the info modal, failure blocks with a retry hint, no second migration
-- [ ] 25-05-PLAN.md — daemon: GET /rows right on the first request with zero gathers after, one log line naming left repositories, degraded write checked at the migration boundary, failure blocks with a retry hint
-- [ ] 25-06-PLAN.md — crash safety: every stop point, an adoption replay, and a real SIGKILL before the write and inside the atomic writer relaunch to the uninterrupted result; the mid-write orphan is cleared; the first backup survives a downgrade and re-upgrade
+- [ ] 25-04-PLAN.md — TUI: seeded defaults with no tick, one message in its own status-notice slot held from its first drawn frame and queued behind restore errors kept apart from progress, left reasons in the info modal, failure blocks with the right hint ahead of every recovery, no second migration
+- [ ] 25-05-PLAN.md — daemon: GET /rows right on the first request with no repeat gather for unchanged seeded repositories, a migration note on every repository left with no default row drawn by the PWA, one log line naming left repositories, degraded write checked at the migration boundary, failure blocks with the right hint
+- [ ] 25-06-PLAN.md — crash safety: every stop point, an adoption replay, and a real SIGKILL before the write, inside the atomic writer, mid backup temp write and after a temp-name collision relaunch to the uninterrupted result with no manual step; every orphan is cleared; the first backup survives a downgrade and re-upgrade
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 25-07-PLAN.md — the released v2.8.1 run handed to Phase 26 as a success criterion; workspace run of every migration and default-row test; scripts/gate.sh and scripts/gate.sh --linux on one final commit
