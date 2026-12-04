@@ -407,7 +407,9 @@ pub enum MigrationStop { AfterBackupTemp, AfterBackupLink, AfterTransitions }
 | A6 | About 20-60 ms of Git per repository during migration | Pitfall 9 | A slow first v3 launch, once. |
 | A7 | The v2.8.1 advice "repair or move the named state file" is wrong for a downgrade, and Phase 26 docs should correct it | v2.8.1 section | Documentation only. |
 
-## Open Questions
+## Open Questions (RESOLVED)
+
+RESOLVED: all four are settled in 25-CONTEXT.md under Research follow-ups.
 
 1. **Held versus "stays as it was" (MIGR-03).**
    - What we know: under the Phase 24 rule a drifted default row whose default branch is held elsewhere is demoted. The checkout row, its session and its branch are kept. Only its role changes, and the default line shows the held reason.
