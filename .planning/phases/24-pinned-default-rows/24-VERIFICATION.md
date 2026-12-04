@@ -1,7 +1,7 @@
 ---
 phase: 24-pinned-default-rows
 verified: 2026-12-03T11:47:44Z
-status: human_needed
+status: passed
 score: 5/5 must-haves verified
 covered_files:
   - ".planning/phases/24-pinned-default-rows/24-01-PLAN.md"
@@ -63,7 +63,7 @@ human_verification:
 
 **Phase Goal:** A repository's default row stays on the default branch through any `git switch` in any checkout or worktree, without baude ever moving the user's branches, and the TUI, the daemon and the PWA show the same default row because the rule lives in shared `baude-core` lifecycle code.
 **Verified:** 2026-12-03T11:47:44Z
-**Status:** human_needed
+**Status:** passed, human verification approved 2026-12-04T00:56:43Z
 **Re-verification:** No, initial verification
 **Tree:** HEAD 16a0d77. Its only change after e07b668, where both gates passed, is `24-REVIEW-FIX.md` (checked with `git diff --stat e07b668..HEAD`).
 
