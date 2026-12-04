@@ -22,6 +22,12 @@ The first load under baude 3.0 moves every drifted default row in existing TUI s
 ### Announcement
 - The TUI shows one status message after migration, naming how many default rows moved and the backup path, for example `moved 3 default rows to their default branch; backup at <path>`. The daemon logs one line with the same content. Rows that could not move show their reason on the row itself, as Phase 24 already does.
 
+### Research follow-ups (2026-12-03)
+- Held default: migration follows the Phase 24 rule exactly. A drifted row whose default branch is held elsewhere stops being the default, and the default line shows held with the reason. Migration and the running app agree, so nothing changes again on the next check.
+- The announcement appears even when no default rows moved, with the backup path, for example `state upgraded to schema 4; no default rows moved; backup at <path>`.
+- The announcement also counts rows left as they were, for example `moved 3 default rows, left 1 as it was; backup at <path>`. The daemon log line names each repository left and why.
+- An existing backup is never overwritten, including after a downgrade and re-upgrade; the first backup is kept.
+
 ### Decided autonomously
 - [Where it runs] Q: 'Inside the file loader or after load?' → Selected: 'After load, where Git facts can be gathered, using the Phase 24 shared rule in baude-core (gather_default_facts and apply_default_facts) for every repository; the loader only reports that the file was schema 3' — internal call order, changeable before release.
 - [Crash safety] Q: 'How is a crash part-way handled?' → Selected: 'Backup first, all transitions in memory on a clone, then one atomic save at schema 4; until that save lands the file is still schema 3, so the next launch reruns the migration from the start and the Phase 24 transitions are idempotent' — uses the existing atomic save; no new file format.
