@@ -189,7 +189,23 @@ Plans:
   3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
   4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
 
-**Plans**: TBD
+**Plans:** 7 plans
+
+Plans:
+**Wave 1**
+- [ ] 25-01-PLAN.md — tracer: the loader reports schema 3, one baude-core function backs up, applies the Phase 24 rule and saves once at schema 4, wired at the TUI and daemon load; loader and backup-writer edges, newer-version refusal
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 25-02-PLAN.md — per-repository outcomes over every audit shape, held and unresolved counted as left, the one four-form message, the schema 3 golden pin
+- [ ] 25-03-PLAN.md — leak scanner reads the `.schema3.bak` backup as a reference source and unmigrated schema 3 files; look-alikes stay uncertain
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 25-04-PLAN.md — TUI: seeded defaults with no tick, one message after Phase A, failure blocks with a retry hint, no second migration
+- [ ] 25-05-PLAN.md — daemon: GET /rows right on the first request, one log line naming left repositories, failure blocks with a retry hint
+- [ ] 25-06-PLAN.md — crash safety: every stop point and a real SIGKILL relaunch to the uninterrupted result; the first backup survives a downgrade and re-upgrade
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 25-07-PLAN.md — workspace run of every migration and default-row test; scripts/gate.sh and scripts/gate.sh --linux on one final commit
 
 ### Phase 26: Validation and v3.0.0 Release
 
@@ -216,7 +232,7 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
-| 25. v3 State Migration | v3.0 | 0/? | Not started | - |
+| 25. v3 State Migration | v3.0 | 0/7 | Planned | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
 ## Backlog
