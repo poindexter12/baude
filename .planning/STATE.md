@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
-current_plan: Not started
-status: planning
-stopped_at: Completed 25-01-PLAN.md
-last_updated: "2026-12-06T21:38:44.295Z"
-last_activity: 2026-12-03
+current_plan: 3
+status: executing
+stopped_at: Completed 25-02-PLAN.md
+last_updated: "2026-12-06T22:51:48.781Z"
+last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 8f4a83a9ada93bb325f654fb9c8b74f15924ece7
+state_head: b2ad9471fbea17b50be7457cf39c1de6f0ebfcb3
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 16
+  completed_plans: 17
   percent: 50
 ---
 
@@ -31,9 +31,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 7
-Status: In progress
+Status: Ready to execute
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
 
 Progress: [█████░░░░░] 50%
@@ -153,6 +153,7 @@ Progress: [█████░░░░░] 50%
 | Phase 24 P07 | 10min | 2 tasks | 4 files |
 | Phase 24 P08 | 16min | 2 tasks | 3 files |
 | Phase 25 P01 | 23h 2m wall clock | 3 tasks | 9 files |
+| Phase 25 P02 | 53 min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -400,6 +401,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: 25-01: v1, v2 and legacy conversions save at schema 3 and load as NeedsDefaultMigration, so no load path stamps schema 4 without the default-row migration
 - [Phase 25]: 25-01: the schema 3 backup is published only whole, by hard_link, else renamex_np RENAME_EXCL or renameat2 RENAME_NOREPLACE, else the migration refuses before the name exists
 - [Phase 25]: 25-01: migration temps live in .{file}.schema4.tmp- and .{file}.schema3.bak.tmp-, swept only under the workspace lock, after a committed write and on every locked schema 4 load
+- [Phase 25]: 25-02: an Unresolved default counts as left whatever was demoted; Held and Removed count as left only after a PrimaryDefault demotion, so an already-held default with nothing to move stays Unchanged
+- [Phase 25]: 25-02: the left clauses live in the one shared MigrationReport::message, so the TUI shows the same left names and reasons the daemon logs
+- [Phase 25]: 25-02: the schema 3 golden comes from the v2.8.1 tag, commit 0c64963, built in a scratch worktree; its builder and capture test are in 25-02-SUMMARY.md
 
 ### Pending Todos
 
@@ -505,8 +509,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-06T21:38:43.993Z
-Stopped at: Completed 25-01-PLAN.md
+Last session: 2026-12-06T22:51:48.498Z
+Stopped at: Completed 25-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

@@ -21,7 +21,7 @@
 
 - [x] **MIGR-01**: On first load under v3, every default row whose checkout is not on the default branch is transitioned per PIN-02 and PIN-03 without user action, and state is saved at a new schema version.
 - [x] **MIGR-02**: Migration is idempotent and crash-safe: a crash part-way through reloads and finishes with the same result, and the v2 state file is kept as a backup.
-- [ ] **MIGR-03**: A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository missing) is left as it is with the reason shown, and every other row still loads.
+- [x] **MIGR-03**: A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository missing) is left as it is with the reason shown, and every other row still loads.
 - [x] **MIGR-04**: An older baude binary refuses v3 state with a clear message rather than misreading it.
 
 ### Default-branch resolution
@@ -59,7 +59,7 @@ None deferred; every proposed requirement was taken into v3.0.
 | PIN-05 | Phase 24 | Complete |
 | MIGR-01 | Phase 25 | Complete |
 | MIGR-02 | Phase 25 | Complete |
-| MIGR-03 | Phase 25 | Pending |
+| MIGR-03 | Phase 25 | Complete |
 | MIGR-04 | Phase 25 | Complete |
 | DEFR-01 | Phase 23 | Complete |
 | DEFR-02 | Phase 23 | Complete |

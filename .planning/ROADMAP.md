@@ -189,14 +189,14 @@ Plans:
   3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
   4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
 
-**Plans:** 1/7 plans executed
+**Plans:** 2/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 25-01-PLAN.md — tracer: the loader reports schema 3 through a source only the locked loader builds, one baude-core function secures a usable backup, applies the Phase 24 rule and writes the staged file once at schema 4 itself, wired at the TUI and daemon load; usable-backup rule, backup published only whole by hard link or exclusive rename else refused, migration temp namespace on every attempt, unconfirmed read-back, newer-version refusal, GATE_LINUX_TARGET_DIR
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 25-02-PLAN.md — per-repository outcomes over every audit shape, held and unresolved counted as left, record-stage rollback, the one four-form message, the schema 3 golden produced at v2.8.1
+- [x] 25-02-PLAN.md — per-repository outcomes over every audit shape, held and unresolved counted as left, record-stage rollback, the one four-form message, the schema 3 golden produced at v2.8.1
 - [ ] 25-03-PLAN.md — leak scanner reads the `.schema3.bak` backup by the writer's usable-backup rule as a reference source, and unmigrated schema 3 files; unusable backups, look-alikes and crash temps stay uncertain
 
 **Wave 3** *(blocked on Wave 2 completion)*
@@ -232,7 +232,7 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
-| 25. v3 State Migration | v3.0 | 1/7 | In Progress | - |
+| 25. v3 State Migration | v3.0 | 2/7 | In Progress | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
 ## Backlog
