@@ -382,6 +382,14 @@ mod tests {
     /// Inactive `PrimaryDefault` row at the main checkout on `main`.
     fn admitted_state(repo: &DefaultRowRepo) -> (RepositoryState, CheckoutKey) {
         let mut state = RepositoryState::default();
+        let (_, key) = admit(&mut state, repo);
+        (state, key)
+    }
+
+    /// Admit `repo` into `state` the way admission writes it: the repository
+    /// row, then one Inactive `PrimaryDefault` row at the main checkout on
+    /// `main`, each with the next key and first-seen order.
+    fn admit(state: &mut RepositoryState, repo: &DefaultRowRepo) -> (RepositoryKey, CheckoutKey) {
         let repository = state.allocate_repository_key().unwrap();
         let order = state.allocate_first_seen_order().unwrap();
         state.repositories.push(SavedRepository {
@@ -405,7 +413,12 @@ mod tests {
             order,
             CheckoutLifecycle::Inactive,
             RetainedSessionState {
-                name: "clone".into(),
+                name: repo
+                    .clone
+                    .file_name()
+                    .expect("the main checkout has a folder name")
+                    .to_string_lossy()
+                    .into_owned(),
                 cwd: path.clone(),
                 repo_root: path,
                 branch: Some("main".into()),
@@ -416,7 +429,24 @@ mod tests {
                 resume_id: None,
             },
         ));
-        (state, key)
+        (repository, key)
+    }
+
+    /// The repository row and every checkout row of `repository`, as the
+    /// state file serializes them, to compare a repository byte for byte.
+    fn repository_bytes(state: &RepositoryState, repository: RepositoryKey) -> Vec<u8> {
+        let saved: Vec<&SavedRepository> = state
+            .repositories
+            .iter()
+            .filter(|saved| saved.key == repository)
+            .collect();
+        let rows: Vec<&SavedCheckout> = state
+            .checkouts
+            .iter()
+            .filter(|row| row.repository_key == repository)
+            .collect();
+        assert_eq!(saved.len(), 1, "the repository row is kept");
+        serde_json::to_vec_pretty(&(saved, rows)).expect("serialize the repository's rows")
     }
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -697,5 +727,88 @@ mod tests {
         assert_eq!(testing::raw_schema_version(&primary), 4);
         assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
         persist::release_state_lock_for_test(&primary);
+    }
+
+    /// MIGR-03 tracer: a repository whose main folder moved away is left
+    /// byte-equal, the next repository still moves, the file is saved at
+    /// schema 4, and the one message names what was left and why.
+    #[test]
+    fn isolation_a_missing_main_folder_is_left_and_the_next_repository_moves() {
+        let f = Fixture::new("migration-isolation-missing");
+        let first = testing::default_row_clone(&f.subdir("first"));
+        let second = testing::default_row_clone(&f.subdir("second"));
+        let mut state = RepositoryState::default();
+        let (first_key, _) = admit(&mut state, &first);
+        let (second_key, second_row) = admit(&mut state, &second);
+        for repo in [&first, &second] {
+            testing::git_in(
+                &repo.clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+        }
+        testing::drift_like_v2(&mut state);
+        let (config, path, _) = v2_file(&f, "config", &state);
+        // The user moves the first repository's folder somewhere else.
+        std::fs::rename(&first.clone, first.root.join("clone-moved-aside"))
+            .expect("move the first clone aside");
+        let porcelain = testing::worktree_porcelain(&second.clone);
+        let heads = testing::branch_heads(&second.clone);
+
+        let source = load_source(&config);
+        let report = migrate_default_rows(&source).expect("the migration completes");
+
+        assert_eq!(
+            repository_bytes(&report.state, first_key),
+            repository_bytes(&source.file().state, first_key),
+            "the left repository's rows are exactly what the source held"
+        );
+        let outcome = |key: RepositoryKey| {
+            &report
+                .repositories
+                .iter()
+                .find(|migrated| migrated.repository == key)
+                .expect("the repository is reported")
+                .outcome
+        };
+        assert!(
+            matches!(
+                outcome(first_key),
+                RepositoryMigration::Left { row: None, .. }
+            ),
+            "{:?}",
+            outcome(first_key)
+        );
+        assert_eq!(
+            outcome(second_key),
+            &RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        let moved = report
+            .state
+            .checkouts
+            .iter()
+            .find(|row| row.key == second_row)
+            .expect("the second repository's row is kept");
+        assert_eq!(moved.role, CheckoutRole::Main);
+        assert_eq!(
+            moved.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let message = report.message();
+        assert_eq!(
+            message,
+            format!(
+                "moved 1 default row, left 1 as it was; backup at {}; left clone: cannot \
+                 inspect the saved main worktree with Git",
+                report.backup.display()
+            )
+        );
+        assert!(!message.contains('('), "{message}");
+        assert!(!message.contains("fatal:"), "{message}");
+        assert_eq!(testing::worktree_porcelain(&second.clone), porcelain);
+        assert_eq!(testing::branch_heads(&second.clone), heads);
+        persist::release_state_lock_for_test(&path);
     }
 }
