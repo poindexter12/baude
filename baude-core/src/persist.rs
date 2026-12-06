@@ -3537,4 +3537,140 @@ mod tests {
         );
         assert_eq!(usage_poll_secs_from(Some(" 15 "), None), Some(15));
     }
+
+    /// The fixed state the schema 3 golden pins: one repository with a main
+    /// checkout row that followed a switch, the way v2 recorded it, and a
+    /// linked baude-made checkout row, plus one standalone session. Every
+    /// path is a fixed fake path, never a machine path.
+    ///
+    /// The v2.8.1 tag compiled this same builder, character for character,
+    /// to produce `testdata/schema3-golden.json`; keep the two in step.
+    fn schema3_golden_state() -> crate::repository::RepositoryState {
+        use std::path::PathBuf;
+        let mut state = crate::repository::RepositoryState::default();
+        let repository = state.allocate_repository_key().unwrap();
+        let repository_order = state.allocate_first_seen_order().unwrap();
+        let main = PathBuf::from("/w/maxwells-wallet");
+        let linked =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/gsd-v2.3-milestone-close");
+        state.repositories.push(SavedRepository {
+            key: repository,
+            observed_common_dir: PersistedPath::from_path(&main.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&main),
+            first_seen_order: repository_order,
+            health: RepositoryHealth::Available,
+            physical_key: repository.get().to_string(),
+        });
+        let main_key = state.allocate_checkout_key().unwrap();
+        let main_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            main_key,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&main),
+            Some("refs/heads/claude/deps-sweep-in-range".into()),
+            main_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet".into(),
+                cwd: PersistedPath::from_path(&main),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("claude/deps-sweep-in-range".into()),
+                is_worktree: false,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        let linked_key = state.allocate_checkout_key().unwrap();
+        let linked_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            linked_key,
+            repository,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&linked),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            linked_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet:gsd/v2.3-milestone-close".into(),
+                cwd: PersistedPath::from_path(&linked),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        let standalone = state.allocate_standalone_key().unwrap();
+        let standalone_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            standalone,
+            PersistedPath::from_path(&PathBuf::from("/w/scratch")),
+            standalone_order,
+            StandaloneLifecycle::Inactive,
+            None,
+            RetainedStandaloneSessionState {
+                name: "scratch".into(),
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+                ever_launched: false,
+            },
+        ));
+        state
+    }
+
+    /// Review L54@82942f6, T-25-38: the schema 3 bytes v3 writes are the
+    /// bytes released v2.8.1 writes and reads.
+    ///
+    /// v3 still writes schema 3 in two places: the v1, v2 and unversioned
+    /// conversions save their result at schema 3 before the default-row
+    /// migration runs, and the `.schema3.bak` backup is what a downgrade
+    /// copies back. v2's `deny_unknown_fields` refuses any field v3 might
+    /// add, so a change to the persisted types would make those files
+    /// unreadable to v2 without any v3 test noticing. The golden was
+    /// produced by the v2.8.1 tag itself, commit 0c64963, never by this
+    /// tree: this builder and a capture test were appended to that tag's
+    /// `persist.rs` in a scratch worktree, which wrote
+    /// `serde_json::to_vec_pretty(&StateFile::new(schema3_golden_state()))`,
+    /// and `StateFile::new` stamps 3 there. Plan 25-02's SUMMARY holds both,
+    /// so the golden can be regenerated.
+    #[test]
+    fn schema3_golden_bytes_are_what_v2_8_1_wrote() {
+        const GOLDEN: &[u8] = include_bytes!("../testdata/schema3-golden.json");
+        let fixed = StateFile {
+            schema_version: 3,
+            state: schema3_golden_state(),
+        };
+        let written = serde_json::to_vec_pretty(&fixed).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(GOLDEN),
+            "v3 writes the schema 3 bytes v2.8.1 wrote"
+        );
+        assert_eq!(written.as_slice(), GOLDEN);
+
+        let parsed: StateFile = serde_json::from_slice(GOLDEN).unwrap();
+        assert_eq!(parsed, fixed);
+
+        let root = isolated_root("schema3-golden");
+        let workspace = test_workspace("claude");
+        let path = root.join(workspace.state_file("state"));
+        std::fs::write(&path, GOLDEN).unwrap();
+        let outcome =
+            load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
+        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
+            panic!("the v2.8.1 schema 3 bytes load as NeedsDefaultMigration, got {outcome:?}");
+        };
+        assert_eq!(source.file(), &fixed);
+        assert_eq!(source.bytes(), GOLDEN);
+        release_state_lock_for_test(&path);
+    }
 }
