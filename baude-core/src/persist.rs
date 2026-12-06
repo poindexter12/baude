@@ -1025,12 +1025,142 @@ pub fn backup_directory_syncs_for_test() -> usize {
     BACKUP_DIRECTORY_SYNCS.with(std::cell::Cell::get)
 }
 
-/// The one usable-backup rule. Stub until Task 2 GREEN.
+/// The one usable-backup rule: is the entry at `path` a schema 3 backup
+/// v2.8.1 could load?
+///
+/// `Ok(None)` when nothing is there. `Ok(Some(file))` only for a regular
+/// file, inspected without following symlinks, that parses strictly as a
+/// `StateFile` at [`LAST_V2_SCHEMA_VERSION`] and passes `validate()` and
+/// `validate_lifecycle_views()`, the checks v2.8.1's loader runs. A symlink,
+/// dangling or not, a directory, any other non-regular entry, or an
+/// unreadable, malformed, wrong-schema or invalid file is
+/// [`BackupErrorKind::Unusable`] with the reason.
+///
+/// It takes no lock and writes nothing, so the backup writer and the leak
+/// scanner (plan 25-03) share it and cannot disagree on what counts as a
+/// backup (review L31@82942f6, L80@82942f6).
 pub fn read_schema3_backup(
     path: &std::path::Path,
 ) -> std::result::Result<Option<StateFile>, BackupError> {
-    let _ = path;
-    Ok(None)
+    use std::io::Read as _;
+
+    let unusable = |reason: String| BackupError {
+        path: path.to_path_buf(),
+        kind: BackupErrorKind::Unusable(reason),
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unusable(format!("cannot inspect it: {error}"))),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        return Err(unusable(
+            "it is a symlink, which baude never follows for a backup".into(),
+        ));
+    }
+    if kind.is_dir() {
+        return Err(unusable("it is a directory".into()));
+    }
+    if !kind.is_file() {
+        return Err(unusable("it is not a regular file".into()));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A symlink swapped in after the check above fails here instead of
+    // being followed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .map_err(|error| unusable(format!("cannot read it: {error}")))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| unusable(format!("it is malformed: {error}")))?;
+    let Some(version) = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Err(unusable(
+            "it is malformed: it has no unsigned schema_version".into(),
+        ));
+    };
+    if version != u64::from(LAST_V2_SCHEMA_VERSION) {
+        return Err(unusable(format!(
+            "it is at schema version {version}, not {LAST_V2_SCHEMA_VERSION}"
+        )));
+    }
+    let file: StateFile = serde_json::from_value(value)
+        .map_err(|error| unusable(format!("it is malformed: {error}")))?;
+    file.state
+        .validate()
+        .map_err(|error| unusable(format!("it holds invalid state: {error}")))?;
+    file.state
+        .validate_lifecycle_views()
+        .map_err(|error| unusable(format!("it holds invalid state: {error}")))?;
+    Ok(Some(file))
+}
+
+/// Rename `from` to `to` only if nothing exists at `to`, in one atomic step.
+///
+/// - macOS: `renamex_np` with `RENAME_EXCL`.
+/// - Linux gnu: `renameat2` with `RENAME_NOREPLACE`.
+/// - Any other target: `ErrorKind::Unsupported`, without a syscall.
+///
+/// Both calls check for an existing entry of any kind, a symlink included,
+/// inside the kernel's rename, so no entry can appear between the check and
+/// the publication, and none is ever replaced or written through. A
+/// non-zero return is `std::io::Error::last_os_error()`: an existing target
+/// is `AlreadyExists` (`EEXIST`), and a filesystem or kernel without the
+/// flag is `Unsupported` or `InvalidInput` (`ENOTSUP`, `ENOSYS`, `EINVAL`).
+#[cfg(target_os = "macos")]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers come from CStrings that live across the call.
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// See the macOS variant.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers come from CStrings that live across the call.
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// See the macOS variant.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+fn rename_no_replace(_from: &std::path::Path, _to: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no exclusive rename on this target",
+    ))
 }
 
 /// fsync the directory holding `path`, so a link or rename in it is durable.
@@ -1050,63 +1180,222 @@ fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Secure a copy of the schema 3 `bytes` at `backup_path_for(state_path)`
-/// before the migration changes anything (D-BACKUP).
+/// Secure a usable schema 3 backup at `backup_path_for(state_path)` before
+/// the migration changes anything (D-BACKUP).
 ///
-/// `source_path` is the file the bytes were read from; it only names the
-/// file a user would copy when no safe publication exists.
+/// `source_path` is the file the bytes were read from. It only feeds the
+/// [`BackupErrorKind::NoAtomicPublish`] instruction, so a user whose schema
+/// 3 file is the legacy un-suffixed `state.json` is told to copy a file
+/// that exists (review L36@2c4a1bd).
 ///
-/// The bytes go to a fresh `create_new` temp that is fully written, flushed
-/// and fsynced, and only then published with `std::fs::hard_link`, which
-/// refuses an existing entry. Nothing opens the backup name for writing and
-/// no replacing rename touches it, so the name only ever appears whole: the
-/// never-overwrite rule would otherwise keep a torn backup forever (RESEARCH
-/// "Alternatives Considered").
+/// In order, under the workspace lock the loader holds:
+///
+/// 1. Sweep every `.<state file>.schema3.bak.tmp-*` entry. Only this
+///    function makes such names, and only under that lock, so each is its
+///    own leftover; sweeping first keeps the Kept and refused paths clean
+///    too (review L124@fdd35d1).
+/// 2. Inspect with [`read_schema3_backup`]. A usable backup is `Kept`,
+///    after a directory fsync, because an earlier run may have stopped after
+///    its link and before its sync. Anything else unusable is refused,
+///    untouched.
+/// 3. Write a fresh `create_new` temp: `write_all`, `flush`, `sync_all`.
+/// 4. Publish with `hard_link`, which refuses an existing entry. Where the
+///    filesystem has no hard links, publish with [`rename_no_replace`].
+///    Where neither exists, remove the temp and refuse with
+///    `NoAtomicPublish` before the backup name exists.
+/// 5. An entry that appeared since the inspection makes either publication
+///    report `AlreadyExists`; it is never replaced and is judged by the same
+///    usable-backup rule (review L32@82942f6).
+///
+/// No code path opens the backup name for writing, and no rename that can
+/// replace an entry touches it: the name must only ever appear whole,
+/// because the never-overwrite rule would keep a torn backup forever.
+/// RESEARCH "Alternatives Considered" rejected writing the final name
+/// directly for exactly this reason, which supersedes the cycle 2
+/// `create_new` fallback (review L33@fdd35d1).
 pub fn write_schema3_backup(
     state_path: &std::path::Path,
     source_path: &std::path::Path,
     bytes: &[u8],
 ) -> std::result::Result<BackupOutcome, BackupError> {
-    let _ = source_path;
     let backup = backup_path_for(state_path);
     let io = |error: std::io::Error| BackupError {
         path: backup.clone(),
         kind: BackupErrorKind::Io(error),
     };
-    match std::fs::symlink_metadata(&backup) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(BackupError {
-                path: backup.clone(),
-                kind: BackupErrorKind::Unusable("an entry already exists".into()),
-            })
-        }
-        Err(error) => return Err(io(error)),
-    }
+    let synced_kept = || -> std::result::Result<BackupOutcome, BackupError> {
+        sync_backup_directory(&backup).map_err(io)?;
+        Ok(BackupOutcome::Kept(backup.clone()))
+    };
     let name = backup
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let temp_prefix = format!(".{name}.tmp-");
+    sweep_prefixed(&backup, &[temp_prefix.as_str()]);
+
+    if read_schema3_backup(&backup)?.is_some() {
+        return synced_kept();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    let fault = BACKUP_FAULT.with(|fault| fault.borrow().clone());
+    #[cfg(any(test, feature = "test-support"))]
+    if fault == Some(BackupFault::Write) {
+        return Err(io(std::io::Error::other("injected backup write failure")));
+    }
+
     let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp = backup.with_file_name(format!(".{name}.tmp-{}-{sequence}", std::process::id()));
+    let temp = backup.with_file_name(format!("{temp_prefix}{}-{sequence}", std::process::id()));
     let written = (|| -> std::io::Result<()> {
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if fault == Some(BackupFault::TornTemp) {
+            output.write_all(&bytes[..bytes.len() / 2])?;
+            output.flush()?;
+            return Err(std::io::Error::other("injected kill mid temp write"));
+        }
         output.write_all(bytes)?;
         output.flush()?;
         output.sync_all()
     })();
     if let Err(error) = written {
+        #[cfg(any(test, feature = "test-support"))]
+        if fault == Some(BackupFault::TornTemp) {
+            // A kill leaves the torn temp behind; so does this fault.
+            return Err(io(error));
+        }
         let _ = std::fs::remove_file(&temp);
         return Err(io(error));
     }
-    let linked = std::fs::hard_link(&temp, &backup);
-    let _ = std::fs::remove_file(&temp);
-    linked.map_err(io)?;
-    sync_parent(&backup).map_err(io)?;
-    Ok(BackupOutcome::Written(backup))
+    #[cfg(any(test, feature = "test-support"))]
+    if fault == Some(BackupFault::StopAfterTemp) {
+        return Err(io(std::io::Error::other("injected stop after the temp")));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(BackupFault::RaceBeforePublish(racer)) = &fault {
+        std::fs::write(&backup, racer).map_err(io)?;
+    }
+    let linked = {
+        #[cfg(any(test, feature = "test-support"))]
+        let unsupported = matches!(
+            fault,
+            Some(
+                BackupFault::LinkUnsupported
+                    | BackupFault::RaceBeforeExclusiveRename(_)
+                    | BackupFault::NoExclusiveRename
+            )
+        );
+        #[cfg(not(any(test, feature = "test-support")))]
+        let unsupported = false;
+        if unsupported {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else {
+            std::fs::hard_link(&temp, &backup)
+        }
+    };
+    let published = match linked {
+        Ok(()) => {
+            #[cfg(any(test, feature = "test-support"))]
+            if fault == Some(BackupFault::StopAfterLink) {
+                return Err(io(std::io::Error::other("injected stop after the link")));
+            }
+            let _ = std::fs::remove_file(&temp);
+            Ok(())
+        }
+        // What a filesystem without hard links reports once the temp itself
+        // could be created.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(BackupFault::RaceBeforeExclusiveRename(racer)) = &fault {
+                std::fs::write(&backup, racer).map_err(io)?;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let renamed = if fault == Some(BackupFault::NoExclusiveRename) {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            } else {
+                rename_no_replace(&temp, &backup)
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let renamed = rename_no_replace(&temp, &backup);
+            match renamed {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(BackupError {
+                        path: backup.clone(),
+                        kind: BackupErrorKind::NoAtomicPublish {
+                            copy_from: source_path.to_path_buf(),
+                        },
+                    });
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    match published {
+        Ok(()) => {
+            sync_backup_directory(&backup).map_err(io)?;
+            Ok(BackupOutcome::Written(backup.clone()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            match read_schema3_backup(&backup)? {
+                Some(_) => synced_kept(),
+                None => Err(io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "an entry appeared at the backup name and vanished again",
+                ))),
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(io(error))
+        }
+    }
+}
+
+/// [`sync_parent`] for the backup, counted for
+/// [`backup_directory_syncs_for_test`].
+fn sync_backup_directory(backup: &std::path::Path) -> std::io::Result<()> {
+    sync_parent(backup)?;
+    #[cfg(any(test, feature = "test-support"))]
+    BACKUP_DIRECTORY_SYNCS.with(|count| count.set(count.get() + 1));
+    Ok(())
+}
+
+/// Remove every entry beside `beside` whose name starts with one of
+/// `prefixes`. A removal that fails leaves that entry for the next locked
+/// call; nothing here fails its caller.
+fn sweep_prefixed(beside: &std::path::Path, prefixes: &[&str]) {
+    let Some(dir) = beside.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Select and migrate exactly one workspace-owned source under an injected root.
