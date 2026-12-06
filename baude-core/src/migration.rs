@@ -197,6 +197,16 @@ impl std::fmt::Display for MigrationError {
 impl std::error::Error for MigrationError {}
 
 /// Migrate `source`, which only the locked loader can build.
+///
+/// Repositories holding a `PrimaryDefault` row are processed in
+/// `(first_seen_order, key)` order, each on the staged clone with its own
+/// snapshot. A gather error, a refused apply or a refused record restores
+/// that repository's snapshot, so its rows stay exactly as the source held
+/// them and the next repository is migrated as if it had not been there
+/// (MIGR-03). A refusal can only come from the transition itself: the loader
+/// already rejected any file that `validate()` or `validate_lifecycle_views()`
+/// refuses, so the source state is always one a transition starts from. The
+/// file is saved at schema 4 even when every repository is left (D-SCHEMA).
 pub fn migrate_default_rows(source: &Schema3Source) -> Result<MigrationReport, MigrationError> {
     migrate(source, None)
 }
@@ -320,18 +330,56 @@ fn transition(
         *next = snapshot;
         return left(error.to_string());
     }
-    let moved = outcome
+    classify(&outcome)
+}
+
+/// How an applied and recorded transition counts (D-HELD, D-LEFT).
+///
+/// - `Moved`: a `PrimaryDefault` row was demoted and the default now sits on
+///   the default branch, as `Checkout` or `NotCreated`.
+/// - `Left` with the row: the default cannot be resolved, or a demotion
+///   left it `Held` or `Removed`. The row is carried so `describe_default`
+///   shows its reason on the default line.
+/// - `Unchanged`: everything else, a default already on its branch among
+///   them.
+fn classify(outcome: &default_row::DefaultOutcome) -> RepositoryMigration {
+    let demoted = outcome
         .changes
         .iter()
-        .any(|change| change.from == CheckoutRole::PrimaryDefault)
-        && matches!(
-            outcome.default_row,
-            DefaultRow::Checkout(_) | DefaultRow::NotCreated { .. }
-        );
-    if moved {
-        RepositoryMigration::Moved(outcome.default_row)
-    } else {
-        RepositoryMigration::Unchanged(outcome.default_row)
+        .any(|change| change.from == CheckoutRole::PrimaryDefault);
+    let row = outcome.default_row.clone();
+    match row {
+        DefaultRow::Checkout(_) | DefaultRow::NotCreated { .. } if demoted => {
+            RepositoryMigration::Moved(row)
+        }
+        DefaultRow::Unresolved { .. } => RepositoryMigration::Left {
+            reason: left_reason(&row),
+            row: Some(row),
+        },
+        DefaultRow::Held { .. } | DefaultRow::Removed if demoted => RepositoryMigration::Left {
+            reason: left_reason(&row),
+            row: Some(row),
+        },
+        row => RepositoryMigration::Unchanged(row),
+    }
+}
+
+/// The clause text for a held, removed or unresolved default, worded as
+/// `DefaultNotice::message`'s resulting clauses. Every part is a public
+/// Display text: `HeldReason`'s, or `DefaultBranchUnavailable::public_message`
+/// as the transition stored it, never Git's stderr.
+fn left_reason(row: &DefaultRow) -> String {
+    match row {
+        DefaultRow::Held { branch, reason, .. } => {
+            format!("the default branch {branch} is held: {reason}")
+        }
+        DefaultRow::Unresolved { reason } => {
+            format!("the default branch cannot be resolved: {reason}")
+        }
+        DefaultRow::Removed => "the default checkout was removed from baude".to_owned(),
+        DefaultRow::Checkout(_) | DefaultRow::NotCreated { .. } => {
+            "the default row was not moved".to_owned()
+        }
     }
 }
 
@@ -367,18 +415,31 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The refusal [`refuse_record_for_test`] asked for, if it names
-/// `repository`. RED: compile-only, refuses nothing.
+/// The refusal [`refuse_record_for_test`] asked for, when it names
+/// `repository`: records how many reverified rows the record stage was
+/// handed, then refuses with `ContradictoryLifecycle` of the first affected
+/// checkout.
 #[cfg(any(test, feature = "test-support"))]
 fn injected_record_refusal(
-    _repository: RepositoryKey,
-    _outcome: &default_row::DefaultOutcome,
-    _results: &[(
+    repository: RepositoryKey,
+    outcome: &default_row::DefaultOutcome,
+    results: &[(
         CheckoutKey,
         Result<(), crate::git::ReconciliationUnavailable>,
     )],
 ) -> Option<default_row::DefaultTransitionError> {
-    None
+    let refusal = REFUSE_RECORD.with(|refusal| refusal.borrow().clone())?;
+    if refusal.repository != repository {
+        return None;
+    }
+    refusal.evidence.set(results.len());
+    let checkout = results
+        .first()
+        .map(|(key, _)| *key)
+        .or_else(|| outcome.changes.first().map(|change| change.checkout))?;
+    Some(default_row::DefaultTransitionError::Refused(
+        crate::repository::ValidationError::ContradictoryLifecycle(checkout),
+    ))
 }
 
 /// Ends an injected record refusal when dropped, restoring the previous one.
@@ -406,6 +467,17 @@ impl Drop for RecordRefusalGuard {
 }
 
 /// Make `repository`'s record stage refuse on this thread.
+///
+/// The seam sits at the record stage, after a successful apply, because
+/// `apply_default_transition` commits its own clone only after validation:
+/// a refused apply leaves nothing for the snapshot to undo, while a refused
+/// record follows an apply that already changed the staged state, so only
+/// here is the restore observable (review L53@82942f6). It sits after
+/// `reverify_transitioned_rows` has returned, and the guard's
+/// [`RecordRefusalGuard::evidence_seen`] reports how many rows it handed
+/// over, so a test can prove the record it interrupts had evidence to
+/// write: `record_reverified_rows` returns at once on empty input (review
+/// L52@fdd35d1).
 #[cfg(any(test, feature = "test-support"))]
 pub fn refuse_record_for_test(repository: RepositoryKey) -> RecordRefusalGuard {
     let evidence = std::rc::Rc::new(std::cell::Cell::new(0));
