@@ -6,16 +6,16 @@ current_phase: 25
 current_phase_name: v3 State Migration
 current_plan: Not started
 status: planning
-stopped_at: Phase 24 complete, ready to plan Phase 25
-last_updated: "2026-12-04T00:56:50.016Z"
+stopped_at: Completed 25-01-PLAN.md
+last_updated: "2026-12-06T21:38:44.295Z"
 last_activity: 2026-12-03
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 01cb3c772264e2772de76e61667143f03ed526e6
+state_head: 8f4a83a9ada93bb325f654fb9c8b74f15924ece7
 progress:
   total_phases: 4
   completed_phases: 2
-  total_plans: 15
-  completed_plans: 15
+  total_plans: 22
+  completed_plans: 16
   percent: 50
 ---
 
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: Not started
-Total Plans in Phase: 8
-Status: Ready to plan
-Last activity: 2026-12-03 — Phase 24 complete, transitioned to Phase 25
+Current Plan: 2
+Total Plans in Phase: 7
+Status: In progress
+Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
 
 Progress: [█████░░░░░] 50%
 
@@ -152,6 +152,7 @@ Progress: [█████░░░░░] 50%
 | Phase 24 P05 | 46min | 3 tasks | 3 files |
 | Phase 24 P07 | 10min | 2 tasks | 4 files |
 | Phase 24 P08 | 16min | 2 tasks | 3 files |
+| Phase 25 P01 | 23h 2m wall clock | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -396,6 +397,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 24]: default_row_moved reloads through refetchRows so an in-flight GET /rows is never reused as the reload
 - [Phase 24]: 24-08: PWA shell cache bumped to baude-v9 with the phase, because 24-07 changed shell files and the project bumps on every shell change
 - [Phase 24]: 24-08: PIN-01 to PIN-05 marked complete on green gates; the live TUI, daemon and PWA comparison and the separate TUI and phone notice checks are pending human verification
+- [Phase 25]: 25-01: v1, v2 and legacy conversions save at schema 3 and load as NeedsDefaultMigration, so no load path stamps schema 4 without the default-row migration
+- [Phase 25]: 25-01: the schema 3 backup is published only whole, by hard_link, else renamex_np RENAME_EXCL or renameat2 RENAME_NOREPLACE, else the migration refuses before the name exists
+- [Phase 25]: 25-01: migration temps live in .{file}.schema4.tmp- and .{file}.schema3.bak.tmp-, swept only under the workspace lock, after a committed write and on every locked schema 4 load
 
 ### Pending Todos
 
@@ -501,8 +505,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T09:39:42.789Z
-Stopped at: Phase 24 complete, ready to plan Phase 25
+Last session: 2026-12-06T21:38:43.993Z
+Stopped at: Completed 25-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
