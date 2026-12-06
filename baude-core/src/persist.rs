@@ -1025,6 +1025,39 @@ pub fn backup_directory_syncs_for_test() -> usize {
     BACKUP_DIRECTORY_SYNCS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static COLLIDE_FIRST_TEMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CREATED_TEMPS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ends a forced temp-name collision when dropped, restoring the previous
+/// setting.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the collision lasts only while the guard is alive"]
+pub struct TempCollisionGuard(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TempCollisionGuard {
+    fn drop(&mut self) {
+        let previous = self.0;
+        COLLIDE_FIRST_TEMP.with(|collide| collide.set(previous));
+    }
+}
+
+/// Compile-only until Task 3 GREEN.
+#[cfg(any(test, feature = "test-support"))]
+pub fn collide_first_temp_for_test() -> TempCollisionGuard {
+    TempCollisionGuard(COLLIDE_FIRST_TEMP.with(|collide| collide.replace(true)))
+}
+
+/// Compile-only until Task 3 GREEN.
+#[cfg(any(test, feature = "test-support"))]
+pub fn created_temps_for_test() -> Vec<PathBuf> {
+    CREATED_TEMPS.with(|temps| std::mem::take(&mut *temps.borrow_mut()))
+}
+
 /// The one usable-backup rule: is the entry at `path` a schema 3 backup
 /// v2.8.1 could load?
 ///
@@ -3085,6 +3118,271 @@ mod tests {
         );
         assert!(absent(&backup));
         assert!(backup_temps(&root).is_empty());
+    }
+
+    // ---- loader, migration writer and leftovers (plan 25-01 Task 3) ----
+
+    fn claude_state(root: &std::path::Path) -> PathBuf {
+        root.join(test_workspace("claude").state_file("state"))
+    }
+
+    /// MIGR-04, D-OLDBIN: a newer schema is refused with exactly the message
+    /// v2.8.1 gives a schema 4 file, empty or populated, and nothing but the
+    /// lock is written.
+    #[test]
+    fn schema_newer_than_supported_is_refused_unchanged() {
+        assert!(SCHEMA_VERSION > LAST_V2_SCHEMA_VERSION);
+        let newer = u64::from(SCHEMA_VERSION) + 1;
+        let empty = serde_json::json!({
+            "schema_version": newer,
+            "state": serde_json::to_value(RepositoryState::default()).unwrap(),
+        });
+        let mut populated = serde_json::to_value(current_fixture("newer")).unwrap();
+        populated["schema_version"] = serde_json::json!(newer);
+        for (label, value) in [
+            ("schema-newer-empty", empty),
+            ("schema-newer-populated", populated),
+        ] {
+            let root = isolated_root(label);
+            let path = claude_state(&root);
+            let bytes = serde_json::to_vec_pretty(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = load_for_workspace_strict_at(
+                &root,
+                "state",
+                &test_workspace("claude"),
+                reconcile_legacy,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, LoadError::UnsupportedVersion { path: p, version: 5 } if p == &path),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported state schema version 5 in {}", path.display())
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+            assert_eq!(
+                dir_names(&root),
+                [".state-claude.json.lock", "state-claude.json"],
+                "{label}: no backup and no temp"
+            );
+            release_state_lock_for_test(&path);
+        }
+    }
+
+    #[test]
+    fn schema_version_that_is_not_an_unsigned_integer_is_malformed() {
+        for (index, version) in [
+            serde_json::json!("4"),
+            serde_json::json!(-1),
+            serde_json::json!(4.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = isolated_root(&format!("schema-not-unsigned-{index}"));
+            let path = claude_state(&root);
+            let mut value = serde_json::to_value(current_fixture("not-unsigned")).unwrap();
+            value["schema_version"] = version.clone();
+            let bytes = serde_json::to_vec_pretty(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let result = load_for_workspace_strict_at(
+                &root,
+                "state",
+                &test_workspace("claude"),
+                reconcile_legacy,
+            );
+            assert!(
+                matches!(&result, Err(LoadError::Malformed { path: p, .. }) if p == &path),
+                "{version}: {result:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{version}");
+            release_state_lock_for_test(&path);
+        }
+    }
+
+    /// RESEARCH Pitfall 8, review L35@fdd35d1: the scanner's reader tells a
+    /// schema 3 file from a schema 4 one, takes no lock and sweeps nothing.
+    #[test]
+    fn named_reader_reports_schema3_and_reads_schema4() {
+        let root = isolated_root("named-reader");
+        let schema3 = schema3_bytes("named-three");
+        std::fs::write(root.join("state-claude.json"), &schema3).unwrap();
+        let planted = root.join(".state-claude.json.schema4.tmp-9999-1");
+        std::fs::write(&planted, b"").unwrap();
+        let before = dir_names(&root);
+        assert_eq!(
+            load_named_at(&root, "state-claude.json").unwrap(),
+            NamedLoad::Unmigrated(serde_json::from_slice(&schema3).unwrap())
+        );
+        assert_eq!(dir_names(&root), before);
+
+        let current = current_fixture("named-four");
+        std::fs::write(
+            root.join("state-claude.json"),
+            serde_json::to_vec_pretty(&current).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_named_at(&root, "state-claude.json").unwrap(),
+            NamedLoad::Current(current)
+        );
+        assert_eq!(dir_names(&root), before, "no lock file, nothing swept");
+        assert!(planted.exists());
+    }
+
+    #[test]
+    fn load_current_at_refuses_an_unmigrated_schema3_file() {
+        let root = isolated_root("current-refuses-schema3");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("unmigrated")).unwrap();
+        let error = load_current_at(&root, "state-claude.json")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("has not been migrated"), "{error}");
+    }
+
+    /// The staged file a migration writes.
+    fn staged_schema4(prefix: &str) -> StateFile {
+        let staged = current_fixture(prefix);
+        assert_eq!(staged.schema_version, SCHEMA_VERSION);
+        staged
+    }
+
+    #[test]
+    fn migrated_save_sweeps_its_own_stale_temps_and_no_other() {
+        let root = isolated_root("migrated-save-sweeps");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("before-migration")).unwrap();
+        hold_state_lock(&path).unwrap();
+        let stale = root.join(".state-claude.json.schema4.tmp-9999-1");
+        let ordinary = root.join(".state-claude.json.tmp-9999-2");
+        std::fs::write(&stale, b"half a migration").unwrap();
+        std::fs::write(&ordinary, b"an ordinary save").unwrap();
+        let staged = staged_schema4("migrated-save");
+        save_migrated(&path, &staged, None).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap()
+        );
+        assert!(!stale.exists(), "the migration's stale temp is swept");
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"an ordinary save");
+        release_state_lock_for_test(&path);
+    }
+
+    /// Reviews L125@fdd35d1 and L122@2c4a1bd: a retry after a temp-name
+    /// collision stays in the migration namespace, and the collision entry
+    /// is gone when the write returns; an ordinary save keeps its own
+    /// namespace and leaves its collision entry alone.
+    #[test]
+    fn migrated_save_retries_inside_its_namespace() {
+        let root = isolated_root("migrated-save-retries");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("before-retry")).unwrap();
+        hold_state_lock(&path).unwrap();
+        let staged = staged_schema4("migrated-retry");
+        let _ = created_temps_for_test();
+        {
+            let _collide = collide_first_temp_for_test();
+            save_migrated(&path, &staged, None).unwrap();
+        }
+        let created = created_temps_for_test();
+        assert!(
+            created.len() >= 2,
+            "a collision forces a retry: {created:?}"
+        );
+        for temp in &created {
+            let name = temp.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with(".state-claude.json.schema4.tmp-"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap()
+        );
+        assert!(
+            dir_names(&root)
+                .iter()
+                .all(|name| !name.starts_with(".state-claude.json.schema4.tmp-")),
+            "the collision entry is swept once the write committed: {:?}",
+            dir_names(&root)
+        );
+
+        {
+            let _collide = collide_first_temp_for_test();
+            save_current_at_status(&root, "state-claude.json", &staged).unwrap();
+        }
+        let created = created_temps_for_test();
+        assert!(created.len() >= 2, "{created:?}");
+        for temp in &created {
+            let name = temp.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(".state-claude.json.tmp-"), "{name}");
+        }
+        let ordinary: Vec<_> = dir_names(&root)
+            .into_iter()
+            .filter(|name| name.starts_with(".state-claude.json.tmp-"))
+            .collect();
+        assert_eq!(
+            ordinary.len(),
+            1,
+            "the ordinary collision entry stays: {ordinary:?}"
+        );
+        release_state_lock_for_test(&path);
+    }
+
+    /// Review L122@2c4a1bd: a locked load of a schema 4 file removes this
+    /// file's migration leftovers and nothing else.
+    #[test]
+    fn current_load_sweeps_migration_leftovers_and_nothing_else() {
+        let root = isolated_root("current-load-sweeps");
+        let path = claude_state(&root);
+        let current = current_fixture("swept");
+        let current_bytes = serde_json::to_vec_pretty(&current).unwrap();
+        std::fs::write(&path, &current_bytes).unwrap();
+        let backup = backup_path_for(&path);
+        let backup_bytes = schema3_bytes("kept-backup");
+        std::fs::write(&backup, &backup_bytes).unwrap();
+        let swept = [
+            root.join(".state-claude.json.schema4.tmp-9999-1"),
+            root.join(".state-claude.json.schema3.bak.tmp-9999-2"),
+        ];
+        let kept = [
+            (
+                root.join(".state-claude.json.tmp-9999-3"),
+                b"ordinary".as_slice(),
+            ),
+            (
+                root.join(".daemon-state-claude.json.schema4.tmp-9999-4"),
+                b"the daemon's own".as_slice(),
+            ),
+        ];
+        std::fs::write(&swept[0], b"").unwrap();
+        std::fs::write(&swept[1], b"half a backup").unwrap();
+        for (entry, bytes) in &kept {
+            std::fs::write(entry, bytes).unwrap();
+        }
+        let loaded = load_for_workspace_strict_at(
+            &root,
+            "state",
+            &test_workspace("claude"),
+            reconcile_legacy,
+        )
+        .unwrap();
+        assert_eq!(loaded, LoadOutcome::Current(current));
+        assert_eq!(std::fs::read(&path).unwrap(), current_bytes);
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        for entry in &swept {
+            assert!(!entry.exists(), "{} is swept", entry.display());
+        }
+        for (entry, bytes) in &kept {
+            assert_eq!(std::fs::read(entry).unwrap(), *bytes, "{}", entry.display());
+        }
+        release_state_lock_for_test(&path);
     }
 
     #[test]

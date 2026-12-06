@@ -299,6 +299,30 @@ fn read_back(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FAIL_READ_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ends an injected read-back failure when dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the fault lasts only while the guard is alive"]
+pub struct ReadBackFaultGuard(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ReadBackFaultGuard {
+    fn drop(&mut self) {
+        let previous = self.0;
+        FAIL_READ_BACK.with(|fail| fail.set(previous));
+    }
+}
+
+/// Compile-only until Task 3 GREEN.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fail_read_back_for_test() -> ReadBackFaultGuard {
+    ReadBackFaultGuard(FAIL_READ_BACK.with(|fail| fail.replace(true)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +504,191 @@ mod tests {
             LoadOutcome::Current(_)
         ));
         persist::release_state_lock_for_test(&path);
+    }
+
+    /// A schema 3 state file under `<root>/<dir>`, written from `state` the
+    /// way v2.x wrote it, and the config dir, the state path and the bytes.
+    fn v2_file(f: &Fixture, dir: &str, state: &RepositoryState) -> (PathBuf, PathBuf, Vec<u8>) {
+        let config = f.subdir(dir);
+        let path = config.join(crate::workspace::active().state_file("state"));
+        let bytes = testing::write_schema3_state(&path, state);
+        (config, path, bytes)
+    }
+
+    fn load_source(config: &Path) -> Schema3Source {
+        let loaded = persist::load_for_workspace_strict_at(
+            config,
+            "state",
+            crate::workspace::active(),
+            |_| unreachable!(),
+        )
+        .expect("the schema 3 file loads");
+        let LoadOutcome::NeedsDefaultMigration(source) = loaded else {
+            panic!("expected NeedsDefaultMigration, got {loaded:?}");
+        };
+        source
+    }
+
+    /// A drifted v2 state over a real clone switched to a feature branch.
+    fn drifted(f: &Fixture) -> RepositoryState {
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, _) = admitted_state(&repo);
+        testing::git_in(
+            &repo.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        testing::drift_like_v2(&mut state);
+        state
+    }
+
+    #[test]
+    fn a_save_failing_after_rename_is_read_back_and_degraded() {
+        let f = Fixture::new("migration-degraded");
+        let state = drifted(&f);
+
+        let (config, path, _) = v2_file(&f, "config-directory-sync", &state);
+        let report = migrate_default_rows_for_test(
+            &load_source(&config),
+            Some(crate::persist::AtomicFailure::DirectorySync),
+        )
+        .expect("a failure after the rename still reports");
+        assert!(report.degraded.is_some(), "{report:?}");
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&StateFile {
+                schema_version: 4,
+                state: report.state.clone(),
+            })
+            .unwrap(),
+            "the read-back found the staged bytes"
+        );
+        persist::release_state_lock_for_test(&path);
+
+        let (config, path, bytes) = v2_file(&f, "config-rename", &state);
+        let error = migrate_default_rows_for_test(
+            &load_source(&config),
+            Some(crate::persist::AtomicFailure::Rename),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, MigrationError::Save { path: p, .. } if p == &path),
+            "{error:?}"
+        );
+        assert!(error.still_schema3());
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "still the v2 bytes");
+        persist::release_state_lock_for_test(&path);
+    }
+
+    /// Review L34@fdd35d1: once the writer replaced the file, a failed
+    /// read-back is Unconfirmed, never a claim that the file is schema 3.
+    #[test]
+    fn a_read_back_failure_after_replacement_is_unconfirmed() {
+        let f = Fixture::new("migration-unconfirmed");
+        let state = drifted(&f);
+        let (config, path, _) = v2_file(&f, "config", &state);
+        let source = load_source(&config);
+        let error = {
+            let _fault = fail_read_back_for_test();
+            migrate_default_rows(&source).unwrap_err()
+        };
+        let backup = persist::backup_path_for(&path);
+        assert!(
+            matches!(
+                &error,
+                MigrationError::Unconfirmed { path: p, backup: b, .. } if p == &path && b == &backup
+            ),
+            "{error:?}"
+        );
+        assert!(!error.still_schema3());
+        let text = error.to_string();
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains(&backup.display().to_string()), "{text}");
+        assert!(!text.contains("still at schema 3"), "{text}");
+        assert!(!text.contains("retries"), "{text}");
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let on_disk = std::fs::read(&path).unwrap();
+        let written: StateFile = serde_json::from_slice(&on_disk).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&written).unwrap(), on_disk);
+        assert!(matches!(
+            persist::load_for_workspace_strict_at(
+                &config,
+                "state",
+                crate::workspace::active(),
+                |_| unreachable!(),
+            )
+            .unwrap(),
+            LoadOutcome::Current(_)
+        ));
+        persist::release_state_lock_for_test(&path);
+    }
+
+    /// Review L36@2c4a1bd: with only the legacy un-suffixed `state.json`, a
+    /// refusal for lack of atomic publication names that file to copy, and
+    /// following the instruction lets the next launch finish.
+    #[test]
+    fn no_atomic_publish_names_the_unsuffixed_source_to_copy() {
+        let f = Fixture::new("claude");
+        let workspace = crate::workspace::active();
+        assert_eq!(workspace.name, crate::workspace::DEFAULT);
+        let state = drifted(&f);
+        let config = f.subdir("config");
+        let legacy = config.join(workspace.legacy_state_file("state").unwrap());
+        let primary = config.join(workspace.state_file("state"));
+        let legacy_bytes = testing::write_schema3_state(&legacy, &state);
+        let backup = persist::backup_path_for(&primary);
+        let absent = |path: &Path| {
+            matches!(std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        };
+
+        let source = load_source(&config);
+        assert_eq!(source.source_path(), legacy.as_path());
+        assert_eq!(source.state_path(), primary.as_path());
+        let _fault = persist::fault_backups_for_test(persist::BackupFault::NoExclusiveRename);
+        let error = migrate_default_rows(&source).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            matches!(
+                &error,
+                MigrationError::Backup(persist::BackupError {
+                    kind: persist::BackupErrorKind::NoAtomicPublish { .. },
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            text.contains(&format!(
+                "copy {} to {}",
+                legacy.display(),
+                backup.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("copy {} to", primary.display())),
+            "{text}"
+        );
+        assert!(error.still_schema3());
+        assert!(absent(&primary));
+        assert!(absent(&backup));
+        assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+        assert!(
+            entries(&config).iter().all(|name| !name.contains(".tmp-")),
+            "{:?}",
+            entries(&config)
+        );
+
+        std::fs::copy(&legacy, &backup).unwrap();
+        let report = migrate_default_rows(&load_source(&config)).expect("the rerun migrates");
+        assert!(!report.backup_written);
+        assert_eq!(testing::raw_schema_version(&primary), 4);
+        assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+        persist::release_state_lock_for_test(&primary);
     }
 }
