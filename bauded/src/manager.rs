@@ -1530,8 +1530,35 @@ impl Manager {
     ) -> usize {
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
-            Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
-            Ok(LoadOutcome::NeedsDefaultMigration(source)) => source.file().state.clone(),
+            Ok(LoadOutcome::Current(state)) => state.state,
+            // A v2 file migrates here, before every recovery and reopen can
+            // save. The core writes the staged file itself to the path the
+            // loader read, so restore_at's root needs no separate write path.
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => {
+                #[cfg(test)]
+                let migrated = {
+                    let failure = self.scheduled_atomic_failure_for_test();
+                    baude_core::migration::migrate_default_rows_for_test(&source, failure)
+                };
+                #[cfg(not(test))]
+                let migrated = baude_core::migration::migrate_default_rows(&source);
+                match migrated {
+                    Ok(report) => {
+                        if let Some(degraded) = &report.degraded {
+                            self.persistence_dirty = true;
+                            self.persistence_error = Some(degraded.clone());
+                        }
+                        report.state
+                    }
+                    Err(error) => {
+                        self.repository_state = source.file().state.clone();
+                        self.persistence_blocked = true;
+                        self.persistence_error = Some(error.to_string());
+                        eprintln!("daemon persistence blocked: {error}");
+                        return 0;
+                    }
+                }
+            }
             Err(error) => {
                 self.persistence_blocked = true;
                 self.persistence_error = Some(error.to_string());

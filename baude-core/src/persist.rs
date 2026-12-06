@@ -14,7 +14,17 @@ use crate::repository::{
     ValidationRow,
 };
 
-pub const SCHEMA_VERSION: u32 = 3;
+/// The schema baude 3.0 writes. Every v2.x loader refuses it before writing
+/// anything, because each accepts only versions 1 to
+/// [`LAST_V2_SCHEMA_VERSION`]. That refusal is how v2.8.1 "stops" on a
+/// migrated file: it refuses the load, names the file and the version,
+/// restores no session and refuses every save, and the process keeps running
+/// (MIGR-04, D-OLDBIN).
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The schema every v2.x release writes and the newest one a v2.x loader
+/// reads. A file at this version still has to run the default-row migration.
+pub const LAST_V2_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +139,10 @@ impl SchemaV1StateFile {
         state
             .validate_lifecycle_views()
             .map_err(|error| error.to_string())?;
-        Ok(StateFile::new(state))
+        Ok(StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state,
+        })
     }
 }
 
@@ -151,14 +164,27 @@ impl SchemaV2StateFile {
         state
             .validate_lifecycle_views()
             .map_err(|error| error.to_string())?;
-        Ok(StateFile::new(state))
+        Ok(StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state,
+        })
     }
+}
+
+/// What the scanner's non-locking reader, [`load_named_at`], found. It never
+/// carries a [`Schema3Source`], so nothing read without the workspace lock
+/// can start a migration (review L35@fdd35d1).
+#[derive(Debug, Eq, PartialEq)]
+pub enum NamedLoad {
+    Missing,
+    /// A schema 3 file no v3 load has migrated yet. Read-only.
+    Unmigrated(StateFile),
+    Current(StateFile),
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum LoadOutcome {
     Missing,
-    Legacy(StateFile),
     /// A schema 3 file, the format every v2.x release writes, read and
     /// validated under the workspace lock. The caller runs
     /// [`crate::migration::migrate_default_rows`] on it before anything can
@@ -481,18 +507,19 @@ pub fn save_current_at_status(
     file: &str,
     state: &StateFile,
 ) -> std::result::Result<(), SaveError> {
-    atomic_save_current(root, file, state, None, None)
+    atomic_save_current(root, file, state, None, None, "")
 }
 
 pub fn load_current_at(root: &std::path::Path, file: &str) -> Result<StateFile> {
     match load_named_at(root, file)? {
-        LoadOutcome::Current(state) => Ok(state),
-        LoadOutcome::Missing => {
+        NamedLoad::Current(state) => Ok(state),
+        NamedLoad::Missing => {
             anyhow::bail!("state file {} is missing", root.join(file).display())
         }
-        LoadOutcome::Legacy(_) | LoadOutcome::NeedsDefaultMigration(_) => {
-            unreachable!("named current loader never migrates legacy state")
-        }
+        NamedLoad::Unmigrated(_) => anyhow::bail!(
+            "state file {} is at schema {LAST_V2_SCHEMA_VERSION} and has not been migrated",
+            root.join(file).display()
+        ),
     }
 }
 
@@ -552,13 +579,16 @@ pub fn load_for_workspace_strict_at(
                 path: source_path.clone(),
                 cause,
             })?;
-            save_current_at(root, &primary_file, &migrated).map_err(|error| {
-                LoadError::Persist {
-                    path: primary_path,
-                    cause: error.to_string(),
-                }
-            })?;
-            return Ok(LoadOutcome::Legacy(migrated));
+            return save_converted_schema3(root, &primary_file, primary_path, migrated);
+        }
+        if version == u64::from(LAST_V2_SCHEMA_VERSION) {
+            let file = parse_validated(value, &source_path)?;
+            return Ok(LoadOutcome::NeedsDefaultMigration(Schema3Source::locked(
+                file,
+                bytes,
+                source_path,
+                primary_path,
+            )));
         }
         if version != u64::from(SCHEMA_VERSION) {
             return Err(LoadError::UnsupportedVersion {
@@ -566,25 +596,7 @@ pub fn load_for_workspace_strict_at(
                 version,
             });
         }
-        let current: StateFile =
-            serde_json::from_value(value).map_err(|error| LoadError::Malformed {
-                path: source_path.clone(),
-                cause: error.to_string(),
-            })?;
-        current
-            .state
-            .validate()
-            .map_err(|error| LoadError::InvalidState {
-                path: source_path.clone(),
-                cause: error.to_string(),
-            })?;
-        current
-            .state
-            .validate_lifecycle_views()
-            .map_err(|error| LoadError::InvalidState {
-                path: source_path,
-                cause: error.to_string(),
-            })?;
+        let current = parse_validated(value, &source_path)?;
         return Ok(LoadOutcome::Current(current));
     }
 
@@ -597,12 +609,64 @@ pub fn load_for_workspace_strict_at(
             path: source_path,
             cause: error.to_string(),
         })?;
-    let migrated = StateFile::new(migrated_state);
-    save_current_at(root, &primary_file, &migrated).map_err(|error| LoadError::Persist {
-        path: primary_path,
+    let migrated = StateFile {
+        schema_version: LAST_V2_SCHEMA_VERSION,
+        state: migrated_state,
+    };
+    save_converted_schema3(root, &primary_file, primary_path, migrated)
+}
+
+/// Parse `value` strictly as a [`StateFile`] and run the checks every loaded
+/// file gets: `validate()` and `validate_lifecycle_views()`.
+fn parse_validated(
+    value: serde_json::Value,
+    path: &std::path::Path,
+) -> std::result::Result<StateFile, LoadError> {
+    let file: StateFile = serde_json::from_value(value).map_err(|error| LoadError::Malformed {
+        path: path.to_path_buf(),
         cause: error.to_string(),
     })?;
-    Ok(LoadOutcome::Legacy(migrated))
+    file.state
+        .validate()
+        .map_err(|error| LoadError::InvalidState {
+            path: path.to_path_buf(),
+            cause: error.to_string(),
+        })?;
+    file.state
+        .validate_lifecycle_views()
+        .map_err(|error| LoadError::InvalidState {
+            path: path.to_path_buf(),
+            cause: error.to_string(),
+        })?;
+    Ok(file)
+}
+
+/// Save a v1, v2 or unversioned legacy file, already converted to `file` at
+/// [`LAST_V2_SCHEMA_VERSION`], to the primary path, re-read its bytes under
+/// the lock the caller holds, and hand it on as a schema 3 source. No load
+/// path stamps schema 4 without the default-row migration (RESEARCH
+/// Pitfall 2).
+fn save_converted_schema3(
+    root: &std::path::Path,
+    primary_file: &str,
+    primary_path: PathBuf,
+    file: StateFile,
+) -> std::result::Result<LoadOutcome, LoadError> {
+    debug_assert_eq!(file.schema_version, LAST_V2_SCHEMA_VERSION);
+    save_current_at(root, primary_file, &file).map_err(|error| LoadError::Persist {
+        path: primary_path.clone(),
+        cause: error.to_string(),
+    })?;
+    let bytes = read_state_source(&primary_path)?.ok_or_else(|| LoadError::Read {
+        path: primary_path.clone(),
+        source: std::io::Error::from(std::io::ErrorKind::NotFound),
+    })?;
+    Ok(LoadOutcome::NeedsDefaultMigration(Schema3Source::locked(
+        file,
+        bytes,
+        primary_path.clone(),
+        primary_path,
+    )))
 }
 
 fn read_state_source(path: &std::path::Path) -> std::result::Result<Option<Vec<u8>>, LoadError> {
@@ -624,7 +688,7 @@ pub fn save_current_at_test(
     failure: Option<AtomicFailure>,
     _first_temp: Option<PathBuf>,
 ) -> std::result::Result<(), SaveError> {
-    atomic_save_current(root, file, state, failure, _first_temp)
+    atomic_save_current(root, file, state, failure, _first_temp, "")
 }
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -769,12 +833,22 @@ fn hold_state_lock(destination: &std::path::Path) -> std::result::Result<(), Sta
     Ok(())
 }
 
+/// Validate, write a temp, sync it, rename it over `root/file`, then sync the
+/// directory.
+///
+/// Every temp this tries, the first candidate and every retry after
+/// `AlreadyExists`, is named `.{file}.{temp_infix}tmp-{pid}-{seq}`, so a
+/// writer's temps stay in its own namespace on every attempt (review
+/// L125@fdd35d1). Ordinary saves pass `""` and keep `.{file}.tmp-*`; the
+/// migration write passes `"schema4."`. `first_temp`, kept for
+/// `save_current_at_test`, replaces only the first candidate.
 fn atomic_save_current(
     root: &std::path::Path,
     file: &str,
     state: &StateFile,
     failure: Option<AtomicFailure>,
     first_temp: Option<PathBuf>,
+    temp_infix: &'static str,
 ) -> std::result::Result<(), SaveError> {
     let state = state.clone();
     if let Some(AtomicFailure::RefusedRow(row)) = failure {
@@ -795,7 +869,10 @@ fn atomic_save_current(
     let (temporary, output) = loop {
         let candidate = first_temp.take().unwrap_or_else(|| {
             let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            root.join(format!(".{file}.tmp-{}-{sequence}", std::process::id()))
+            root.join(format!(
+                ".{file}.{temp_infix}tmp-{}-{sequence}",
+                std::process::id()
+            ))
         });
         match OpenOptions::new()
             .write(true)
@@ -851,6 +928,114 @@ fn atomic_save_current(
         replacement_committed,
         source,
     })
+}
+
+/// Write the migration's staged schema 4 file to `state_path` through the
+/// atomic writer, with every temp attempt named `.{file}.schema4.tmp-*`, so
+/// a crash inside this write leaves only orphans the next migration can
+/// recognize as its own.
+///
+/// The caller's load holds the workspace lock for `state_path` for the life
+/// of the process, so the writer's own `hold_state_lock` returns at once.
+pub(crate) fn save_migrated(
+    state_path: &std::path::Path,
+    file: &StateFile,
+    failure: Option<AtomicFailure>,
+) -> std::result::Result<(), SaveError> {
+    let (root, name) = state_parts(state_path).map_err(SaveError::not_committed)?;
+    atomic_save_current(root, name, file, failure, None, "schema4.")
+}
+
+/// The directory and the UTF-8 file name of a state path.
+fn state_parts(state_path: &std::path::Path) -> std::io::Result<(&std::path::Path, &str)> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a state file path", state_path.display()),
+        )
+    };
+    let root = state_path.parent().ok_or_else(invalid)?;
+    let name = state_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    Ok((root, name))
+}
+
+/// fsync the directory holding `path`, so a link or rename in it is durable.
+fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            )
+        })?;
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Secure a copy of the schema 3 `bytes` at `backup_path_for(state_path)`
+/// before the migration changes anything (D-BACKUP).
+///
+/// `source_path` is the file the bytes were read from; it only names the
+/// file a user would copy when no safe publication exists.
+///
+/// The bytes go to a fresh `create_new` temp that is fully written, flushed
+/// and fsynced, and only then published with `std::fs::hard_link`, which
+/// refuses an existing entry. Nothing opens the backup name for writing and
+/// no replacing rename touches it, so the name only ever appears whole: the
+/// never-overwrite rule would otherwise keep a torn backup forever (RESEARCH
+/// "Alternatives Considered").
+pub fn write_schema3_backup(
+    state_path: &std::path::Path,
+    source_path: &std::path::Path,
+    bytes: &[u8],
+) -> std::result::Result<BackupOutcome, BackupError> {
+    let _ = source_path;
+    let backup = backup_path_for(state_path);
+    let io = |error: std::io::Error| BackupError {
+        path: backup.clone(),
+        kind: BackupErrorKind::Io(error),
+    };
+    match std::fs::symlink_metadata(&backup) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(BackupError {
+                path: backup.clone(),
+                kind: BackupErrorKind::Unusable("an entry already exists".into()),
+            })
+        }
+        Err(error) => return Err(io(error)),
+    }
+    let name = backup
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = backup.with_file_name(format!(".{name}.tmp-{}-{sequence}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        output.write_all(bytes)?;
+        output.flush()?;
+        output.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(io(error));
+    }
+    let linked = std::fs::hard_link(&temp, &backup);
+    let _ = std::fs::remove_file(&temp);
+    linked.map_err(io)?;
+    sync_parent(&backup).map_err(io)?;
+    Ok(BackupOutcome::Written(backup))
 }
 
 /// Select and migrate exactly one workspace-owned source under an injected root.
@@ -1291,7 +1476,7 @@ pub fn save_for_workspace_status(
 
 /// Load session state from a specific file under the config dir. The TUI and
 /// the daemon keep separate files so they never clobber each other's sessions.
-pub fn load_named(file: &str) -> std::result::Result<LoadOutcome, LoadError> {
+pub fn load_named(file: &str) -> std::result::Result<NamedLoad, LoadError> {
     load_named_at(&config_base(), file)
 }
 
@@ -1307,13 +1492,19 @@ pub fn save_named(file: &str, state: &StateFile) -> Result<()> {
 /// [`load_for_workspace_strict_at`] calls `hold_state_lock`, which creates or
 /// opens a lock file and would violate the scan's no-write contract (D-16).
 /// Kept `pub(crate)`: an internal seam, not crate API.
+///
+/// A schema 3 file a v3 load has not migrated yet is
+/// [`NamedLoad::Unmigrated`], after the same strict parse and validations,
+/// and schema 4 is [`NamedLoad::Current`]; every other version is refused.
+/// It never returns a [`Schema3Source`], never sweeps a leftover and never
+/// writes anything.
 pub(crate) fn load_named_at(
     root: &std::path::Path,
     file: &str,
-) -> std::result::Result<LoadOutcome, LoadError> {
+) -> std::result::Result<NamedLoad, LoadError> {
     let path = root.join(file);
     let Some(bytes) = read_state_source(&path)? else {
-        return Ok(LoadOutcome::Missing);
+        return Ok(NamedLoad::Missing);
     };
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| LoadError::Malformed {
@@ -1330,29 +1521,13 @@ pub(crate) fn load_named_at(
         path: path.clone(),
         cause: "schema_version must be an unsigned integer".into(),
     })?;
+    if version == u64::from(LAST_V2_SCHEMA_VERSION) {
+        return Ok(NamedLoad::Unmigrated(parse_validated(value, &path)?));
+    }
     if version != u64::from(SCHEMA_VERSION) {
         return Err(LoadError::UnsupportedVersion { path, version });
     }
-    let current: StateFile =
-        serde_json::from_value(value).map_err(|error| LoadError::Malformed {
-            path: path.clone(),
-            cause: error.to_string(),
-        })?;
-    current
-        .state
-        .validate()
-        .map_err(|error| LoadError::InvalidState {
-            path: path.clone(),
-            cause: error.to_string(),
-        })?;
-    current
-        .state
-        .validate_lifecycle_views()
-        .map_err(|error| LoadError::InvalidState {
-            path,
-            cause: error.to_string(),
-        })?;
-    Ok(LoadOutcome::Current(current))
+    Ok(NamedLoad::Current(parse_validated(value, &path)?))
 }
 
 /// What happens to a session's Claude child (and its shell) when the row is
@@ -1703,10 +1878,19 @@ mod tests {
         std::fs::write(&fallback_path, &selected_bytes).unwrap();
 
         let outcome = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        let LoadOutcome::Legacy(migrated) = outcome else {
-            panic!("expected migrated legacy state");
+        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
+            panic!("expected converted legacy state awaiting the default-row migration");
         };
+        let migrated = source.file().clone();
         assert!(primary_path.exists());
+        assert_eq!(
+            crate::testing::raw_schema_version(&primary_path),
+            u64::from(LAST_V2_SCHEMA_VERSION),
+            "the conversion saves at schema 3, never at schema 4 without the migration"
+        );
+        assert_eq!(source.bytes(), std::fs::read(&primary_path).unwrap());
+        assert_eq!(source.source_path(), primary_path.as_path());
+        assert_eq!(source.state_path(), primary_path.as_path());
         assert_eq!(std::fs::read(&fallback_path).unwrap(), selected_bytes);
         assert_eq!(
             migrated.state.repositories.len(),
@@ -1744,13 +1928,16 @@ mod tests {
 
         let first_bytes = std::fs::read(&primary_path).unwrap();
         let second = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        assert_eq!(second, LoadOutcome::Current(migrated));
+        let LoadOutcome::NeedsDefaultMigration(second) = second else {
+            panic!("an unmigrated schema 3 file loads as NeedsDefaultMigration again");
+        };
+        assert_eq!(second.file(), &migrated);
         assert_eq!(std::fs::read(&primary_path).unwrap(), first_bytes);
 
         let dormant_bytes = serde_json::to_vec_pretty(&dormant).unwrap();
         std::fs::write(&fallback_path, &dormant_bytes).unwrap();
         let third = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        assert!(matches!(third, LoadOutcome::Current(_)));
+        assert!(matches!(third, LoadOutcome::NeedsDefaultMigration(_)));
         assert_eq!(std::fs::read(&fallback_path).unwrap(), dormant_bytes);
     }
 
@@ -2091,7 +2278,8 @@ mod tests {
 
     #[test]
     fn lifecycle_schema_v1_migrates_protected_states_to_v3() {
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(LAST_V2_SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let root = isolated_root("lifecycle-schema-v2");
         let workspace = test_workspace("claude");
         let file = workspace.state_file("state");
@@ -2106,16 +2294,18 @@ mod tests {
             panic!("schema-v1 migration must not use flat legacy reconciliation")
         })
         .unwrap();
-        let LoadOutcome::Legacy(first) = first else {
-            panic!("schema-v1 input was not migrated")
+        let LoadOutcome::NeedsDefaultMigration(first) = first else {
+            panic!("schema-v1 input was not converted")
         };
+        assert_eq!(crate::testing::raw_schema_version(&root.join(&file)), 3);
+        let first = first.file().clone();
         assert!(first.state.checkouts.iter().all(|checkout| {
             checkout.lifecycle().is_protected() && !checkout.lifecycle().is_launchable()
         }));
         let first_bytes = std::fs::read(root.join(&file)).unwrap();
         let second =
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
-        assert!(matches!(second, LoadOutcome::Current(_)));
+        assert!(matches!(second, LoadOutcome::NeedsDefaultMigration(_)));
         assert_eq!(std::fs::read(root.join(&file)).unwrap(), first_bytes);
 
         let malformed = malformed_schema_v1_ownership_fixture();
@@ -2141,17 +2331,22 @@ mod tests {
             panic!("schema-v2 migration must not use flat legacy reconciliation")
         })
         .unwrap();
-        let LoadOutcome::Legacy(migrated) = outcome else {
-            panic!("schema-v2 input was not migrated")
+        let LoadOutcome::NeedsDefaultMigration(migrated) = outcome else {
+            panic!("schema-v2 input was not converted")
         };
+        let migrated = migrated.file().clone();
         assert_eq!(migrated.schema_version, 3);
+        assert_eq!(crate::testing::raw_schema_version(&root.join(&file)), 3);
         assert_eq!(migrated.state.next_standalone_key, 1);
         assert!(migrated.state.standalone_sessions.is_empty());
         assert_eq!(migrated.state.checkouts, legacy.state.checkouts);
 
         let second =
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
-        assert_eq!(second, LoadOutcome::Current(migrated));
+        let LoadOutcome::NeedsDefaultMigration(second) = second else {
+            panic!("the converted schema 3 file still needs the default-row migration");
+        };
+        assert_eq!(second.file(), &migrated);
 
         let mut malformed = serde_json::to_value(schema_v2_fixture()).unwrap();
         malformed["state"]["unexpected"] = serde_json::json!(true);

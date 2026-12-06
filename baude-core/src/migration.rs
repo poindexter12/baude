@@ -19,9 +19,9 @@
 
 use std::path::PathBuf;
 
-use crate::default_row::{DefaultRow, HeadFingerprint};
-use crate::persist::{BackupError, SaveError, Schema3Source};
-use crate::repository::{RepositoryKey, RepositoryState};
+use crate::default_row::{self, DefaultRow, HeadFingerprint};
+use crate::persist::{self, BackupError, SaveError, Schema3Source, StateFile};
+use crate::repository::{CheckoutRole, RepositoryKey, RepositoryState};
 
 /// What one migration did.
 #[derive(Clone, Debug)]
@@ -171,13 +171,132 @@ pub fn migrate_default_rows_for_test(
 
 fn migrate(
     source: &Schema3Source,
-    _failure: Option<crate::persist::AtomicFailure>,
+    failure: Option<crate::persist::AtomicFailure>,
 ) -> Result<MigrationReport, MigrationError> {
-    Err(MigrationError::Unconfirmed {
-        path: source.state_path().to_path_buf(),
-        backup: source.backup_path(),
-        reason: "not implemented".into(),
+    let backup =
+        persist::write_schema3_backup(source.state_path(), source.source_path(), source.bytes())
+            .map_err(MigrationError::Backup)?;
+
+    let mut next = source.file().state.clone();
+    let mut targets: Vec<(u64, u64, RepositoryKey, PathBuf, PathBuf)> = next
+        .repositories
+        .iter()
+        .filter(|repository| {
+            next.checkouts.iter().any(|row| {
+                row.repository_key == repository.key && row.role == CheckoutRole::PrimaryDefault
+            })
+        })
+        .map(|repository| {
+            (
+                repository.first_seen_order,
+                repository.key.get(),
+                repository.key,
+                repository.observed_main_worktree.to_path_buf(),
+                repository.observed_common_dir.to_path_buf(),
+            )
+        })
+        .collect();
+    targets.sort_by_key(|(order, key, ..)| (*order, *key));
+
+    let mut repositories = Vec::with_capacity(targets.len());
+    for (_, _, repository, main_worktree, common_dir) in targets {
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let name = main_worktree
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| main_worktree.display().to_string());
+        let outcome = transition(&mut next, repository, &main_worktree, &common_dir);
+        repositories.push(MigratedRepository {
+            repository,
+            name,
+            fingerprint,
+            outcome,
+        });
+    }
+
+    let staged = StateFile {
+        schema_version: persist::SCHEMA_VERSION,
+        state: next,
+    };
+    let state_path = source.state_path().to_path_buf();
+    let degraded = match persist::save_migrated(&state_path, &staged, failure) {
+        Ok(()) => None,
+        Err(error) if error.replacement_committed() => Some(error.to_string()),
+        Err(error) => {
+            return Err(MigrationError::Save {
+                path: state_path,
+                error,
+            })
+        }
+    };
+    let unconfirmed = |reason: String| MigrationError::Unconfirmed {
+        path: state_path.clone(),
+        backup: backup.path().to_path_buf(),
+        reason,
+    };
+    let expected = serde_json::to_vec_pretty(&staged)
+        .map_err(|error| unconfirmed(format!("cannot serialize the staged state: {error}")))?;
+    let found = read_back(&state_path)
+        .map_err(|error| unconfirmed(format!("cannot read it back: {error}")))?;
+    if found != expected {
+        return Err(unconfirmed(
+            "it does not hold the bytes the migration wrote".into(),
+        ));
+    }
+    Ok(MigrationReport {
+        state: staged.state,
+        backup: backup.path().to_path_buf(),
+        backup_written: backup.written(),
+        repositories,
+        degraded,
     })
+}
+
+/// Apply the Phase 24 rule to one repository on `next`: gather, apply,
+/// reverify and record, restoring the snapshot on any refusal so a failing
+/// repository is left exactly as it was.
+fn transition(
+    next: &mut RepositoryState,
+    repository: RepositoryKey,
+    main_worktree: &std::path::Path,
+    common_dir: &std::path::Path,
+) -> RepositoryMigration {
+    let left = |reason: String| RepositoryMigration::Left { row: None, reason };
+    let facts = match default_row::gather_default_facts(main_worktree, common_dir) {
+        Ok(facts) => facts,
+        Err(error) => return left(error.to_string()),
+    };
+    let snapshot = next.clone();
+    let outcome = match default_row::apply_default_transition(next, repository, &facts) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            *next = snapshot;
+            return left(error.to_string());
+        }
+    };
+    let results = default_row::reverify_transitioned_rows(next, repository, &outcome);
+    if let Err(error) = default_row::record_reverified_rows(next, &results) {
+        *next = snapshot;
+        return left(error.to_string());
+    }
+    let moved = outcome
+        .changes
+        .iter()
+        .any(|change| change.from == CheckoutRole::PrimaryDefault)
+        && matches!(
+            outcome.default_row,
+            DefaultRow::Checkout(_) | DefaultRow::NotCreated { .. }
+        );
+    if moved {
+        RepositoryMigration::Moved(outcome.default_row)
+    } else {
+        RepositoryMigration::Unchanged(outcome.default_row)
+    }
+}
+
+/// Read the migrated file back.
+fn read_back(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
 }
 
 #[cfg(test)]

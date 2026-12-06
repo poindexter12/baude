@@ -443,24 +443,17 @@ fn state_inventory(
             for file in names {
                 files_checked.push(file.clone());
                 match crate::persist::load_named_at(config_dir, &file) {
-                    Ok(crate::persist::LoadOutcome::Missing) => files_absent.push(file),
-                    Ok(crate::persist::LoadOutcome::Legacy(loaded))
-                    | Ok(crate::persist::LoadOutcome::Current(loaded)) => collect_references(
+                    Ok(crate::persist::NamedLoad::Missing) => files_absent.push(file),
+                    // A workspace never opened under v3 is still at schema 3;
+                    // its rows are references all the same.
+                    Ok(crate::persist::NamedLoad::Unmigrated(loaded))
+                    | Ok(crate::persist::NamedLoad::Current(loaded)) => collect_references(
                         workspace,
                         &loaded.state,
                         &config_dir.join(&file),
                         &mut references,
                         &mut uncertainty,
                     ),
-                    Ok(crate::persist::LoadOutcome::NeedsDefaultMigration(source)) => {
-                        collect_references(
-                            workspace,
-                            &source.file().state,
-                            &config_dir.join(&file),
-                            &mut references,
-                            &mut uncertainty,
-                        )
-                    }
                     Err(error) => uncertainty.push(Evidence::StateUnreadable {
                         source: config_dir.join(&file),
                         workspace: workspace.clone(),

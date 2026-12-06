@@ -1119,6 +1119,10 @@ pub struct App {
     save_attempts_for_test: std::cell::Cell<usize>,
     #[cfg(test)]
     atomic_failure_for_test: Option<persist::AtomicFailure>,
+    /// Fails only the v3 migration's write, so a test can fail it and
+    /// Phase A's write independently (plan 25-04).
+    #[cfg(test)]
+    migration_failure_for_test: Option<persist::AtomicFailure>,
     /// Runs on the path of a default worktree Enter just created, between
     /// its creation and the save (plan 24-05 compensation-failure seam).
     #[cfg(test)]
@@ -1444,6 +1448,8 @@ impl App {
             save_attempts_for_test: std::cell::Cell::new(0),
             #[cfg(test)]
             atomic_failure_for_test: None,
+            #[cfg(test)]
+            migration_failure_for_test: None,
             #[cfg(test)]
             created_default_hook_for_test: None,
             #[cfg(test)]
@@ -2009,8 +2015,39 @@ impl App {
             });
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
-            Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
-            Ok(LoadOutcome::NeedsDefaultMigration(source)) => source.file().state.clone(),
+            Ok(LoadOutcome::Current(state)) => state.state,
+            // A v2 file migrates here, before Phase A defers any save and
+            // before every recovery, so nothing can stamp schema 4 without
+            // the default-row migration (RESEARCH Pitfall 1). The core writes
+            // the staged file itself: a save closure over
+            // save_durable_status could return Ok while only deferring.
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => {
+                #[cfg(test)]
+                let migrated = baude_core::migration::migrate_default_rows_for_test(
+                    &source,
+                    self.migration_failure_for_test.take(),
+                );
+                #[cfg(not(test))]
+                let migrated = baude_core::migration::migrate_default_rows(&source);
+                match migrated {
+                    Ok(report) => {
+                        if report.degraded.is_some() {
+                            self.persistence_dirty = true;
+                        }
+                        report.state
+                    }
+                    Err(error) => {
+                        // Memory keeps the loaded schema 3 rows; nothing saves
+                        // this session and nothing is restored.
+                        self.repository_state = source.file().state.clone();
+                        let reason = format!("persistence is blocked: {error}");
+                        self.persistence_blocked = true;
+                        self.persistence_block_reason = Some(reason.clone());
+                        self.set_message(reason);
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 // A held lock is a live neighbour, not a damaged file: say so,
                 // and never send the user off to repair healthy state (#71).

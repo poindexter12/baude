@@ -10723,8 +10723,7 @@ mod tests {
             )
             .expect("the saved state loads");
             let state = match loaded {
-                baude_core::persist::LoadOutcome::Current(file)
-                | baude_core::persist::LoadOutcome::Legacy(file) => file.state,
+                baude_core::persist::LoadOutcome::Current(file) => file.state,
                 baude_core::persist::LoadOutcome::Missing => panic!("no saved state"),
                 baude_core::persist::LoadOutcome::NeedsDefaultMigration(_) => {
                     panic!("the daemon saves schema 4 once it has migrated")
