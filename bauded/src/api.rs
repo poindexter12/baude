@@ -10474,6 +10474,59 @@ mod tests {
     /// The default row in the daemon (phase 24 plan 06): the shared
     /// default-row rule runs in the daemon's poll pass, at admission, reopen
     /// and removal, and `GET /rows` serves its description.
+    mod migration_api {
+        use super::default_row_api::{checkout_entry, default_row_fixture, only_repository, poll};
+        use super::*;
+
+        /// MIGR-01 tracer, daemon: a `daemon-state` file v2.9.0 left behind,
+        /// its default main checkout followed onto a feature branch by a
+        /// real `git switch`, is migrated by a fresh daemon's restore: raw
+        /// schema 4, the backup byte-equal to the v2 bytes, and `GET /rows`
+        /// shows the checkout as Main on its branch with the default not
+        /// created.
+        #[tokio::test]
+        async fn migration_tracer_daemon_restore_saves_schema_4() {
+            let fixture = default_row_fixture("migration-tracer-daemon");
+            let clone = fixture.clone_path();
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let state_file = removal_state_file(&fixture.root, &fixture.workspace);
+            let mut state = baude_core::persist::load_current_at(
+                &fixture.root,
+                &fixture.workspace.state_file("daemon-state"),
+            )
+            .expect("the daemon saved its state")
+            .state;
+            baude_core::testing::drift_like_v2(&mut state);
+            let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+
+            let mut restored = Manager::new(REMOVAL_AGENT_CMD.into(), true);
+            restored.persist_at_for_test(&fixture.root, &fixture.workspace, None);
+            restored.restore_at(&fixture.root, &fixture.workspace);
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let backup = std::fs::read(baude_core::persist::backup_path_for(&state_file)).ok();
+            let shared: Shared = Arc::new(Mutex::new(restored));
+            let app = super::super::router(Arc::clone(&shared));
+            poll(&shared);
+            let parent = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(raw, 4);
+            assert_eq!(backup, Some(rewritten), "the backup holds the v2 bytes");
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+    }
+
     mod default_row_api {
         use super::*;
         use baude_core::repository::RepositoryKey;
@@ -10673,6 +10726,9 @@ mod tests {
                 baude_core::persist::LoadOutcome::Current(file)
                 | baude_core::persist::LoadOutcome::Legacy(file) => file.state,
                 baude_core::persist::LoadOutcome::Missing => panic!("no saved state"),
+                baude_core::persist::LoadOutcome::NeedsDefaultMigration(_) => {
+                    panic!("the daemon saves schema 4 once it has migrated")
+                }
             };
             state
                 .checkouts

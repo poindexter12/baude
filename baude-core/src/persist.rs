@@ -155,11 +155,156 @@ impl SchemaV2StateFile {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum LoadOutcome {
     Missing,
     Legacy(StateFile),
+    /// A schema 3 file, the format every v2.x release writes, read and
+    /// validated under the workspace lock. The caller runs
+    /// [`crate::migration::migrate_default_rows`] on it before anything can
+    /// save (D-WHERE).
+    NeedsDefaultMigration(Schema3Source),
     Current(StateFile),
+}
+
+/// A schema 3 state file as the locked loader read it: the parsed file, its
+/// exact bytes, the path they came from and the primary state path the
+/// migration writes.
+///
+/// Holding one proves the workspace lock is held: the fields are private,
+/// there is no `Clone`, no `Default` and no constructor outside this module,
+/// and the one constructor runs only in [`load_for_workspace_strict_at`]
+/// after `hold_state_lock` succeeded for the state path. That is why the
+/// scanner's non-locking reader returns a different, read-only type
+/// (review L35@fdd35d1).
+#[derive(Debug, Eq, PartialEq)]
+pub struct Schema3Source {
+    file: StateFile,
+    bytes: Vec<u8>,
+    source_path: PathBuf,
+    state_path: PathBuf,
+}
+
+impl Schema3Source {
+    /// Only [`load_for_workspace_strict_at`] calls this, with the lock held.
+    fn locked(file: StateFile, bytes: Vec<u8>, source_path: PathBuf, state_path: PathBuf) -> Self {
+        Self {
+            file,
+            bytes,
+            source_path,
+            state_path,
+        }
+    }
+
+    /// The parsed and validated schema 3 file.
+    pub fn file(&self) -> &StateFile {
+        &self.file
+    }
+
+    /// The exact bytes the loader read, which become the backup.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The file the bytes were read from: the primary state file, or the
+    /// legacy un-suffixed file when no primary file exists yet.
+    pub fn source_path(&self) -> &std::path::Path {
+        &self.source_path
+    }
+
+    /// The primary state file, the one the schema 4 write replaces.
+    pub fn state_path(&self) -> &std::path::Path {
+        &self.state_path
+    }
+
+    /// `<state file>.schema3.bak` beside the primary state file.
+    pub fn backup_path(&self) -> PathBuf {
+        backup_path_for(&self.state_path)
+    }
+}
+
+/// `<file name>.schema3.bak` beside `state_path` (D-BACKUP). The backup is
+/// always named after the primary state file, the one the schema 4 save
+/// replaces, even when the schema 3 source was the legacy un-suffixed file.
+pub fn backup_path_for(state_path: &std::path::Path) -> PathBuf {
+    let name = state_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("state"))
+        .to_string_lossy();
+    state_path.with_file_name(format!("{name}.schema3.bak"))
+}
+
+/// What [`write_schema3_backup`] found or made at the backup name.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BackupOutcome {
+    /// This call published a new backup.
+    Written(PathBuf),
+    /// A usable schema 3 backup was already there and was kept untouched.
+    Kept(PathBuf),
+}
+
+impl BackupOutcome {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Written(path) | Self::Kept(path) => path,
+        }
+    }
+
+    pub fn written(&self) -> bool {
+        matches!(self, Self::Written(_))
+    }
+}
+
+/// Why no usable schema 3 backup could be secured. `path` is always the
+/// backup path.
+#[derive(Debug)]
+pub struct BackupError {
+    pub path: PathBuf,
+    pub kind: BackupErrorKind,
+}
+
+#[derive(Debug)]
+pub enum BackupErrorKind {
+    /// Something other than a usable schema 3 file sits at the backup name.
+    Unusable(String),
+    /// The filesystem offers neither hard links nor an exclusive rename.
+    /// `copy_from` is the file the loader read, never a primary state file
+    /// that does not exist yet.
+    NoAtomicPublish {
+        copy_from: PathBuf,
+    },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        match &self.kind {
+            BackupErrorKind::Unusable(reason) => write!(
+                f,
+                "the schema 3 backup {path} is not usable: {reason}; move it aside, then restart"
+            ),
+            BackupErrorKind::NoAtomicPublish { copy_from } => write!(
+                f,
+                "cannot create the schema 3 backup {path} safely: this filesystem supports \
+                 neither hard links nor an exclusive rename; copy {} to {path} yourself, then \
+                 restart",
+                copy_from.display()
+            ),
+            BackupErrorKind::Io(error) => {
+                write!(f, "cannot write the schema 3 backup {path}: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            BackupErrorKind::Io(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -345,7 +490,9 @@ pub fn load_current_at(root: &std::path::Path, file: &str) -> Result<StateFile> 
         LoadOutcome::Missing => {
             anyhow::bail!("state file {} is missing", root.join(file).display())
         }
-        LoadOutcome::Legacy(_) => unreachable!("named current loader never migrates legacy state"),
+        LoadOutcome::Legacy(_) | LoadOutcome::NeedsDefaultMigration(_) => {
+            unreachable!("named current loader never migrates legacy state")
+        }
     }
 }
 

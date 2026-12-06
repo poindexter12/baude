@@ -2010,6 +2010,7 @@ impl App {
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
             Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => source.file().state.clone(),
             Err(error) => {
                 // A held lock is a live neighbour, not a damaged file: say so,
                 // and never send the user off to repair healthy state (#71).
@@ -24171,6 +24172,71 @@ mod tests {
         assert!(retry.is_ok(), "the retry admits: {retry:?}");
         assert_eq!(saved.repositories.len(), 1, "the retry saves the parent");
         assert!(!saved.checkouts.is_empty(), "and its rows");
+    }
+
+    /// MIGR-01 tracer, TUI: a state file v2.9.0 left behind, its default
+    /// main checkout followed onto a feature branch by a real `git switch`,
+    /// is migrated by `restore()` itself: raw schema 4 on disk, the backup
+    /// byte-equal to the v2 bytes, the row Main on the feature branch, and
+    /// persistence open.
+    #[test]
+    fn migration_tracer_tui_restore_saves_schema_4() {
+        let fixture = admission_repo_cloned("migration-tracer-tui");
+        let clone = fixture.path().canonicalize().unwrap();
+        let root = fixture.root().to_path_buf();
+        let state_root = root.join("state");
+        for dir in [
+            &state_root,
+            &root.join("outside-first"),
+            &root.join("outside"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let app_at = |launch: PathBuf| {
+            let mut app = App::new(launch);
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.clone());
+            app
+        };
+        let mut first = app_at(root.join("outside-first"));
+        first.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&first, &clone).expect("main row").key;
+        assert_eq!(
+            checkout_row_by_key(&first, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+
+        let mut app = app_at(root.join("outside"));
+        app.restore();
+        let row = checkout_row_by_key(&app, key).clone();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "{message:?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(rewritten),
+            "the backup holds the v2 bytes"
+        );
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
     }
 
     /// A relaunch fixture whose first App ran the PrimaryDefault main

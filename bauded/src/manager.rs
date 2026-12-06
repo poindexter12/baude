@@ -1531,6 +1531,7 @@ impl Manager {
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
             Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => source.file().state.clone(),
             Err(error) => {
                 self.persistence_blocked = true;
                 self.persistence_error = Some(error.to_string());

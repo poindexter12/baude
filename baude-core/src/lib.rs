@@ -16,6 +16,7 @@ pub mod launch;
 pub mod lifecycle;
 pub mod marker;
 pub mod meta;
+pub mod migration;
 pub mod permission;
 pub mod persist;
 pub mod pty;

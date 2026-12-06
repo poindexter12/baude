@@ -452,6 +452,15 @@ fn state_inventory(
                         &mut references,
                         &mut uncertainty,
                     ),
+                    Ok(crate::persist::LoadOutcome::NeedsDefaultMigration(source)) => {
+                        collect_references(
+                            workspace,
+                            &source.file().state,
+                            &config_dir.join(&file),
+                            &mut references,
+                            &mut uncertainty,
+                        )
+                    }
                     Err(error) => uncertainty.push(Evidence::StateUnreadable {
                         source: config_dir.join(&file),
                         workspace: workspace.clone(),

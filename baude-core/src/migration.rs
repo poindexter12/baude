@@ -1,0 +1,365 @@
+//! The v3 state migration (phase 25).
+//!
+//! A schema 3 state file, the format every v2.x release writes, recorded
+//! default rows that followed every `git switch`. The first load under baude
+//! 3.0 hands it here as a [`Schema3Source`], and [`migrate_default_rows`]
+//! moves each drifted default row by the Phase 24 rule and writes the file
+//! once at schema 4.
+//!
+//! Contract:
+//!
+//! - A usable schema 3 backup, `<state file>.schema3.bak`, is secured before
+//!   anything changes (D-BACKUP).
+//! - Every transition runs on a clone of the loaded state (D-CRASH).
+//! - The core writes the exact staged file itself, once, and reads it back
+//!   before it reports; no caller closure decides what is written (D-SHARED).
+//! - No Git command that changes a checkout, a worktree or a ref runs, no
+//!   default worktree is created and no remote is contacted: the default is
+//!   resolved offline from the recorded refs (D-NOCREATE, D-RESOLUTION).
+
+use std::path::PathBuf;
+
+use crate::default_row::{DefaultRow, HeadFingerprint};
+use crate::persist::{BackupError, SaveError, Schema3Source};
+use crate::repository::{RepositoryKey, RepositoryState};
+
+/// What one migration did.
+#[derive(Clone, Debug)]
+pub struct MigrationReport {
+    /// The state written at schema 4.
+    pub state: RepositoryState,
+    /// The schema 3 backup.
+    pub backup: PathBuf,
+    /// False when an earlier run's backup was kept.
+    pub backup_written: bool,
+    pub repositories: Vec<MigratedRepository>,
+    /// Set when the write replaced the file but a later step, such as the
+    /// directory sync, failed.
+    pub degraded: Option<String>,
+}
+
+/// One repository the migration looked at.
+#[derive(Clone, Debug)]
+pub struct MigratedRepository {
+    pub repository: RepositoryKey,
+    /// The main worktree's folder name, the name both binaries show.
+    pub name: String,
+    /// Taken before the facts were gathered.
+    pub fingerprint: HeadFingerprint,
+    pub outcome: RepositoryMigration,
+}
+
+/// What happened to one repository's default row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepositoryMigration {
+    /// A drifted `PrimaryDefault` row moved; the default now sits on the
+    /// default branch.
+    Moved(DefaultRow),
+    /// Nothing needed to move.
+    Unchanged(DefaultRow),
+    /// The repository was left as it was.
+    Left {
+        row: Option<DefaultRow>,
+        reason: String,
+    },
+}
+
+impl RepositoryMigration {
+    pub fn row(&self) -> Option<&DefaultRow> {
+        match self {
+            Self::Moved(row) | Self::Unchanged(row) => Some(row),
+            Self::Left { row, .. } => row.as_ref(),
+        }
+    }
+}
+
+impl MigrationReport {
+    /// How many default rows moved.
+    pub fn moved(&self) -> usize {
+        self.repositories
+            .iter()
+            .filter(|repository| matches!(repository.outcome, RepositoryMigration::Moved(_)))
+            .count()
+    }
+
+    /// How many repositories were left as they were.
+    pub fn left(&self) -> usize {
+        self.repositories
+            .iter()
+            .filter(|repository| matches!(repository.outcome, RepositoryMigration::Left { .. }))
+            .count()
+    }
+
+    /// The one announcement. Plan 25-02 adds the left count and the
+    /// nothing-moved wording.
+    pub fn message(&self) -> String {
+        let moved = self.moved();
+        let rows = if moved == 1 { "row" } else { "rows" };
+        format!(
+            "moved {moved} default {rows} to their default branch; backup at {}",
+            self.backup.display()
+        )
+    }
+}
+
+/// Why the migration did not complete.
+#[derive(Debug)]
+pub enum MigrationError {
+    /// No usable backup could be secured; nothing was written.
+    Backup(BackupError),
+    /// The write failed before it replaced the state file.
+    Save { path: PathBuf, error: SaveError },
+    /// The writer replaced the file, or said it did, and the read-back
+    /// failed or found other bytes. Makes no claim about the file's schema.
+    Unconfirmed {
+        path: PathBuf,
+        backup: PathBuf,
+        reason: String,
+    },
+}
+
+impl MigrationError {
+    /// True only when the file on disk is provably still the schema 3 file:
+    /// a backup error, or a save error before replacement.
+    pub fn still_schema3(&self) -> bool {
+        match self {
+            Self::Backup(_) | Self::Save { .. } => true,
+            Self::Unconfirmed { .. } => false,
+        }
+    }
+}
+
+impl std::fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Backup(error) => write!(f, "{error}"),
+            Self::Save { path, error } => write!(
+                f,
+                "cannot write the migrated state file {}: {error}",
+                path.display()
+            ),
+            Self::Unconfirmed {
+                path,
+                backup,
+                reason,
+            } => write!(
+                f,
+                "the migrated state file {} could not be confirmed after it was replaced: \
+                 {reason}; the schema 3 backup is at {}",
+                path.display(),
+                backup.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MigrationError {}
+
+/// Migrate `source`, which only the locked loader can build.
+pub fn migrate_default_rows(source: &Schema3Source) -> Result<MigrationReport, MigrationError> {
+    migrate(source, None)
+}
+
+/// [`migrate_default_rows`] with `failure` injected into the migration write.
+#[cfg(any(test, feature = "test-support"))]
+pub fn migrate_default_rows_for_test(
+    source: &Schema3Source,
+    failure: Option<crate::persist::AtomicFailure>,
+) -> Result<MigrationReport, MigrationError> {
+    migrate(source, failure)
+}
+
+fn migrate(
+    source: &Schema3Source,
+    _failure: Option<crate::persist::AtomicFailure>,
+) -> Result<MigrationReport, MigrationError> {
+    Err(MigrationError::Unconfirmed {
+        path: source.state_path().to_path_buf(),
+        backup: source.backup_path(),
+        reason: "not implemented".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persist::{self, LoadOutcome, StateFile};
+    use crate::repository::{
+        CheckoutKey, CheckoutLifecycle, CheckoutRole, PersistedPath, RepositoryHealth,
+        RetainedSessionState, SavedCheckout, SavedRepository,
+    };
+    use crate::testing::{self, DefaultRowRepo};
+    use std::path::Path;
+
+    /// One case's root, redirect and workspace identity, as default_row.rs's
+    /// test fixture builds them. Fields drop in declaration order.
+    struct Fixture {
+        _identity: testing::TestRedirect,
+        _redirect: testing::TestRedirect,
+        root: PathBuf,
+        _root: testing::FixtureRoot,
+    }
+
+    impl Fixture {
+        #[must_use = "the fixture owns the case's root and identity; bind it to a named local"]
+        fn new(label: &str) -> Self {
+            let fixture_root = testing::FixtureRoot::new(&format!("baude-migration-{label}"));
+            let root = std::fs::canonicalize(fixture_root.path()).expect("canonicalize root");
+            let redirect = testing::TestRedirect::new(&root);
+            let identity = crate::workspace::override_for_test(
+                &persist::Config {
+                    workspace: Some(label.to_string()),
+                    ..persist::Config::default()
+                },
+                None,
+            );
+            Self {
+                _identity: identity,
+                _redirect: redirect,
+                root,
+                _root: fixture_root,
+            }
+        }
+
+        fn subdir(&self, name: &str) -> PathBuf {
+            let path = self.root.join(name);
+            std::fs::create_dir_all(&path).expect("create fixture subdirectory");
+            path
+        }
+    }
+
+    /// The state admission writes for `repo`: its repository row and one
+    /// Inactive `PrimaryDefault` row at the main checkout on `main`.
+    fn admitted_state(repo: &DefaultRowRepo) -> (RepositoryState, CheckoutKey) {
+        let mut state = RepositoryState::default();
+        let repository = state.allocate_repository_key().unwrap();
+        let order = state.allocate_first_seen_order().unwrap();
+        state.repositories.push(SavedRepository {
+            key: repository,
+            observed_common_dir: PersistedPath::from_path(&repo.common_dir),
+            observed_main_worktree: PersistedPath::from_path(&repo.clone),
+            first_seen_order: order,
+            health: RepositoryHealth::Available,
+            physical_key: repository.get().to_string(),
+        });
+        let key = state.allocate_checkout_key().unwrap();
+        let order = state.allocate_first_seen_order().unwrap();
+        let path = PersistedPath::from_path(&repo.clone);
+        state.checkouts.push(SavedCheckout::new(
+            key,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            path.clone(),
+            Some("refs/heads/main".into()),
+            order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "clone".into(),
+                cwd: path.clone(),
+                repo_root: path,
+                branch: Some("main".into()),
+                is_worktree: false,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        (state, key)
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// MIGR-01 tracer: a v2-shaped main checkout that followed a real
+    /// `git switch` migrates to Main on its branch, the default not created,
+    /// the file written once at raw schema 4 with a byte-equal backup, and
+    /// Git left exactly as the switch left it.
+    #[test]
+    fn tracer_followed_main_checkout_moves_and_saves_at_schema_4() {
+        let f = Fixture::new("migration-tracer");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, key) = admitted_state(&repo);
+        testing::git_in(
+            &repo.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        testing::drift_like_v2(&mut state);
+        assert_eq!(
+            state.checkouts[0].observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the fixture row followed the switch the way v2.9.0 recorded it"
+        );
+        let config = f.subdir("config");
+        let workspace = crate::workspace::active();
+        let path = config.join(workspace.state_file("state"));
+        let original = testing::write_schema3_state(&path, &state);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let loaded =
+            persist::load_for_workspace_strict_at(&config, "state", workspace, |_| unreachable!())
+                .expect("the schema 3 file loads");
+        let LoadOutcome::NeedsDefaultMigration(source) = loaded else {
+            panic!("a schema 3 file must load as NeedsDefaultMigration, got {loaded:?}");
+        };
+        assert_eq!(source.bytes(), original.as_slice());
+        let report = migrate_default_rows(&source).expect("the migration completes");
+
+        assert_eq!(report.moved(), 1, "{report:?}");
+        assert!(report.backup_written);
+        assert_eq!(report.degraded, None);
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let staged = StateFile {
+            schema_version: 4,
+            state: report.state.clone(),
+        };
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap(),
+            "the file holds exactly the staged schema 4 state"
+        );
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&path)).unwrap(),
+            original
+        );
+        let row = report
+            .state
+            .checkouts
+            .iter()
+            .find(|row| row.key == key)
+            .expect("the row is kept");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert_eq!(report.repositories.len(), 1);
+        assert_eq!(
+            report.repositories[0].outcome,
+            RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+        assert!(
+            entries(&config).iter().all(|name| !name.contains(".tmp-")),
+            "{:?}",
+            entries(&config)
+        );
+        assert!(matches!(
+            persist::load_for_workspace_strict_at(&config, "state", workspace, |_| unreachable!())
+                .unwrap(),
+            LoadOutcome::Current(_)
+        ));
+        persist::release_state_lock_for_test(&path);
+    }
+}
