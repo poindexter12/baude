@@ -3127,6 +3127,52 @@ mod tests {
                 "reading state must not take the lock or leave a temp file"
             );
         }
+
+        // ---- schema 3 backups and unmigrated files -----------------------
+
+        /// The migration leaves `<state file>.schema3.bak` beside the schema 4
+        /// file and never deletes it. Copying it back is the documented
+        /// downgrade, which restores every row it names, so a worktree only
+        /// the backup names must stay protected, and the backup itself must
+        /// not make the inventory incomplete (D-BACKUP, RESEARCH Pitfall 3).
+        #[test]
+        fn a_schema3_backup_protects_a_worktree_only_it_names() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-9");
+            fixture.write_state("state-claude.json", RepositoryState::default());
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state-claude.json.schema3.bak"),
+                &external_repository(&fixture, 9, "repo-a"),
+            );
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "claude", "repository-9");
+
+            assert!(
+                report.state_inventory.complete,
+                "a usable backup is a reference source, not uncertainty: {report:?}"
+            );
+            assert!(
+                is_live(found) && !is_removable(found),
+                "a downgrade restores what the backup names: {found:?}"
+            );
+            assert!(
+                references(found).contains(&(
+                    "claude".to_string(),
+                    Some("9".to_string()),
+                    ReferenceMatch::Key
+                )),
+                "the backup's key is a claim for its workspace: {found:?}"
+            );
+            assert!(
+                report
+                    .state_inventory
+                    .files_checked
+                    .contains(&"state-claude.json.schema3.bak".to_string()),
+                "{:?}",
+                report.state_inventory
+            );
+        }
     }
 
     /// The report contract and the prune path.
