@@ -962,6 +962,77 @@ fn state_parts(state_path: &std::path::Path) -> std::io::Result<(&std::path::Pat
     Ok((root, name))
 }
 
+/// Where [`write_schema3_backup`] stops or misbehaves under test.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BackupFault {
+    /// Fail before the temp is created.
+    Write,
+    /// Return an error after the temp is synced and closed, before publication.
+    StopAfterTemp,
+    /// Write half the bytes to the temp, flush without syncing, and return an
+    /// error without removing it, as a kill mid-write would leave it.
+    TornTemp,
+    /// Return an error after the link, before the temp is removed and the
+    /// directory synced.
+    StopAfterLink,
+    /// Make the hard link fail with `ErrorKind::Unsupported`, so the real
+    /// exclusive rename runs.
+    LinkUnsupported,
+    /// Write a regular file with these bytes at the backup name right before
+    /// the hard link.
+    RaceBeforePublish(Vec<u8>),
+    /// `LinkUnsupported`, plus a regular file with these bytes written at the
+    /// backup name right before the exclusive rename.
+    RaceBeforeExclusiveRename(Vec<u8>),
+    /// `LinkUnsupported`, plus an exclusive rename that reports
+    /// `ErrorKind::Unsupported` without a syscall.
+    NoExclusiveRename,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BACKUP_FAULT: std::cell::RefCell<Option<BackupFault>> =
+        const { std::cell::RefCell::new(None) };
+    static BACKUP_DIRECTORY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the previous backup fault when dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the fault lasts only while the guard is alive"]
+pub struct BackupFaultGuard(Option<BackupFault>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for BackupFaultGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BACKUP_FAULT.with(|fault| *fault.borrow_mut() = previous);
+    }
+}
+
+/// Make every [`write_schema3_backup`] on this thread hit `fault` until the
+/// guard drops. Reachable from baude's and bauded's tests through the
+/// `test-support` feature (plans 25-04 and 25-05).
+#[cfg(any(test, feature = "test-support"))]
+pub fn fault_backups_for_test(fault: BackupFault) -> BackupFaultGuard {
+    BackupFaultGuard(BACKUP_FAULT.with(|slot| slot.borrow_mut().replace(fault)))
+}
+
+/// How many directory fsyncs [`write_schema3_backup`] performed on this
+/// thread, so the kept path's sync is observable.
+#[cfg(any(test, feature = "test-support"))]
+pub fn backup_directory_syncs_for_test() -> usize {
+    BACKUP_DIRECTORY_SYNCS.with(std::cell::Cell::get)
+}
+
+/// The one usable-backup rule. Stub until Task 2 GREEN.
+pub fn read_schema3_backup(
+    path: &std::path::Path,
+) -> std::result::Result<Option<StateFile>, BackupError> {
+    let _ = path;
+    Ok(None)
+}
+
 /// fsync the directory holding `path`, so a link or rename in it is durable.
 fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -2371,6 +2442,360 @@ mod tests {
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()),
             Err(LoadError::InvalidState { .. })
         ));
+    }
+
+    // ---- schema 3 backup (plan 25-01 Task 2) ----
+
+    /// A state file as v2.x wrote it, at schema 3.
+    fn schema3_bytes(prefix: &str) -> Vec<u8> {
+        serde_json::to_vec_pretty(&StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state: current_fixture(prefix).state,
+        })
+        .unwrap()
+    }
+
+    /// A root holding `state-claude.json` with schema 3 bytes, as the loader
+    /// left it, and the state path and bytes.
+    fn backup_case(label: &str) -> (crate::testing::FixtureRoot, PathBuf, Vec<u8>) {
+        let root = isolated_root(label);
+        let state = root.join("state-claude.json");
+        let bytes = schema3_bytes(label);
+        std::fs::write(&state, &bytes).unwrap();
+        (root, state, bytes)
+    }
+
+    fn dir_names(root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn backup_temps(root: &std::path::Path) -> Vec<String> {
+        dir_names(root)
+            .into_iter()
+            .filter(|name| name.starts_with(".state-claude.json.schema3.bak.tmp-"))
+            .collect()
+    }
+
+    fn absent(path: &std::path::Path) -> bool {
+        matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
+    #[test]
+    fn backup_writes_the_exact_bytes_and_leaves_no_temp() {
+        let (root, state, bytes) = backup_case("backup-writes");
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        let backup = backup_path_for(&state);
+        assert_eq!(outcome, BackupOutcome::Written(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(
+            dir_names(&root),
+            ["state-claude.json", "state-claude.json.schema3.bak"]
+        );
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+    }
+
+    /// D-KEEP: a downgrade and a week of v2 use leave a backup whose bytes
+    /// differ from the current file; it is kept and the directory synced.
+    #[test]
+    fn backup_keeps_a_usable_backup_even_when_its_bytes_differ() {
+        let (root, state, bytes) = backup_case("backup-keeps");
+        let backup = backup_path_for(&state);
+        let earlier = schema3_bytes("a-week-earlier");
+        assert_ne!(earlier, bytes);
+        std::fs::write(&backup, &earlier).unwrap();
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), earlier);
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    fn assert_unusable(error: BackupError, backup: &std::path::Path, needle: &str) {
+        let text = error.to_string();
+        assert!(
+            matches!(error.kind, BackupErrorKind::Unusable(_)),
+            "{error:?}"
+        );
+        assert_eq!(error.path, backup);
+        assert!(text.contains(&backup.display().to_string()), "{text}");
+        assert!(text.contains("move it aside"), "{text}");
+        assert!(text.contains(needle), "{text}");
+    }
+
+    #[test]
+    fn backup_refuses_an_unusable_entry_without_touching_it() {
+        // A directory, with a leftover backup temp that the sweep removes
+        // even on the refusal path.
+        {
+            let (root, state, bytes) = backup_case("backup-refuses-dir");
+            let backup = backup_path_for(&state);
+            std::fs::create_dir(&backup).unwrap();
+            let leftover = root.join(".state-claude.json.schema3.bak.tmp-9999-1");
+            std::fs::write(&leftover, b"torn").unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "directory");
+            assert!(backup.is_dir());
+            assert!(std::fs::read_dir(&backup).unwrap().next().is_none());
+            assert!(absent(&leftover), "the leftover temp is swept");
+            assert!(backup_temps(&root).is_empty());
+        }
+        #[cfg(unix)]
+        {
+            // A symlink to a valid schema 3 file elsewhere: refused, not followed.
+            let (root, state, bytes) = backup_case("backup-refuses-link");
+            let outside = isolated_root("backup-refuses-link-target");
+            let target = outside.join("state-claude.json");
+            let target_bytes = schema3_bytes("outside");
+            std::fs::write(&target, &target_bytes).unwrap();
+            let backup = backup_path_for(&state);
+            std::os::unix::fs::symlink(&target, &backup).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "symlink");
+            assert_eq!(std::fs::read_link(&backup).unwrap(), target);
+            assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+            assert!(backup_temps(&root).is_empty());
+
+            // A dangling symlink.
+            let (root, state, bytes) = backup_case("backup-refuses-dangling");
+            let backup = backup_path_for(&state);
+            let nowhere = root.join("nowhere");
+            std::os::unix::fs::symlink(&nowhere, &backup).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "symlink");
+            assert_eq!(std::fs::read_link(&backup).unwrap(), nowhere);
+            assert!(backup_temps(&root).is_empty());
+        }
+        // Malformed, the wrong schema, and a schema 3 file that fails validate().
+        let mut invalid = current_fixture("invalid-backup");
+        invalid
+            .state
+            .checkouts
+            .push(invalid.state.checkouts[0].clone());
+        let cases: [(&str, Vec<u8>, &str); 3] = [
+            (
+                "backup-refuses-truncated",
+                b"{truncated".to_vec(),
+                "malformed",
+            ),
+            (
+                "backup-refuses-schema4",
+                serde_json::to_vec_pretty(&current_fixture("schema4-backup")).unwrap(),
+                "4",
+            ),
+            (
+                "backup-refuses-invalid",
+                serde_json::to_vec_pretty(&StateFile {
+                    schema_version: LAST_V2_SCHEMA_VERSION,
+                    state: invalid.state.clone(),
+                })
+                .unwrap(),
+                "invalid",
+            ),
+        ];
+        for (label, entry, needle) in cases {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            std::fs::write(&backup, &entry).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, needle);
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn backup_reader_reports_absence_and_writes_nothing() {
+        let (root, state, bytes) = backup_case("backup-reader");
+        let backup = backup_path_for(&state);
+        let before = dir_names(&root);
+        assert!(read_schema3_backup(&backup).unwrap().is_none());
+        assert_eq!(dir_names(&root), before);
+        std::fs::write(&backup, &bytes).unwrap();
+        let before = dir_names(&root);
+        let read = read_schema3_backup(&backup).unwrap();
+        assert_eq!(
+            read,
+            Some(serde_json::from_slice::<StateFile>(&bytes).unwrap())
+        );
+        assert_eq!(dir_names(&root), before, "no lock, temp or other entry");
+    }
+
+    #[test]
+    fn backup_after_a_stop_after_temp_is_completed_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-stop-after-temp");
+        let backup = backup_path_for(&state);
+        {
+            let _fault = fault_backups_for_test(BackupFault::StopAfterTemp);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        assert_eq!(backup_temps(&root).len(), 1, "the synced temp is left");
+        assert!(absent(&backup), "the backup name has no entry");
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert!(outcome.written());
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    /// Review L33@fdd35d1: a kill mid temp write leaves only a hidden torn
+    /// temp, never a torn backup, and the next call finishes the job.
+    #[test]
+    fn backup_after_a_torn_temp_is_completed_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-torn-temp");
+        let backup = backup_path_for(&state);
+        {
+            let _fault = fault_backups_for_test(BackupFault::TornTemp);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        let temps = backup_temps(&root);
+        assert_eq!(temps.len(), 1);
+        assert_eq!(
+            std::fs::read(root.join(&temps[0])).unwrap(),
+            bytes[..bytes.len() / 2]
+        );
+        assert!(absent(&backup));
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert!(outcome.written());
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    /// Review L124@fdd35d1: the sweep runs before the inspection, so a rerun
+    /// after a kill between the link and the temp's removal is Kept, leaves
+    /// no temp and syncs the directory.
+    #[test]
+    fn backup_after_a_stop_after_link_is_kept_and_synced_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-stop-after-link");
+        let backup = backup_path_for(&state);
+        let syncs = backup_directory_syncs_for_test();
+        {
+            let _fault = fault_backups_for_test(BackupFault::StopAfterLink);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(backup_temps(&root).len(), 1, "the temp is left");
+        assert_eq!(backup_directory_syncs_for_test(), syncs, "no sync yet");
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty(), "{:?}", dir_names(&root));
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+    }
+
+    /// Review L32@82942f6: an entry that appears between the inspection and
+    /// the link is never replaced and is judged by the usable-backup rule.
+    #[test]
+    fn backup_publish_never_replaces_an_entry_that_appears_after_inspection() {
+        let racer = schema3_bytes("racing-writer");
+        for (label, entry, kept) in [
+            ("backup-race-valid", racer.clone(), true),
+            ("backup-race-truncated", b"{truncated".to_vec(), false),
+        ] {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            let result = {
+                let _fault = fault_backups_for_test(BackupFault::RaceBeforePublish(entry.clone()));
+                write_schema3_backup(&state, &state, &bytes)
+            };
+            if kept {
+                assert_eq!(result.unwrap(), BackupOutcome::Kept(backup.clone()));
+            } else {
+                assert_unusable(result.unwrap_err(), &backup, "malformed");
+            }
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    /// Where hard links are unsupported, the real platform exclusive rename
+    /// publishes the synced temp and refuses an entry that raced in.
+    #[test]
+    fn backup_without_hard_links_publishes_by_exclusive_rename() {
+        let (root, state, bytes) = backup_case("backup-exclusive-rename");
+        let backup = backup_path_for(&state);
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = {
+            let _fault = fault_backups_for_test(BackupFault::LinkUnsupported);
+            write_schema3_backup(&state, &state, &bytes).unwrap()
+        };
+        assert_eq!(outcome, BackupOutcome::Written(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+
+        let racer = schema3_bytes("racing-rename");
+        for (label, entry, kept) in [
+            ("backup-rename-race-valid", racer.clone(), true),
+            (
+                "backup-rename-race-truncated",
+                b"{truncated".to_vec(),
+                false,
+            ),
+        ] {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            let result = {
+                let _fault =
+                    fault_backups_for_test(BackupFault::RaceBeforeExclusiveRename(entry.clone()));
+                write_schema3_backup(&state, &state, &bytes)
+            };
+            if kept {
+                assert_eq!(result.unwrap(), BackupOutcome::Kept(backup.clone()));
+            } else {
+                assert_unusable(result.unwrap_err(), &backup, "malformed");
+            }
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn backup_without_any_atomic_publish_refuses_before_the_name_exists() {
+        let (root, state, bytes) = backup_case("backup-no-atomic-publish");
+        let backup = backup_path_for(&state);
+        let _fault = fault_backups_for_test(BackupFault::NoExclusiveRename);
+        let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+        let text = error.to_string();
+        match &error.kind {
+            BackupErrorKind::NoAtomicPublish { copy_from } => assert_eq!(copy_from, &state),
+            other => panic!("expected NoAtomicPublish, got {other:?}"),
+        }
+        assert!(
+            text.contains(&format!("copy {} to {}", state.display(), backup.display())),
+            "{text}"
+        );
+        assert!(absent(&backup), "the backup name never appears");
+        assert!(backup_temps(&root).is_empty());
+
+        // Following the instruction is enough: the copy is kept.
+        std::fs::copy(&state, &backup).unwrap();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+    }
+
+    #[test]
+    fn backup_write_failure_publishes_nothing() {
+        let (root, state, bytes) = backup_case("backup-write-failure");
+        let backup = backup_path_for(&state);
+        let error = {
+            let _fault = fault_backups_for_test(BackupFault::Write);
+            write_schema3_backup(&state, &state, &bytes).unwrap_err()
+        };
+        assert!(
+            error.to_string().contains(&backup.display().to_string()),
+            "{error}"
+        );
+        assert!(absent(&backup));
+        assert!(backup_temps(&root).is_empty());
     }
 
     #[test]
