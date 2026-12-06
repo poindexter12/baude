@@ -296,6 +296,10 @@ fn transition(
 
 /// Read the migrated file back.
 fn read_back(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if FAIL_READ_BACK.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected read-back failure"));
+    }
     std::fs::read(path)
 }
 
@@ -317,7 +321,10 @@ impl Drop for ReadBackFaultGuard {
     }
 }
 
-/// Compile-only until Task 3 GREEN.
+/// Make the read-back after a successful or degraded migration write fail
+/// on this thread. No `AtomicFailure` can model this: every one of those
+/// fails the write itself, and this case needs the write to have replaced
+/// the file first (review L34@fdd35d1).
 #[cfg(any(test, feature = "test-support"))]
 pub fn fail_read_back_for_test() -> ReadBackFaultGuard {
     ReadBackFaultGuard(FAIL_READ_BACK.with(|fail| fail.replace(true)))

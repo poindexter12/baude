@@ -597,6 +597,8 @@ pub fn load_for_workspace_strict_at(
             });
         }
         let current = parse_validated(value, &source_path)?;
+        // The lock taken above is still held (review L122@2c4a1bd).
+        sweep_migration_leftovers(&primary_path);
         return Ok(LoadOutcome::Current(current));
     }
 
@@ -866,6 +868,8 @@ fn atomic_save_current(
     hold_state_lock(&destination).map_err(SaveError::not_committed)?;
 
     let mut first_temp = first_temp;
+    #[cfg(any(test, feature = "test-support"))]
+    let mut collide = COLLIDE_FIRST_TEMP.with(std::cell::Cell::get);
     let (temporary, output) = loop {
         let candidate = first_temp.take().unwrap_or_else(|| {
             let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -874,12 +878,21 @@ fn atomic_save_current(
                 std::process::id()
             ))
         });
+        #[cfg(any(test, feature = "test-support"))]
+        if std::mem::take(&mut collide) {
+            // A collision no sweep can prevent: an entry at the first name.
+            let _ = std::fs::write(&candidate, b"");
+        }
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&candidate)
         {
-            Ok(output) => break (candidate, output),
+            Ok(output) => {
+                #[cfg(any(test, feature = "test-support"))]
+                record_created_temp(&candidate);
+                break (candidate, output);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(SaveError::not_committed(error)),
         }
@@ -937,13 +950,65 @@ fn atomic_save_current(
 ///
 /// The caller's load holds the workspace lock for `state_path` for the life
 /// of the process, so the writer's own `hold_state_lock` returns at once.
+///
+/// Before the write it removes every `.{file}.schema4.tmp-*` entry: only
+/// this function creates such names, on every attempt, and only under the
+/// workspace lock the caller's load took, so each is a stale temp of an
+/// interrupted migration. Ordinary `.{file}.tmp-*` entries are left alone:
+/// they come from ordinary saves, the scanner already treats them as
+/// uncertainty, and nothing here can tell what they hold.
+///
+/// Once the writer has replaced the file, on `Ok` and on an error whose
+/// `replacement_committed()` is true, [`sweep_migration_leftovers`] runs, so
+/// a collision entry a retry stepped over is gone when the migration
+/// reports (review L122@2c4a1bd). The writer's result is returned unchanged.
 pub(crate) fn save_migrated(
     state_path: &std::path::Path,
     file: &StateFile,
     failure: Option<AtomicFailure>,
 ) -> std::result::Result<(), SaveError> {
     let (root, name) = state_parts(state_path).map_err(SaveError::not_committed)?;
-    atomic_save_current(root, name, file, failure, None, "schema4.")
+    let prefixes = migration_prefixes(name);
+    sweep_prefixed(state_path, &[prefixes[0].as_str()]);
+    let result = atomic_save_current(root, name, file, failure, None, "schema4.");
+    let committed = match &result {
+        Ok(()) => true,
+        Err(error) => error.replacement_committed(),
+    };
+    if committed {
+        sweep_migration_leftovers(state_path);
+    }
+    result
+}
+
+/// The name prefixes of the migration's own temps beside state file `name`:
+/// the schema 4 write's, then the schema 3 backup's.
+fn migration_prefixes(name: &str) -> [String; 2] {
+    [
+        format!(".{name}.schema4.tmp-"),
+        format!(".{name}.schema3.bak.tmp-"),
+    ]
+}
+
+/// Remove every `.{file}.schema4.tmp-*` and `.{file}.schema3.bak.tmp-*`
+/// entry beside `state_path`, where `{file}` is its file name, and nothing
+/// else.
+///
+/// Runs only under the workspace lock, in two places: in [`save_migrated`]
+/// once the writer replaced the file, and in [`load_for_workspace_strict_at`]
+/// on the schema 4 arm. The second is the only cleanup a kill after the
+/// rename and before the first can get, because a schema 4 relaunch never
+/// migrates again. Only the migration creates these names, and only while
+/// the loader holds that lock, so every match is a leftover of this file's
+/// own migration. A removal that fails leaves the entry and fails nothing;
+/// the next locked load retries, and the scanner keeps the entry
+/// fail-closed meanwhile. [`load_named_at`] never sweeps.
+fn sweep_migration_leftovers(state_path: &std::path::Path) {
+    let Some(name) = state_path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefixes = migration_prefixes(name);
+    sweep_prefixed(state_path, &[prefixes[0].as_str(), prefixes[1].as_str()]);
 }
 
 /// The directory and the UTF-8 file name of a state path.
@@ -1046,16 +1111,27 @@ impl Drop for TempCollisionGuard {
     }
 }
 
-/// Compile-only until Task 3 GREEN.
+/// Make `atomic_save_current` on this thread create an empty regular file
+/// at its first temp candidate right before opening it, after any sweep, so
+/// the `create_new` there reports `AlreadyExists` and the loop retries.
 #[cfg(any(test, feature = "test-support"))]
 pub fn collide_first_temp_for_test() -> TempCollisionGuard {
     TempCollisionGuard(COLLIDE_FIRST_TEMP.with(|collide| collide.replace(true)))
 }
 
-/// Compile-only until Task 3 GREEN.
+/// Return and clear, in creation order, every temp `atomic_save_current`
+/// and [`write_schema3_backup`] created with `create_new` on this thread, so
+/// a test sees each attempt's name even after the rename or the cleanup
+/// removed it, and plans 25-04 and 25-05 can tell whether an ordinary save's
+/// temp was created before the backup's.
 #[cfg(any(test, feature = "test-support"))]
 pub fn created_temps_for_test() -> Vec<PathBuf> {
     CREATED_TEMPS.with(|temps| std::mem::take(&mut *temps.borrow_mut()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_created_temp(path: &std::path::Path) {
+    CREATED_TEMPS.with(|temps| temps.borrow_mut().push(path.to_path_buf()));
 }
 
 /// The one usable-backup rule: is the entry at `path` a schema 3 backup
@@ -1260,11 +1336,16 @@ pub fn write_schema3_backup(
         sync_backup_directory(&backup).map_err(io)?;
         Ok(BackupOutcome::Kept(backup.clone()))
     };
-    let name = backup
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp_prefix = format!(".{name}.tmp-");
+    let temp_prefix = match state_path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => migration_prefixes(name)[1].clone(),
+        None => {
+            let name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!(".{name}.tmp-")
+        }
+    };
     sweep_prefixed(&backup, &[temp_prefix.as_str()]);
 
     if read_schema3_backup(&backup)?.is_some() {
@@ -1285,6 +1366,8 @@ pub fn write_schema3_backup(
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        #[cfg(any(test, feature = "test-support"))]
+        record_created_temp(&temp);
         #[cfg(any(test, feature = "test-support"))]
         if fault == Some(BackupFault::TornTemp) {
             output.write_all(&bytes[..bytes.len() / 2])?;
@@ -3285,14 +3368,18 @@ mod tests {
         hold_state_lock(&path).unwrap();
         let staged = staged_schema4("migrated-retry");
         let _ = created_temps_for_test();
+        // The first candidate takes the next sequence number and the seam
+        // puts an entry there, so the writer's own temp carries a later one.
+        let first = NEXT_TEMP.load(Ordering::Relaxed);
         {
             let _collide = collide_first_temp_for_test();
             save_migrated(&path, &staged, None).unwrap();
         }
         let created = created_temps_for_test();
+        assert_eq!(created.len(), 1, "{created:?}");
         assert!(
-            created.len() >= 2,
-            "a collision forces a retry: {created:?}"
+            !created[0].to_string_lossy().ends_with(&format!("-{first}")),
+            "the writer retried past the collision at sequence {first}: {created:?}"
         );
         for temp in &created {
             let name = temp.file_name().unwrap().to_string_lossy();
@@ -3313,12 +3400,17 @@ mod tests {
             dir_names(&root)
         );
 
+        let first = NEXT_TEMP.load(Ordering::Relaxed);
         {
             let _collide = collide_first_temp_for_test();
             save_current_at_status(&root, "state-claude.json", &staged).unwrap();
         }
         let created = created_temps_for_test();
-        assert!(created.len() >= 2, "{created:?}");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            !created[0].to_string_lossy().ends_with(&format!("-{first}")),
+            "the ordinary writer retried past sequence {first}: {created:?}"
+        );
         for temp in &created {
             let name = temp.file_name().unwrap().to_string_lossy();
             assert!(name.starts_with(".state-claude.json.tmp-"), "{name}");

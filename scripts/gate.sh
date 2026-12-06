@@ -26,6 +26,12 @@
 # Cargo state for the container lives under target/linux-gate so it never
 # mixes with the host build.
 #
+# GATE_LINUX_TARGET_DIR names the target directory inside the container, and
+# defaults to the bind-mounted /work/target/linux-gate/target. Set it to a
+# container-local path such as /tmp/linux-gate-target when the bind-mounted
+# default hits BL-15's E0463 race. A host CARGO_TARGET_DIR never reaches the
+# container. CARGO_HOME stays on the bind mount so the registry cache survives.
+#
 # Exit codes: 0 every step passed, 1 a step failed, 2 usage error.
 set -u
 
@@ -64,7 +70,7 @@ linux_container() {
     -v "$git_common":"$git_common" \
     -e HOME=/work/target/linux-gate/home \
     -e CARGO_HOME=/work/target/linux-gate/cargo \
-    -e CARGO_TARGET_DIR=/work/target/linux-gate/target \
+    -e CARGO_TARGET_DIR="${GATE_LINUX_TARGET_DIR:-/work/target/linux-gate/target}" \
     -e RUSTUP_HOME=/usr/local/rustup \
     -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     baude-gate \
