@@ -90,15 +90,56 @@ impl MigrationReport {
             .count()
     }
 
-    /// The one announcement. Plan 25-02 adds the left count and the
-    /// nothing-moved wording.
+    /// The one announcement, in one of four forms, with `n` moved and `k`
+    /// left:
+    ///
+    /// - `moved {n} default row{s} to their default branch; backup at {path}`
+    ///   when nothing was left;
+    /// - `moved {n} default row{s}, left {k} as it was|as they were; backup at
+    ///   {path}` when rows were moved and left;
+    /// - `state upgraded to schema 4; no default rows moved; backup at {path}`
+    ///   when nothing moved and nothing was left;
+    /// - `state upgraded to schema 4; no default rows moved, left {k} as it
+    ///   was|as they were; backup at {path}` when rows were only left.
+    ///
+    /// Every form with `k > 0` then names each left repository as `; left
+    /// {name}: {reason}`, in the report's `(first_seen_order, key)` order, so
+    /// the text is the same on every run (D-ANNOUNCE, D-ZERO, D-LEFT).
+    ///
+    /// Both binaries show exactly this text: the TUI as its one status
+    /// message and the daemon as its one log line. The left clauses are how
+    /// a gather failure's reason reaches a status line at all, because the
+    /// Phase 24 rule draws no default line for a repository whose facts
+    /// could not be gathered. Reasons come only from public Display texts,
+    /// never Git's stderr, and the text has no parentheses, because it can
+    /// reach a commit or release note, where nested parentheses make
+    /// release-please skip the commit.
     pub fn message(&self) -> String {
         let moved = self.moved();
+        let left = self.left();
         let rows = if moved == 1 { "row" } else { "rows" };
-        format!(
-            "moved {moved} default {rows} to their default branch; backup at {}",
-            self.backup.display()
-        )
+        let as_they_were = if left == 1 {
+            "as it was"
+        } else {
+            "as they were"
+        };
+        let head = match (moved, left) {
+            (0, 0) => "state upgraded to schema 4; no default rows moved".to_owned(),
+            (0, left) => {
+                format!(
+                    "state upgraded to schema 4; no default rows moved, left {left} {as_they_were}"
+                )
+            }
+            (moved, 0) => format!("moved {moved} default {rows} to their default branch"),
+            (moved, left) => format!("moved {moved} default {rows}, left {left} {as_they_were}"),
+        };
+        let mut message = format!("{head}; backup at {}", self.backup.display());
+        for repository in &self.repositories {
+            if let RepositoryMigration::Left { reason, .. } = &repository.outcome {
+                message.push_str(&format!("; left {}: {reason}", repository.name));
+            }
+        }
+        message
     }
 }
 
