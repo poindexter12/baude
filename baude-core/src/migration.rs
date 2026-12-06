@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use crate::default_row::{self, DefaultRow, HeadFingerprint};
 use crate::persist::{self, BackupError, SaveError, Schema3Source, StateFile};
-use crate::repository::{CheckoutRole, RepositoryKey, RepositoryState};
+use crate::repository::{CheckoutKey, CheckoutRole, RepositoryKey, RepositoryState};
 
 /// What one migration did.
 #[derive(Clone, Debug)]
@@ -316,7 +316,7 @@ fn transition(
         }
     };
     let results = default_row::reverify_transitioned_rows(next, repository, &outcome);
-    if let Err(error) = default_row::record_reverified_rows(next, &results) {
+    if let Err(error) = record_stage(next, repository, &outcome, &results) {
         *next = snapshot;
         return left(error.to_string());
     }
@@ -333,6 +333,89 @@ fn transition(
     } else {
         RepositoryMigration::Unchanged(outcome.default_row)
     }
+}
+
+/// Record the verified reconcile results for `repository` on `next`.
+fn record_stage(
+    next: &mut RepositoryState,
+    repository: RepositoryKey,
+    outcome: &default_row::DefaultOutcome,
+    results: &[(
+        CheckoutKey,
+        Result<(), crate::git::ReconciliationUnavailable>,
+    )],
+) -> Result<usize, default_row::DefaultTransitionError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(error) = injected_record_refusal(repository, outcome, results) {
+        return Err(error);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (repository, outcome);
+    default_row::record_reverified_rows(next, results)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+struct RecordRefusal {
+    repository: RepositoryKey,
+    evidence: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REFUSE_RECORD: std::cell::RefCell<Option<RecordRefusal>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The refusal [`refuse_record_for_test`] asked for, if it names
+/// `repository`. RED: compile-only, refuses nothing.
+#[cfg(any(test, feature = "test-support"))]
+fn injected_record_refusal(
+    _repository: RepositoryKey,
+    _outcome: &default_row::DefaultOutcome,
+    _results: &[(
+        CheckoutKey,
+        Result<(), crate::git::ReconciliationUnavailable>,
+    )],
+) -> Option<default_row::DefaultTransitionError> {
+    None
+}
+
+/// Ends an injected record refusal when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the refusal lasts only while the guard is alive"]
+pub struct RecordRefusalGuard {
+    previous: Option<RecordRefusal>,
+    evidence: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl RecordRefusalGuard {
+    /// How many reverified rows the refused record stage was handed.
+    pub fn evidence_seen(&self) -> usize {
+        self.evidence.get()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for RecordRefusalGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        REFUSE_RECORD.with(|refusal| *refusal.borrow_mut() = previous);
+    }
+}
+
+/// Make `repository`'s record stage refuse on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn refuse_record_for_test(repository: RepositoryKey) -> RecordRefusalGuard {
+    let evidence = std::rc::Rc::new(std::cell::Cell::new(0));
+    let previous = REFUSE_RECORD.with(|refusal| {
+        refusal.replace(Some(RecordRefusal {
+            repository,
+            evidence: evidence.clone(),
+        }))
+    });
+    RecordRefusalGuard { previous, evidence }
 }
 
 /// Read the migrated file back.
@@ -374,10 +457,12 @@ pub fn fail_read_back_for_test() -> ReadBackFaultGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::default_row::{DefaultState, DefaultTransitionError, HeldReason};
     use crate::persist::{self, LoadOutcome, StateFile};
     use crate::repository::{
-        CheckoutKey, CheckoutLifecycle, CheckoutRole, PersistedPath, RepositoryHealth,
-        RetainedSessionState, SavedCheckout, SavedRepository,
+        CheckoutLifecycle, PersistedPath, RepositoryHealth, RetainedSessionState,
+        RetainedStandaloneSessionState, SavedCheckout, SavedRepository, SavedStandaloneSession,
+        StandaloneLifecycle, UnavailableCause, ValidationError,
     };
     use crate::testing::{self, DefaultRowRepo};
     use std::path::Path;
@@ -431,16 +516,7 @@ mod tests {
     /// row, then one Inactive `PrimaryDefault` row at the main checkout on
     /// `main`, each with the next key and first-seen order.
     fn admit(state: &mut RepositoryState, repo: &DefaultRowRepo) -> (RepositoryKey, CheckoutKey) {
-        let repository = state.allocate_repository_key().unwrap();
-        let order = state.allocate_first_seen_order().unwrap();
-        state.repositories.push(SavedRepository {
-            key: repository,
-            observed_common_dir: PersistedPath::from_path(&repo.common_dir),
-            observed_main_worktree: PersistedPath::from_path(&repo.clone),
-            first_seen_order: order,
-            health: RepositoryHealth::Available,
-            physical_key: repository.get().to_string(),
-        });
+        let repository = saved_repository(state, repo);
         let key = state.allocate_checkout_key().unwrap();
         let order = state.allocate_first_seen_order().unwrap();
         let path = PersistedPath::from_path(&repo.clone);
@@ -471,6 +547,95 @@ mod tests {
             },
         ));
         (repository, key)
+    }
+
+    /// The repository row admission writes for `repo`, with the next key and
+    /// first-seen order.
+    fn saved_repository(state: &mut RepositoryState, repo: &DefaultRowRepo) -> RepositoryKey {
+        let repository = state.allocate_repository_key().unwrap();
+        let order = state.allocate_first_seen_order().unwrap();
+        state.repositories.push(SavedRepository {
+            key: repository,
+            observed_common_dir: PersistedPath::from_path(&repo.common_dir),
+            observed_main_worktree: PersistedPath::from_path(&repo.clone),
+            first_seen_order: order,
+            health: RepositoryHealth::Available,
+            physical_key: repository.get().to_string(),
+        });
+        repository
+    }
+
+    /// Push one Inactive row at `path`, the shape admission writes, as
+    /// default_row.rs's test helper of the same name does.
+    fn push_row(
+        state: &mut RepositoryState,
+        repository: RepositoryKey,
+        role: CheckoutRole,
+        managed_by_baude: bool,
+        path: &Path,
+        branch: Option<&str>,
+    ) -> CheckoutKey {
+        let main = state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .expect("repository row")
+            .observed_main_worktree
+            .to_path_buf();
+        let key = state.allocate_checkout_key().unwrap();
+        let order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            key,
+            repository,
+            role,
+            managed_by_baude,
+            PersistedPath::from_path(path),
+            branch.map(|name| format!("refs/heads/{name}")),
+            order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: format!("row-{}", key.get()),
+                cwd: PersistedPath::from_path(path),
+                repo_root: PersistedPath::from_path(&main),
+                branch: branch.map(str::to_owned),
+                is_worktree: path != main,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        key
+    }
+
+    /// `git worktree add -q <flags> <path> [<commitish>]` from `repo`,
+    /// returning the path Git's inventory holds for the new worktree.
+    fn add_worktree(repo: &Path, path: &Path, flags: &[&str], commitish: Option<&str>) -> PathBuf {
+        let mut command = vec!["worktree", "add", "-q"];
+        command.extend_from_slice(flags);
+        command.push(path.to_str().expect("utf-8 worktree path"));
+        command.extend(commitish);
+        testing::git_in(repo, &command);
+        let snapshot = crate::git::discover_repository(repo).expect("discover after worktree add");
+        testing::inventory_path(&snapshot, path)
+    }
+
+    fn row(state: &RepositoryState, key: CheckoutKey) -> &SavedCheckout {
+        state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == key)
+            .expect("checkout row")
+    }
+
+    /// Store `cause` as row `key`'s protection, as a pre-SQ-5 baude did.
+    fn protect(state: &mut RepositoryState, key: CheckoutKey, cause: UnavailableCause) {
+        state
+            .checkouts
+            .iter_mut()
+            .find(|checkout| checkout.key == key)
+            .expect("checkout row")
+            .set_lifecycle(CheckoutLifecycle::Protected(cause));
     }
 
     /// The repository row and every checkout row of `repository`, as the
@@ -851,5 +1016,815 @@ mod tests {
         assert_eq!(testing::worktree_porcelain(&second.clone), porcelain);
         assert_eq!(testing::branch_heads(&second.clone), heads);
         persist::release_state_lock_for_test(&path);
+    }
+
+    // ---- plan 25-02 Task 2: every audit shape, counted one way ----
+
+    /// A migration of `state` written as a v2 file under `<root>/<dir>`,
+    /// through the ordinary loader. The lock is released once it reports.
+    struct Migrated {
+        source: Schema3Source,
+        report: MigrationReport,
+        path: PathBuf,
+    }
+
+    fn migrate_v2(f: &Fixture, dir: &str, state: &RepositoryState) -> Migrated {
+        let (config, path, _) = v2_file(f, dir, state);
+        let source = load_source(&config);
+        let report = migrate_default_rows(&source).expect("the migration completes");
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        assert!(
+            persist::backup_path_for(&path).is_file(),
+            "the schema 3 backup exists"
+        );
+        persist::release_state_lock_for_test(&path);
+        Migrated {
+            source,
+            report,
+            path,
+        }
+    }
+
+    fn outcome_of(report: &MigrationReport, repository: RepositoryKey) -> &RepositoryMigration {
+        &report
+            .repositories
+            .iter()
+            .find(|migrated| migrated.repository == repository)
+            .unwrap_or_else(|| panic!("repository {} is reported: {report:?}", repository.get()))
+            .outcome
+    }
+
+    fn left_reason_of(report: &MigrationReport, repository: RepositoryKey) -> &str {
+        match outcome_of(report, repository) {
+            RepositoryMigration::Left { reason, .. } => reason,
+            other => panic!("expected a left repository, got {other:?}"),
+        }
+    }
+
+    /// The source's and the result's bytes for `repository` are equal.
+    fn assert_byte_equal(migrated: &Migrated, repository: RepositoryKey) {
+        assert_eq!(
+            String::from_utf8(repository_bytes(&migrated.report.state, repository)).unwrap(),
+            String::from_utf8(repository_bytes(&migrated.source.file().state, repository)).unwrap(),
+            "the left repository's rows are exactly what the source held"
+        );
+    }
+
+    /// A repository built the way `git init` users make one: one commit on
+    /// `main`, then `git remote add origin` of a bare repository that was
+    /// never fetched, so there is no remote HEAD, main or master.
+    fn init_with_unfetched_remote(root: &Path, name: &str) -> DefaultRowRepo {
+        let main = root.join(name);
+        testing::committed_repo(
+            &main,
+            &testing::CommittedRepo {
+                branch: Some("main"),
+                file: "README",
+                contents: b"init\n",
+                name: "Test",
+                email: "test@example.com",
+                message: "init",
+            },
+        );
+        let origin = root.join(format!("{name}-origin.git"));
+        testing::git_in(
+            root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                origin.to_str().expect("utf-8 origin"),
+            ],
+        );
+        testing::git_in(
+            &main,
+            &[
+                "remote",
+                "add",
+                "origin",
+                origin.to_str().expect("utf-8 origin"),
+            ],
+        );
+        let snapshot = crate::git::discover_repository(&main).expect("discover the init repo");
+        DefaultRowRepo {
+            root: root.to_path_buf(),
+            origin,
+            clone: snapshot.main_worktree,
+            common_dir: snapshot.common_dir,
+        }
+    }
+
+    /// A clone whose main checkout is on `feature` with a `Main` row, and
+    /// the default worktree baude creates through its own open path, on
+    /// `main` with its `PrimaryDefault` row. Returns the repo, the state,
+    /// the repository, the main row and the default row with its path.
+    fn baude_made_default(
+        f: &Fixture,
+    ) -> (
+        DefaultRowRepo,
+        RepositoryState,
+        RepositoryKey,
+        CheckoutKey,
+        CheckoutKey,
+        PathBuf,
+    ) {
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let mut state = RepositoryState::default();
+        let repository = saved_repository(&mut state, &repo);
+        let main_row = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("feature"),
+        );
+        let facts = default_row::gather_default_facts(&repo.clone, &repo.common_dir)
+            .expect("gather default facts");
+        let opened = default_row::open_default_worktree(&mut state, repository, &facts)
+            .expect("baude creates the default worktree");
+        let created = opened.created.expect("a worktree was created");
+        let default_row = row(&state, opened.checkout);
+        assert_eq!(default_row.role, CheckoutRole::PrimaryDefault);
+        assert!(default_row.managed_by_baude);
+        (
+            repo,
+            state,
+            repository,
+            main_row,
+            opened.checkout,
+            created.path,
+        )
+    }
+
+    /// Case (b): v2 let the baude-made default worktree follow a switch to
+    /// a milestone branch while the main checkout went back to `main`.
+    #[test]
+    fn shape_baude_made_default_that_followed_becomes_a_managed_branch_row() {
+        let f = Fixture::new("migration-shape-b");
+        let (repo, mut state, repository, main_row, linked_row, linked) = baude_made_default(&f);
+        testing::git_in(&linked, &["switch", "-q", "-c", "gsd/v2.3-milestone-close"]);
+        testing::git_in(&repo.clone, &["switch", "-q", "main"]);
+        testing::drift_like_v2(&mut state);
+        assert_eq!(
+            row(&state, linked_row).observed_branch.as_deref(),
+            Some("refs/heads/gsd/v2.3-milestone-close"),
+            "the default row followed the switch the way v2 recorded it"
+        );
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        let linked_after = row(&migrated.report.state, linked_row);
+        assert_eq!(linked_after.role, CheckoutRole::ManagedBranch);
+        assert!(
+            linked_after.managed_by_baude,
+            "baude made it, so baude owns it"
+        );
+        assert_eq!(
+            linked_after.observed_branch.as_deref(),
+            Some("refs/heads/gsd/v2.3-milestone-close")
+        );
+        let main_after = row(&migrated.report.state, main_row);
+        assert_eq!(main_after.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            main_after.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(
+            outcome_of(&migrated.report, repository),
+            &RepositoryMigration::Moved(DefaultRow::Checkout(main_row))
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// Case (c): the same, with the main checkout still off the default.
+    #[test]
+    fn shape_baude_made_default_that_followed_with_main_off_default_is_not_created() {
+        let f = Fixture::new("migration-shape-c");
+        let (repo, mut state, repository, main_row, linked_row, linked) = baude_made_default(&f);
+        testing::git_in(&linked, &["switch", "-q", "-c", "gsd/v2.3-milestone-close"]);
+        testing::drift_like_v2(&mut state);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        let linked_after = row(&migrated.report.state, linked_row);
+        assert_eq!(linked_after.role, CheckoutRole::ManagedBranch);
+        assert!(linked_after.managed_by_baude);
+        assert_eq!(
+            linked_after.observed_branch.as_deref(),
+            Some("refs/heads/gsd/v2.3-milestone-close")
+        );
+        let main_after = row(&migrated.report.state, main_row);
+        assert_eq!(main_after.role, CheckoutRole::Main);
+        assert_eq!(
+            main_after.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        assert_eq!(
+            outcome_of(&migrated.report, repository),
+            &RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// Case (d): a linked default the user made with `git worktree add`
+    /// followed a switch; it never becomes baude's to delete.
+    #[test]
+    fn shape_user_owned_linked_default_that_followed_keeps_its_ownership() {
+        let f = Fixture::new("migration-shape-d");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        // Not `feature`: Git refuses `feature/x` beside a `feature` branch.
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "topic"]);
+        let user = add_worktree(&repo.clone, &repo.root.join("wt-main"), &[], Some("main"));
+        let mut state = RepositoryState::default();
+        let repository = saved_repository(&mut state, &repo);
+        push_row(
+            &mut state,
+            repository,
+            CheckoutRole::Main,
+            false,
+            &repo.clone,
+            Some("topic"),
+        );
+        let user_row = push_row(
+            &mut state,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            &user,
+            Some("main"),
+        );
+        testing::git_in(&user, &["switch", "-q", "-c", "feature/x"]);
+        testing::drift_like_v2(&mut state);
+        assert_eq!(
+            row(&state, user_row).observed_branch.as_deref(),
+            Some("refs/heads/feature/x")
+        );
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        let after = row(&migrated.report.state, user_row);
+        assert_eq!(after.role, CheckoutRole::ManagedBranch);
+        assert!(!after.managed_by_baude, "ownership is never invented");
+        assert_eq!(
+            after.observed_branch.as_deref(),
+            Some("refs/heads/feature/x")
+        );
+        assert_eq!(
+            outcome_of(&migrated.report, repository),
+            &RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// Case (e): an unresolvable default is left byte-equal, and its clause
+    /// tells the user how to record one (D-RESOLUTION).
+    #[test]
+    fn shape_unresolvable_default_is_left_byte_equal() {
+        let f = Fixture::new("migration-shape-e");
+        let repo = init_with_unfetched_remote(&f.subdir("work"), "init-repo");
+        let mut state = RepositoryState::default();
+        let (repository, _) = admit(&mut state, &repo);
+        testing::drift_like_v2(&mut state);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_byte_equal(&migrated, repository);
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, repository),
+                RepositoryMigration::Left {
+                    row: Some(DefaultRow::Unresolved { .. }),
+                    ..
+                }
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, repository)
+        );
+        let reason = left_reason_of(&migrated.report, repository);
+        assert!(
+            reason.starts_with("the default branch cannot be resolved: "),
+            "{reason}"
+        );
+        assert!(reason.contains("git remote set-head"), "{reason}");
+        let message = migrated.report.message();
+        assert!(
+            message.contains(&format!("; left init-repo: {reason}")),
+            "{message}"
+        );
+        assert!(!message.contains('('), "{message}");
+        assert!(!message.contains("fatal:"), "{message}");
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// Case (f), D-HELD: the default branch is checked out in another
+    /// workspace's managed worktree. The Phase 24 rule demotes the drifted
+    /// row, and the repository counts as left with the held reason.
+    #[test]
+    fn shape_default_held_by_another_workspace_is_demoted_and_left() {
+        let f = Fixture::new("migration-shape-f");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let mut state = RepositoryState::default();
+        let (repository, key) = admit(&mut state, &repo);
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        let base = crate::git::worktrees_base();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        add_worktree(
+            &repo.clone,
+            &base.join("other").join("default"),
+            &[],
+            Some("main"),
+        );
+        testing::drift_like_v2(&mut state);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_eq!(row(&migrated.report.state, key).role, CheckoutRole::Main);
+        let outcome = outcome_of(&migrated.report, repository);
+        let Some(DefaultRow::Held {
+            reason: held @ HeldReason::OtherWorkspace(_),
+            ..
+        }) = (match outcome {
+            RepositoryMigration::Left { row, .. } => row.as_ref(),
+            _ => None,
+        })
+        else {
+            panic!("expected a left repository held by another workspace, got {outcome:?}");
+        };
+        let reason = left_reason_of(&migrated.report, repository);
+        assert!(
+            reason.starts_with(
+                "the default branch main is held: branch main is checked out in workspace other"
+            ),
+            "{reason}"
+        );
+        let message = migrated.report.message();
+        assert!(
+            message.contains(
+                "; left clone: the default branch main is held: branch main is checked out in \
+                 workspace other"
+            ),
+            "{message}"
+        );
+        assert!(
+            message
+                .starts_with("state upgraded to schema 4; no default rows moved, left 1 as it was"),
+            "{message}"
+        );
+        let description =
+            default_row::describe_default(&migrated.report.state, repository, outcome.row())
+                .expect("a held default is described");
+        assert_eq!(description.state, DefaultState::Held);
+        assert_eq!(description.reason, Some(held.to_string()));
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// Case (g): the clone's folder was deleted. Nothing is gathered, and the
+    /// repository is left byte-equal; no folder is created in its place.
+    #[test]
+    fn shape_missing_main_folder_is_left_byte_equal() {
+        let f = Fixture::new("migration-shape-g");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let mut state = RepositoryState::default();
+        let (repository, _) = admit(&mut state, &repo);
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        testing::drift_like_v2(&mut state);
+        std::fs::remove_dir_all(&repo.clone).expect("the user deletes the clone");
+        let upstream_porcelain = testing::worktree_porcelain(&repo.origin);
+        let upstream_heads = testing::branch_heads(&repo.origin);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_byte_equal(&migrated, repository);
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, repository),
+                RepositoryMigration::Left { row: None, .. }
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, repository)
+        );
+        assert_eq!(
+            left_reason_of(&migrated.report, repository),
+            "cannot inspect the saved main worktree with Git"
+        );
+        assert!(!repo.clone.exists(), "no folder is created in its place");
+        assert_eq!(
+            testing::worktree_porcelain(&repo.origin),
+            upstream_porcelain
+        );
+        assert_eq!(testing::branch_heads(&repo.origin), upstream_heads);
+    }
+
+    /// A clone whose main checkout drifted the way v2 recorded it, with its
+    /// `PrimaryDefault` row stored `Protected(IdentityChanged)`, the shape a
+    /// baude before SQ-5 persisted for a branch switch.
+    fn protected_drift(
+        state: &mut RepositoryState,
+        root: &Path,
+    ) -> (DefaultRowRepo, RepositoryKey, CheckoutKey) {
+        let repo = testing::default_row_clone(root);
+        let (repository, key) = admit(state, &repo);
+        protect(state, key, UnavailableCause::IdentityChanged);
+        testing::git_in(
+            &repo.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        testing::drift_like_v2(state);
+        (repo, repository, key)
+    }
+
+    /// Case (h), T-24-35 and T-24-47: the stale protection is lifted only by
+    /// the verified reconcile under the one save, and a main folder that is
+    /// now another repository is left untouched.
+    #[test]
+    fn shape_protected_identity_changed_row_is_lifted_only_by_the_verified_reconcile() {
+        let f = Fixture::new("migration-shape-h");
+        let mut state = RepositoryState::default();
+        let (repo, repository, key) = protected_drift(&mut state, &f.subdir("lifted"));
+        let (replaced, replaced_repository, _) = protected_drift(&mut state, &f.subdir("replaced"));
+        // The second clone was moved aside, and a worktree of another
+        // repository now sits at its main folder, the shape
+        // default_row.rs's `holder_gather_refuses_a_main_folder_from_another_repository`
+        // builds. A fresh clone at the same path keeps the same common
+        // directory path and is the accepted T-24-47 residual.
+        std::fs::rename(&replaced.clone, replaced.root.join("clone-aside")).unwrap();
+        let other = replaced.root.join("other");
+        testing::committed_repo(
+            &other,
+            &testing::CommittedRepo {
+                branch: Some("main"),
+                file: "other",
+                contents: b"other\n",
+                name: "Test",
+                email: "test@example.com",
+                message: "other",
+            },
+        );
+        add_worktree(&other, &replaced.clone, &["-b", "intruder"], None);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let replaced_porcelain = testing::worktree_porcelain(&other);
+        let replaced_heads = testing::branch_heads(&other);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        let lifted = row(&migrated.report.state, key);
+        assert_eq!(lifted.role, CheckoutRole::Main);
+        assert!(
+            !matches!(lifted.lifecycle(), CheckoutLifecycle::Protected(_)),
+            "the verified reconcile lifted the stale protection: {:?}",
+            lifted.lifecycle()
+        );
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, repository),
+                RepositoryMigration::Moved(_)
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, repository)
+        );
+        assert_byte_equal(&migrated, replaced_repository);
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, replaced_repository),
+                RepositoryMigration::Left { row: None, .. }
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, replaced_repository)
+        );
+        assert!(
+            left_reason_of(&migrated.report, replaced_repository)
+                .starts_with("repository identity changed"),
+            "{}",
+            left_reason_of(&migrated.report, replaced_repository)
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+        assert_eq!(testing::worktree_porcelain(&other), replaced_porcelain);
+        assert_eq!(testing::branch_heads(&other), replaced_heads);
+    }
+
+    /// MIGR-01 adjacency: a default already on its branch is not counted.
+    #[test]
+    fn count_a_default_already_on_its_branch_is_unchanged_and_not_counted() {
+        let f = Fixture::new("migration-count-unchanged");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let mut state = RepositoryState::default();
+        let (repository, key) = admit(&mut state, &repo);
+        testing::drift_like_v2(&mut state);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_eq!(
+            outcome_of(&migrated.report, repository),
+            &RepositoryMigration::Unchanged(DefaultRow::Checkout(key))
+        );
+        assert_eq!(migrated.report.moved(), 0);
+        assert_eq!(migrated.report.left(), 0);
+        assert_eq!(
+            migrated.report.message(),
+            format!(
+                "state upgraded to schema 4; no default rows moved; backup at {}",
+                persist::backup_path_for(&migrated.path).display()
+            )
+        );
+        assert_byte_equal(&migrated, repository);
+    }
+
+    /// D-ZERO: a file with no repository, or only standalone sessions, still
+    /// upgrades to schema 4 with a backup, and nothing is gathered.
+    #[test]
+    fn count_empty_and_standalone_only_states_upgrade_with_no_gather() {
+        let f = Fixture::new("migration-count-empty");
+        let empty = RepositoryState::default();
+        let mut standalone = RepositoryState::default();
+        let key = standalone.allocate_standalone_key().unwrap();
+        let order = standalone.allocate_first_seen_order().unwrap();
+        standalone
+            .standalone_sessions
+            .push(SavedStandaloneSession::new(
+                key,
+                PersistedPath::from_path(&f.subdir("scratch")),
+                order,
+                StandaloneLifecycle::Inactive,
+                None,
+                RetainedStandaloneSessionState {
+                    name: "scratch".into(),
+                    shell_open: false,
+                    archived: false,
+                    archived_by_user: false,
+                    resume_id: None,
+                    ever_launched: false,
+                },
+            ));
+        for (dir, state) in [("config-empty", &empty), ("config-standalone", &standalone)] {
+            let migrated = migrate_v2(&f, dir, state);
+            assert!(migrated.report.repositories.is_empty(), "{dir}");
+            assert_eq!(&migrated.report.state, state, "{dir}");
+            assert_eq!(
+                migrated.report.message(),
+                format!(
+                    "state upgraded to schema 4; no default rows moved; backup at {}",
+                    persist::backup_path_for(&migrated.path).display()
+                ),
+                "{dir}"
+            );
+        }
+    }
+
+    /// D-SCHEMA: every repository left, the file is still saved at schema 4.
+    #[test]
+    fn count_every_repository_left_still_saves_schema_4() {
+        let f = Fixture::new("migration-count-all-left");
+        let unresolved = init_with_unfetched_remote(&f.subdir("work"), "init-repo");
+        let missing = testing::default_row_clone(&f.subdir("gone"));
+        let mut state = RepositoryState::default();
+        let (unresolved_key, _) = admit(&mut state, &unresolved);
+        let (missing_key, _) = admit(&mut state, &missing);
+        testing::git_in(&missing.clone, &["switch", "-q", "-c", "feature"]);
+        testing::drift_like_v2(&mut state);
+        std::fs::remove_dir_all(&missing.clone).unwrap();
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_eq!(testing::raw_schema_version(&migrated.path), 4);
+        assert_eq!(migrated.report.left(), 2);
+        assert_byte_equal(&migrated, unresolved_key);
+        assert_byte_equal(&migrated, missing_key);
+        let message = migrated.report.message();
+        assert!(
+            message.starts_with(
+                "state upgraded to schema 4; no default rows moved, left 2 as they were; backup at"
+            ),
+            "{message}"
+        );
+    }
+
+    /// Review L53@82942f6: an adoption needed while the checkout counter is
+    /// at `u64::MAX - 1`, which the loader accepts and the next allocation
+    /// refuses, leaves that repository and still moves the next one.
+    #[test]
+    fn isolation_a_refused_apply_leaves_its_repository_and_moves_the_next() {
+        let f = Fixture::new("migration-isolation-apply");
+        let first = testing::default_row_clone(&f.subdir("first"));
+        let second = testing::default_row_clone(&f.subdir("second"));
+        let mut state = RepositoryState::default();
+        let (first_key, _) = admit(&mut state, &first);
+        let (second_key, second_row) = admit(&mut state, &second);
+        testing::git_in(&first.clone, &["switch", "-q", "-c", "feature"]);
+        // A worktree the user made holds main and has no row: adopting it
+        // needs a new checkout key.
+        add_worktree(&first.clone, &first.root.join("wt-main"), &[], Some("main"));
+        testing::git_in(
+            &second.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        testing::drift_like_v2(&mut state);
+        state.next_checkout_key = u64::MAX - 1;
+        let mut probe = state.clone();
+        let exhausted = probe
+            .allocate_checkout_key()
+            .expect_err("the next allocation refuses");
+        let porcelain = testing::worktree_porcelain(&first.clone);
+        let heads = testing::branch_heads(&first.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        assert_byte_equal(&migrated, first_key);
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, first_key),
+                RepositoryMigration::Left { row: None, .. }
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, first_key)
+        );
+        assert_eq!(
+            left_reason_of(&migrated.report, first_key),
+            DefaultTransitionError::Allocation(exhausted).to_string()
+        );
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, second_key),
+                RepositoryMigration::Moved(_)
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, second_key)
+        );
+        assert_eq!(
+            row(&migrated.report.state, second_row).role,
+            CheckoutRole::Main
+        );
+        assert_eq!(migrated.report.state.next_checkout_key, u64::MAX - 1);
+        assert_eq!(testing::worktree_porcelain(&first.clone), porcelain);
+        assert_eq!(testing::branch_heads(&first.clone), heads);
+    }
+
+    /// Review L53@82942f6 and L52@fdd35d1: a refusal at the record stage,
+    /// after the apply demoted the row and the reverify produced rows to
+    /// lift, restores that repository's rows and still moves the next one.
+    #[test]
+    fn isolation_a_refused_record_rolls_back_the_applied_roles_and_moves_the_next() {
+        let f = Fixture::new("migration-isolation-record");
+        let mut state = RepositoryState::default();
+        let (_, first_key, first_row) = protected_drift(&mut state, &f.subdir("first"));
+        let (_, second_key, second_row) = protected_drift(&mut state, &f.subdir("second"));
+        let (config, path, _) = v2_file(&f, "config", &state);
+        let source = load_source(&config);
+
+        let guard = refuse_record_for_test(first_key);
+        let report = migrate_default_rows(&source).expect("the migration completes");
+        assert!(
+            guard.evidence_seen() >= 1,
+            "the refused record had reverified rows to write, saw {}",
+            guard.evidence_seen()
+        );
+        drop(guard);
+        persist::release_state_lock_for_test(&path);
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let migrated = Migrated {
+            source,
+            report,
+            path,
+        };
+
+        assert_byte_equal(&migrated, first_key);
+        let first = row(&migrated.report.state, first_row);
+        assert_eq!(first.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            first.lifecycle(),
+            &CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged)
+        );
+        assert_eq!(
+            first.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, first_key),
+                RepositoryMigration::Left { row: None, .. }
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, first_key)
+        );
+        assert_eq!(
+            left_reason_of(&migrated.report, first_key),
+            DefaultTransitionError::Refused(ValidationError::ContradictoryLifecycle(first_row))
+                .to_string()
+        );
+        let second = row(&migrated.report.state, second_row);
+        assert_eq!(second.role, CheckoutRole::Main);
+        assert!(
+            !matches!(second.lifecycle(), CheckoutLifecycle::Protected(_)),
+            "{:?}",
+            second.lifecycle()
+        );
+        assert!(
+            matches!(
+                outcome_of(&migrated.report, second_key),
+                RepositoryMigration::Moved(_)
+            ),
+            "{:?}",
+            outcome_of(&migrated.report, second_key)
+        );
+    }
+
+    /// Left repositories are named in `(first_seen_order, key)` order, not by
+    /// name or by their place in the file, so two runs give one text.
+    #[test]
+    fn message_order_follows_first_seen_order() {
+        let f = Fixture::new("migration-message-order");
+        let work = f.subdir("work");
+        let mut state = RepositoryState::default();
+        for name in ["charlie", "alpha", "bravo"] {
+            admit(&mut state, &init_with_unfetched_remote(&work, name));
+        }
+        // The file lists them last-admitted first.
+        state.repositories.reverse();
+        let config = f.subdir("config");
+        let path = config.join(crate::workspace::active().state_file("state"));
+
+        let mut messages = Vec::new();
+        for _ in 0..2 {
+            testing::write_schema3_state(&path, &state);
+            let report = migrate_default_rows(&load_source(&config)).expect("migrates");
+            persist::release_state_lock_for_test(&path);
+            assert_eq!(testing::raw_schema_version(&path), 4);
+            messages.push(report.message());
+        }
+        let message = &messages[0];
+        let at = |name: &str| {
+            message
+                .find(&format!("; left {name}: "))
+                .unwrap_or_else(|| panic!("{name} is named: {message}"))
+        };
+        assert!(at("charlie") < at("alpha"), "{message}");
+        assert!(at("alpha") < at("bravo"), "{message}");
+        assert_eq!(messages[0], messages[1]);
+    }
+
+    /// PIN-05 carried: the TUI and the daemon saved different rows for one
+    /// clone; migrated separately they describe the same default.
+    #[test]
+    fn parity_tui_and_daemon_shaped_files_migrate_to_the_same_default() {
+        let f = Fixture::new("migration-parity");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        // Not `feature`: Git refuses `feature/kept` beside a `feature` branch.
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "topic"]);
+        let kept = add_worktree(
+            &repo.clone,
+            &testing::managed_worktree_dir("feature-kept"),
+            &["-b", "feature/kept"],
+            None,
+        );
+        let mut daemon = RepositoryState::default();
+        let (repository, _) = admit(&mut daemon, &repo);
+        let mut tui = daemon.clone();
+        push_row(
+            &mut tui,
+            repository,
+            CheckoutRole::ManagedBranch,
+            true,
+            &kept,
+            Some("feature/kept"),
+        );
+        testing::drift_like_v2(&mut tui);
+        testing::drift_like_v2(&mut daemon);
+
+        let describe = |dir: &str, state: &RepositoryState| {
+            let migrated = migrate_v2(&f, dir, state);
+            let description = default_row::describe_default(
+                &migrated.report.state,
+                repository,
+                outcome_of(&migrated.report, repository).row(),
+            )
+            .expect("the default is described");
+            (description.state, description.path, description.branch)
+        };
+        let from_tui = describe("config-tui", &tui);
+        let from_daemon = describe("config-daemon", &daemon);
+        assert_eq!(from_tui, from_daemon);
+        assert_eq!(from_tui.0, DefaultState::NotCreated);
     }
 }
