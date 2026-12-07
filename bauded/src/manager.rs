@@ -1013,6 +1013,10 @@ pub struct Manager {
     /// reads it (review L112@82942f6).
     #[cfg(test)]
     last_migration_for_test: Option<(baude_core::migration::MigrationReport, PersistenceStatus)>,
+    /// Test-only: a write failure for the migration's own write and no
+    /// other save.
+    #[cfg(test)]
+    pub(crate) migration_failure_for_test: Option<persist::AtomicFailure>,
     /// Test-only: how many metadata passes `poll` has run.
     #[cfg(test)]
     meta_polls_for_test: usize,
@@ -1530,6 +1534,8 @@ impl Manager {
             default_row_log_for_test: Vec::new(),
             #[cfg(test)]
             last_migration_for_test: None,
+            #[cfg(test)]
+            migration_failure_for_test: None,
             #[cfg(test)]
             meta_polls_for_test: 0,
         }
@@ -5944,6 +5950,12 @@ impl Manager {
     #[cfg(test)]
     pub(crate) fn default_row_log_for_test(&self) -> Vec<String> {
         self.default_row_log_for_test.clone()
+    }
+
+    /// Test-only: the durable rows as the manager holds them now.
+    #[cfg(test)]
+    pub(crate) fn repository_state_for_test(&self) -> RepositoryState {
+        self.repository_state.clone()
     }
 
     /// Test-only: the last migration's report and the persistence status

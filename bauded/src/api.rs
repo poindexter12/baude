@@ -10535,6 +10535,15 @@ mod tests {
         /// followed by v2 and written at schema 3. Returns the state file, the
         /// v2 bytes and the v2 state.
         fn rewrite_like_v2(fixture: &DefaultRowFixture) -> (PathBuf, Vec<u8>, RepositoryState) {
+            rewrite_like_v2_with(fixture, |_| {})
+        }
+
+        /// [`rewrite_like_v2`] with `edit` applied to the saved state first,
+        /// the way a crash or a v2 action left it.
+        fn rewrite_like_v2_with(
+            fixture: &DefaultRowFixture,
+            edit: impl FnOnce(&mut RepositoryState),
+        ) -> (PathBuf, Vec<u8>, RepositoryState) {
             let state_file = removal_state_file(&fixture.root, &fixture.workspace);
             let mut state = baude_core::persist::load_current_at(
                 &fixture.root,
@@ -10542,6 +10551,7 @@ mod tests {
             )
             .expect("the daemon saved its state")
             .state;
+            edit(&mut state);
             baude_core::testing::drift_like_v2(&mut state);
             let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
             (state_file, v2, state)
@@ -10996,6 +11006,344 @@ mod tests {
                 !baude_core::persist::backup_path_for(&tui_file).exists(),
                 "no TUI backup"
             );
+        }
+
+        /// The Task 1 shape: the clone admitted through `POST /sessions`, its
+        /// runtimes reaped, then `git switch -c claude/deps-sweep-in-range`
+        /// and the saved state rewritten the way v2 left it, `edit`ed first.
+        /// Returns the state file, the v2 bytes and the v2 state.
+        async fn drifted_v2_daemon_file(
+            fixture: &DefaultRowFixture,
+            edit: impl FnOnce(&mut RepositoryState),
+        ) -> (PathBuf, Vec<u8>, RepositoryState) {
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            rewrite_like_v2_with(fixture, edit)
+        }
+
+        /// The ending of a migration failure that left the file at schema 3.
+        fn still_schema3_ending(source: &Path) -> String {
+            format!(
+                "; {} is still at schema 3 and the next start retries the migration",
+                source.display()
+            )
+        }
+
+        const UNCONFIRMED_ENDING: &str = "; restart bauded to load the state file as it is on disk";
+
+        /// Whether any row of `state` holds a pending or recovering activation.
+        fn has_pending_activation(state: &RepositoryState) -> bool {
+            state.checkouts.iter().any(|row| {
+                matches!(
+                    row.health(),
+                    baude_core::repository::CheckoutHealth::Unavailable(
+                        baude_core::repository::UnavailableCause::PendingActivation { .. }
+                            | baude_core::repository::UnavailableCause::ActivationRecovery { .. }
+                    )
+                )
+            })
+        }
+
+        /// `GET /sessions` as a JSON array.
+        async fn sessions_of(app: &Router) -> Vec<serde_json::Value> {
+            body_json(app.clone().oneshot(get("/sessions")).await.unwrap())
+                .await
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// MIGR-02, D-CRASH, D-KEEP, RESEARCH Pitfall 1, review L101@2c4a1bd
+        /// and L36@2c4a1bd: a migration write that fails before replacement,
+        /// with a real pending activation in the v2 file and a fault only the
+        /// migration's write can consume, leaves the v2 file byte-equal ahead
+        /// of every recovery, publishes the backup first, blocks persistence
+        /// with the schema 3 hint naming the file the loader read, and the
+        /// next start migrates, recovers and logs once, keeping the backup.
+        #[tokio::test]
+        async fn migration_failure_save_before_replacement_keeps_schema_3_and_retries() {
+            let fixture = default_row_fixture("migration-failure-before-replacement");
+            // A second repository in the same root, cloned, with a worktree a
+            // crash mid-activation left recorded as pending.
+            let second = sibling_clone(&fixture, "recovering");
+            git(&second, &["branch", "occupied-before-crash"]);
+            let occupied = fixture.root.join("occupied-before-crash");
+            git(
+                &second,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    occupied.to_str().unwrap(),
+                    "occupied-before-crash",
+                ],
+            );
+            let (state_file, v2, source) = drifted_v2_daemon_file(&fixture, |state| {
+                let snapshot = baude_core::git::discover_repository(&second).unwrap();
+                let prepared = baude_core::lifecycle::prepare_activation(
+                    state,
+                    &snapshot,
+                    "occupied-before-crash",
+                )
+                .unwrap();
+                baude_core::lifecycle::record_pending_activation(state, &snapshot, &prepared)
+                    .unwrap();
+            })
+            .await;
+            assert!(
+                has_pending_activation(&source),
+                "the v2 file holds a pending activation"
+            );
+            let backup = baude_core::persist::backup_path_for(&state_file);
+            let file_name = state_file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+
+            let (restored, shared, app) = restored_daemon(&fixture, |manager| {
+                manager.migration_failure_for_test =
+                    Some(baude_core::persist::AtomicFailure::Rename);
+                baude_core::persist::created_temps_for_test();
+            });
+            let temps = baude_core::persist::created_temps_for_test();
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let bytes = std::fs::read(&state_file).unwrap();
+            let backup_bytes = std::fs::read(&backup).ok();
+            let sessions = sessions_of(&app).await;
+            let rows = rows_body(&app).await;
+            let (status, memory) = {
+                let manager = crate::manager::lock(&shared);
+                (
+                    manager.persistence_status(),
+                    manager.repository_state_for_test(),
+                )
+            };
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            drop(app);
+            drop(shared);
+
+            assert_eq!(
+                raw, 3,
+                "a save ran ahead of the migration and stamped schema {raw}"
+            );
+            assert_eq!(bytes, v2, "no recovery saved ahead of the migration");
+            assert_eq!(
+                backup_bytes.as_ref(),
+                Some(&v2),
+                "the backup is the v2 file"
+            );
+            let names: Vec<String> = temps
+                .iter()
+                .map(|temp| temp.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .first()
+                    .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema3.bak.tmp-"))),
+                "the backup temp is the first temp created: {names:?}"
+            );
+            assert!(
+                names
+                    .get(1)
+                    .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema4.tmp-"))),
+                "then the migration's attempt: {names:?}"
+            );
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name.starts_with(&format!(".{file_name}.tmp-"))),
+                "no ordinary save ran: {names:?}"
+            );
+            assert_eq!(restored, 0, "no session restored");
+            assert!(sessions.is_empty(), "{sessions:?}");
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.clone().unwrap_or_default();
+            assert!(error.contains(&state_file.display().to_string()), "{error}");
+            assert!(
+                error.ends_with(&still_schema3_ending(&state_file)),
+                "{error}"
+            );
+            assert_eq!(memory, source, "memory holds the schema 3 rows");
+            for repository in rows["repositories"].as_array().unwrap() {
+                assert_eq!(repository["default"], serde_json::Value::Null, "{rows}");
+                assert!(repository.get("migration").is_none(), "{rows}");
+            }
+            assert!(lines.is_empty(), "{lines:#?}");
+
+            // The next start, without the failure, finishes the migration.
+            let (_, retry, _) = restored_daemon(&fixture, |_| {});
+            let retry_lines = migration_lines(&retry);
+            let retry_state = crate::manager::lock(&retry).repository_state_for_test();
+            crate::manager::lock(&retry).kill_all_and_reap_for_test();
+
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&backup).ok(), Some(v2), "D-KEEP");
+            assert!(
+                !has_pending_activation(&retry_state),
+                "the activation recovery ran after the migration"
+            );
+            assert_eq!(retry_lines.len(), 1, "{retry_lines:#?}");
+            assert!(
+                retry_lines[0].starts_with("state migration: moved 1 default row"),
+                "{retry_lines:#?}"
+            );
+        }
+
+        /// D-BACKUP: a backup that cannot be written blocks persistence,
+        /// names the backup path with the schema 3 hint, and leaves no
+        /// backup, no backup temp and the state file unchanged.
+        #[tokio::test]
+        async fn migration_failure_backup_write_blocks_and_changes_nothing() {
+            let fixture = default_row_fixture("migration-failure-backup-write");
+            let (state_file, v2, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+
+            let fault = baude_core::persist::fault_backups_for_test(
+                baude_core::persist::BackupFault::Write,
+            );
+            let (restored, shared, _) = restored_daemon(&fixture, |_| {});
+            drop(fault);
+            let status = crate::manager::lock(&shared).persistence_status();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let temps: Vec<String> = std::fs::read_dir(&fixture.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".schema3.bak.tmp-"))
+                .collect();
+
+            assert_eq!(restored, 0);
+            assert!(!backup.exists(), "no backup");
+            assert!(temps.is_empty(), "no backup temp: {temps:?}");
+            assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.unwrap_or_default();
+            assert!(error.contains(&backup.display().to_string()), "{error}");
+            assert!(
+                error.ends_with(&still_schema3_ending(&state_file)),
+                "{error}"
+            );
+        }
+
+        /// Review L34@fdd35d1: a read-back failure after replacement makes no
+        /// claim that the file is still at schema 3, restores no session, and
+        /// the next start loads the file as current with no migration line.
+        #[tokio::test]
+        async fn migration_failure_read_back_after_replacement_is_not_called_schema_3() {
+            let fixture = default_row_fixture("migration-failure-read-back");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+
+            let fault = baude_core::migration::fail_read_back_for_test();
+            let (restored, shared, app) = restored_daemon(&fixture, |_| {});
+            drop(fault);
+            let sessions = sessions_of(&app).await;
+            let parent = only_repository(&app).await;
+            let status = crate::manager::lock(&shared).persistence_status();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+
+            let (_, next, _) = restored_daemon(&fixture, |_| {});
+            let next_lines = migration_lines(&next);
+            let next_status = crate::manager::lock(&next).persistence_status();
+            crate::manager::lock(&next).kill_all_and_reap_for_test();
+
+            assert_eq!(restored, 0);
+            assert!(sessions.is_empty(), "{sessions:?}");
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.unwrap_or_default();
+            assert!(
+                error.contains(&state_file.display().to_string())
+                    && error.contains(&backup.display().to_string()),
+                "{error}"
+            );
+            assert!(error.ends_with(UNCONFIRMED_ENDING), "{error}");
+            assert!(!error.contains("still at schema 3"), "{error}");
+            assert_eq!(raw, 4);
+            assert!(parent.get("migration").is_none(), "{parent}");
+            assert!(next_lines.is_empty(), "{next_lines:#?}");
+            assert!(!next_status.blocked, "{next_status:?}");
+        }
+
+        /// Review L112@82942f6: a migration write that fails after
+        /// replacement is a degraded success. The status the manager records
+        /// at the migration arm is dirty, not blocked, with the error set;
+        /// the closing save then clears it. The file is at schema 4, the
+        /// line is logged once and the default is served.
+        #[tokio::test]
+        async fn migration_failure_after_replacement_is_degraded_at_the_migration_and_cleared_by_the_next_save(
+        ) {
+            let fixture = default_row_fixture("migration-failure-degraded");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+
+            let (_, shared, app) = restored_daemon(&fixture, |manager| {
+                manager.fail_saves_after_for_test(
+                    0,
+                    1,
+                    baude_core::persist::AtomicFailure::DirectorySync,
+                );
+            });
+            let parent = only_repository(&app).await;
+            let (boundary, status) = {
+                let manager = crate::manager::lock(&shared);
+                (
+                    manager.last_migration_for_test(),
+                    manager.persistence_status(),
+                )
+            };
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let (report, at_migration) = boundary.expect("the migration arm recorded its report");
+            assert!(report.degraded.is_some(), "{:?}", report.degraded);
+            assert!(at_migration.dirty, "{at_migration:?}");
+            assert!(!at_migration.blocked, "{at_migration:?}");
+            assert!(
+                at_migration
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("directory sync")),
+                "{at_migration:?}"
+            );
+            assert!(!status.dirty, "the closing save cleared it: {status:?}");
+            assert_eq!(status.error, None, "{status:?}");
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// A second start after a successful migration loads schema 4 as
+        /// current: no backup write and no migration line.
+        #[tokio::test]
+        async fn migration_relaunch_after_success_does_nothing_again() {
+            let fixture = default_row_fixture("migration-relaunch");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+            let (_, first, _) = restored_daemon(&fixture, |_| {});
+            let first_lines = migration_lines(&first);
+            crate::manager::lock(&first).kill_all_and_reap_for_test();
+            let backup_bytes = std::fs::read(&backup).unwrap();
+            let backup_modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
+
+            let (_, second, _) = restored_daemon(&fixture, |_| {});
+            let second_lines = migration_lines(&second);
+            crate::manager::lock(&second).kill_all_and_reap_for_test();
+
+            assert_eq!(first_lines.len(), 1, "{first_lines:#?}");
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+            assert_eq!(
+                std::fs::metadata(&backup).unwrap().modified().unwrap(),
+                backup_modified
+            );
+            assert!(second_lines.is_empty(), "{second_lines:#?}");
         }
     }
 
