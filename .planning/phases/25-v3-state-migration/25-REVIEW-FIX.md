@@ -1,15 +1,88 @@
 ---
 phase: 25-v3-state-migration
-fixed_at: 2026-12-07T06:25:11Z
+fixed_at: 2026-12-07T07:30:54Z
 review_path: .planning/phases/25-v3-state-migration/25-REVIEW.md
-iteration: 1
-findings_in_scope: 4
-fixed: 4
+iteration: 2
+findings_in_scope: 1
+fixed: 1
 skipped: 0
 status: all_fixed
 ---
 
 # Phase 25: Code Review Fix Report
+
+The frontmatter describes the latest iteration. Iteration 2 comes first; iteration 1 follows unchanged.
+
+## Iteration 2
+
+**Fixed at:** 2026-12-07T07:30:54Z
+**Source review:** .planning/phases/25-v3-state-migration/25-REVIEW.md, iteration 2, at commit 9576c37
+**Iteration:** 2
+
+**Summary:**
+- Findings in scope: 1, WR-04
+- Fixed: 1
+- Skipped: 0
+- Info: IN-07 was considered and left, because it does not fall out of the WR-04 change. IN-06 and IN-08 were out of scope.
+
+`workflow.use_worktrees` is false, so every edit, test, gate and commit ran in the main checkout.
+
+### WR-04: A failed Phase A write can leave `persistence_dirty` false
+
+**Files modified:** `baude/src/app.rs`
+**Commit:** dcf04f8
+**Status:** fixed: requires human verification. This is a state-handling change, so confirm the rule below is the one wanted.
+
+**Verified:** real, in the code before any edit.
+- While `deferring_saves` is set, `save_durable_status` returns `Ok(())` without writing. `persistence_blocked` and `awaiting_restore` are both false by then, so every Phase A save gets that `Ok`.
+- `reopen_checkout`, both recovery reconcilers, `persist_standalone_change` and the rest set `persistence_dirty = false` on it.
+- The all-stop arm of `finish_restore_phase_a` set only the redraw flag `self.dirty`.
+- A degraded migration's `persistence_dirty = true` in `restore()` is cleared the same way by the first reopen.
+
+**Applied fix:** in `finish_restore_phase_a`, the one real write's result sets the flag: `self.persistence_dirty = saved.is_err()`, before the isolation and all-stop handling. A successful isolated retry clears it again. When no write was owed, the flag is left alone, so no deferred `Ok` happened and a degraded migration's dirt survives. That case is already pinned by `migration_failure_after_replacement_is_a_degraded_success`.
+
+The Phase A callers still clear the flag on the deferred `Ok`, but `finish_restore_phase_a` always overwrites it before restore returns. Only two Phase A readers see the flag in between:
+- `open_pending_default` refuses on `deferring_saves` anyway.
+- `begin_online_add` only starts a remote query. Its completion re-checks the flag after restore.
+
+So the window has no observable effect, and the callers were not changed.
+
+**Tests:** all drive the real loop through `crate::step_with`, with no `app.save()` by hand. Each injects `AtomicFailure::Write` on the final deferred write, an error that names no row.
+- `restore_save_failure_kills_paused_children_and_records_no_unpaused_child`: added `assert!(app.persistence_dirty)`, as the review asked.
+- New `restore_save_failure_leaves_persistence_dirty_and_refuses_lifecycle_actions`.
+  - Fixture: two saved checkout runtimes, a cloned-shape admission repo, and a relaunch in the repo itself.
+  - The restore error message is aged out through `tick`'s real expiry by setting its deadline to 0.
+  - Asserts that the drawn bar contains `⚠ state unsaved`. It then presses `w` on the repository row past the sidebar settle window, and asserts that no branch modal opened and the message is `PERSISTENCE_ACTION_REFUSAL`.
+- New `migration_degraded_dirt_survives_a_failed_restore_write`.
+  - Fixture: the drifted v2 schema 3 file from `v2_drifted_main` with the main row running.
+  - Injects `migration_failure_for_test = DirectorySync`, so the migration write is degraded, plus the Phase A write failure.
+  - Asserts the main row was reopened, raw schema 4, `restore save failed` drawn, dirt, `⚠ state unsaved` on the bar, and the refused `w`.
+- Before the fix: all three FAIL on the dirt assertion, 0 of 3 passed. The degraded test's earlier assertions, for reopen, schema 4 and the drawn failure, passed, so the fixture reaches the intended state.
+- After the fix: PASS. `cargo nextest run -p baude -E 'test(/restore_save_failure|migration_|restore_single_durable_save|default_row_restore_failed_write|refused_row|restore_/)'` exited 0, with 44 of 44 passed.
+
+### Considered and Left, iteration 2
+
+**IN-07:** the WR-01 degraded text shares the single `restore_error` slot. The fix needs a `Vec<String>` or a dedicated field and its queueing. That is new surface, not a side effect of WR-04, so it was left. It is visible in the new degraded test: the all-stop `restore save failed` note replaces the degraded text in the slot. The test asserts the dirt and the drawn failure, not the degraded row.
+
+**IN-06, IN-08:** out of scope for this iteration.
+
+### Verification, iteration 2
+
+Gates ran in the main checkout at dcf04f8, one after the other. Each was logged in the session scratchpad with the load average, the commit and the exit code. The exit code was captured straight from the command, never piped.
+
+| Gate | Log | Started, load average | Exit | Tests |
+|------|-----|-----------------------|------|-------|
+| `scripts/gate.sh` | `<scratchpad>/gate-25-fix2.log` | 23:08 PST, 26.80 | 0 | nextest 1593 of 1593 passed, 1 skipped, in 1061.1 s; doctests 1 passed; web suites, fmt, clippy `-D warnings`, commit-message self-test and range, roots-untouched and no-leftovers all passed |
+| `scripts/gate.sh --linux` | `<scratchpad>/gate-25-fix2-linux.log` | 23:28 PST, 17.06 | 0 | nextest 1593 of 1593 passed, 1 skipped, in 108.2 s; doctests 1 passed; the same steps all passed |
+
+No known timing test missed its bound, and nextest reported no retries on either run, so nothing was rerun. No timing test was edited.
+
+### For a Human to Check, iteration 2
+
+1. **The rule chosen for dirt after Phase A.** If a write was owed, its outcome decides, and `Ok` clears even a degraded migration's dirt. The reasoning is that the later atomic write fsyncs a newer file, so the unconfirmed one no longer matters. If the degraded dirt should instead outlive a successful Phase A write, `finish_restore_phase_a` needs to OR in a flag saved before Phase A began. The existing `migration_failure_degraded_with_a_reopened_row_draws_the_failure` asserts the current behaviour, `!dirty_after_restore`.
+2. **Iteration 1, item 2 is resolved by this fix.**
+
+## Iteration 1
 
 **Fixed at:** 2026-12-07T06:25:11Z
 **Source review:** .planning/phases/25-v3-state-migration/25-REVIEW.md, at commit 5fbd86b
@@ -150,6 +223,6 @@ No known timing test missed its bound on either run, so nothing was rerun. No ti
 
 ---
 
-_Fixed: 2026-12-07T06:25:11Z_
+_Fixed: 2026-12-07T06:25:11Z, iteration 1; 2026-12-07T07:30:54Z, iteration 2_
 _Fixer: Claude (gsd-code-fixer)_
-_Iteration: 1_
+_Iteration: 2_
