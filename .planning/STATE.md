@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
-current_plan: 6
+current_plan: 7
 status: executing
-stopped_at: Completed 25-05-PLAN.md
-last_updated: "2026-12-07T04:17:07.496Z"
+stopped_at: Completed 25-06-PLAN.md
+last_updated: "2026-12-07T04:49:57.115Z"
 last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 11cfe144e474b2a3b05983422710f0967b8eee69
+state_head: 1b3e8d1ea0aea1296103962baa3cdde4cc3961dc
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 20
+  completed_plans: 21
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: 6
+Current Plan: 7
 Total Plans in Phase: 7
 Status: Ready to execute
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
@@ -157,6 +157,7 @@ Progress: [█████░░░░░] 50%
 | Phase 25 P03 | 87 min | 2 tasks | 1 files |
 | Phase 25 P04 | 1h 49m | 3 tasks | 3 files |
 | Phase 25 P05 | 37m | 3 tasks | 4 files |
+| Phase 25 P06 | 30 min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -415,6 +416,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: 25-05: migration_left holds only repositories left with no default row; held and unresolved ones keep their reason in default.reason
 - [Phase 25]: 25-05: publish_default is the one published insert, so it alone clears the migration note
 - [Phase 25]: 25-05: migration_failure_for_test is consulted ahead of the scheduled save fault so an ordering test faults only the migration write
+- [Phase 25]: Plan 25-06: the two-loaders test re-executes the test binary, because a second load in one process hits the process-wide lock cache and proves nothing
+- [Phase 25]: Plan 25-06: the StopAfterLink crash case relaunches once with a stop after the backup step, because the post-commit sweep also removes backup temps and hid a Kept path that skipped its own sweep
+- [Phase 25]: Plan 25-06: persist::park_until_killed is the one ready-then-sleep park every test seam shares
 
 ### Pending Todos
 
@@ -520,8 +524,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-07T04:17:05.752Z
-Stopped at: Completed 25-05-PLAN.md
+Last session: 2026-12-07T04:49:55.869Z
+Stopped at: Completed 25-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
