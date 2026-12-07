@@ -227,34 +227,34 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 26-01-PLAN.md — IN-01 at its source: a Demoted outcome, the semicolon notice with demoted and left counts and clauses, carried by the TUI notice, the daemon log line and the TUI i modal
+- [ ] 26-01-PLAN.md — IN-01 at its source: a Demoted outcome, the semicolon notice with demoted and left counts and clauses, names and paths verbatim, carried by the TUI notice, the daemon log line and the TUI i modal, which keeps the label until the default changes
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 26-02-PLAN.md — IN-01 on the wire and the phone: a demoted GET /rows note, a constant PWA label chosen by state, shell cache baude-v13
-- [ ] 26-03-PLAN.md — criterion 1 in the TUI: every pinning transition on a clone and a git init repository, every resolution step including the master fallback, a schema 3 migration and default reuse on the init shape, all read back from the state file and Git
+- [ ] 26-02-PLAN.md — IN-01 on the wire and the phone: a demoted GET /rows note for held and removed defaults that survives an unchanged poll, a constant PWA label chosen by state, shell cache baude-v13
+- [ ] 26-03-PLAN.md — criterion 1 in the TUI: every pinning transition on a clone and a git init repository through tick_now and the production Enter, every resolution step with the remote's answer told apart from the fallback, a schema 3 migration and default reuse on the init shape, all read back from the state file and Git
 - [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 and the line 25 fix, and the checked squash message and PR body with its BEGIN_COMMIT_OVERRIDE block
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration and every pinning transition through GET /rows
-- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0, built from their tags offline, refuse a file the migration wrote, and the README downgrade step restores v2.9.0
+- [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration attributed at the migration boundary and right on the first GET /rows, and every pinning transition through GET /rows
+- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0, built from their tags offline and keyed by commit, refuse a file the migration wrote, and the README downgrade step restores v2.9.0's saved session from a neutral launch directory against controls
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check, rehearsed on a scratch migration with four negative cases, and the audited rows recorded for the owner
+- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check judging by predicted class with a model of production resolution, preflight and leak check, rehearsed on scratch pairs with ten negative cases, and the audited rows recorded privately for the owner
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message and the release text guarded, scripts/gate.sh and scripts/gate.sh --linux on one recorded commit, then the owner's go
+- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message, the release text and the leak check guarded, the drills rerun on the candidate, scripts/gate.sh and scripts/gate.sh --linux between clean-tree checks on one recorded commit, then the owner's go
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 26-09-PLAN.md — read-only push readiness, the owner's choice on replacing merged PR #153's head, the force-with-lease push of the gated commit and the one v3.0 PR
+- [ ] 26-09-PLAN.md — re-entrant push: read-only readiness from the named resume state, the owner's choice on replacing merged PR #153's head, the force-with-lease push of the gated commit and the one v3.0 PR
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, the owner's tarball and 3.0 launch per audited workspace, the read-only after check
+- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, an isolated build of the gated commit, the owner's fail-closed preflight, tarball and before capture, the 3.0 launch per confirmed workspace, the read-only after check
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 26-11-PLAN.md — the owner squash-merges with the curated text; release-please proposes 3.0.0
+- [ ] 26-11-PLAN.md — the owner squash-merges with a command pinned to the gated head; the merged tree and message are proven; release-please proposes 3.0.0
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 26-12-PLAN.md — the agent reads the 3.0.0 release PR, the owner merges it by hand, the tag, Release and assets are confirmed
+- [ ] 26-12-PLAN.md — the agent proves the 3.0.0 release PR's notes and four release builds on its final head, the owner merges it by hand pinned to that head, the tag, Release, notes and five checksummed assets are confirmed
 
 ## Progress
 
