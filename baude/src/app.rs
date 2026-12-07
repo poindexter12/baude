@@ -5856,6 +5856,11 @@ impl App {
         }
     }
 
+    /// Why the migration left `repository` as it was.
+    pub(crate) fn migration_left_reason(&self, _repository: RepositoryKey) -> Option<&str> {
+        None
+    }
+
     /// What the status row shows: the front notice, else the message.
     pub(crate) fn status_text(&self) -> Option<&str> {
         self.status_notices
@@ -24687,6 +24692,400 @@ mod tests {
         assert!(
             later.iter().all(|row| *row != announcement),
             "the announcement is shown once: {later:#?}"
+        );
+    }
+
+    /// A fresh App on `state_root`, launched from a folder that does not
+    /// exist, so restore admits nothing new.
+    fn relaunch_at(state_root: &Path, root: &Path) -> App {
+        let mut app = App::new(root.join("not-a-launch-folder"));
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.to_path_buf());
+        app
+    }
+
+    /// Step `app` until restore has finished and the queued notices have
+    /// been drawn and aged out, collecting every drawn status row.
+    fn drive_restore(lp: &mut Loop, app: &mut App) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut steps = 0;
+        while !lp.finished {
+            rows.extend(lp.step(app));
+            steps += 1;
+            assert!(steps < 20, "restore finishes");
+        }
+        for _ in 0..6 {
+            rows.extend(lp.step(app));
+            app.age_status_notice_for_test();
+        }
+        rows
+    }
+
+    /// A clone in the shape `git clone` leaves, inside `fixture`'s root so
+    /// it shares its redirect: `<root>/<name>`, cloned from a pushed origin.
+    fn cloned_sibling(fixture: &AdmissionRepo, name: &str) -> PathBuf {
+        let pushed = format!("{name}-pushed");
+        pushed_sibling(fixture, &pushed);
+        let origin = fixture.root().join(format!("{pushed}.git"));
+        let clone = fixture.root().join(name);
+        git(
+            fixture.root(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        clone.canonicalize().unwrap()
+    }
+
+    /// MIGR-01, PIN-03 carried: the audit's baude-made default, made by
+    /// Enter on the TUI's not-created default and then switched by v2 to
+    /// `gsd/v2.3-milestone-close`, becomes a removable baude-made
+    /// ManagedBranch row while the main checkout on `main` becomes the
+    /// default; D removes the folder and keeps the branch.
+    #[test]
+    fn migration_shapes_baude_made_default_becomes_removable_and_main_is_the_default() {
+        let fixture = admission_repo_cloned("migration-shapes-baude-made");
+        let (mut first, state_root, clone, repository) = pending_default_app(&fixture);
+        press_on_pending(&mut first, repository, KeyCode::Enter);
+        let made = primary_key_of(&first, &common_dir_of(&clone)).expect("the made default");
+        let made_path = checkout_row_by_key(&first, made)
+            .observed_path
+            .to_path_buf();
+        assert!(checkout_row_by_key(&first, made).managed_by_baude);
+        let main = row_at_path(&first, &clone).expect("main row").key;
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &made_path,
+            &["switch", "-q", "-c", "gsd/v2.3-milestone-close"],
+        );
+        git(&clone, &["switch", "-q", "main"]);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+
+        let mut app = relaunch_at(&state_root, fixture.root());
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let made_row = checkout_row_by_key(&app, made).clone();
+        let main_row = checkout_row_by_key(&app, main).clone();
+        let default = app.default_row(repository).cloned();
+        let notice = is_default_notice(last_message(&app));
+        press_d(&mut app, made);
+        confirm(&mut app);
+        let gone = !made_path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/gsd/v2.3-milestone-close").is_some();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
+        assert_eq!(made_row.role, CheckoutRole::ManagedBranch);
+        assert!(made_row.managed_by_baude, "the made row stays baude-made");
+        assert_eq!(
+            made_row.observed_branch.as_deref(),
+            Some("refs/heads/gsd/v2.3-milestone-close")
+        );
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(main_row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(main))
+        );
+        assert!(
+            rows.contains(&moved_one(&state_file)),
+            "the announcement is drawn: {rows:#?}"
+        );
+        assert!(!notice, "no PIN-03 default notice");
+        assert!(gone, "D removed the made worktree's folder");
+        assert!(branch_kept, "and kept its branch");
+    }
+
+    /// One v2 file in the relaunch fixture's state root with a healthy
+    /// drifted repository, a repository whose default is held by another
+    /// workspace and a repository whose main folder was moved away.
+    struct ThreeRepositories {
+        fx: RelaunchFixture,
+        healthy_main: CheckoutKey,
+        healthy: baude_core::repository::RepositoryKey,
+        held: baude_core::repository::RepositoryKey,
+        held_repo: PathBuf,
+        missing: baude_core::repository::RepositoryKey,
+        missing_repo: PathBuf,
+        moved_aside: PathBuf,
+        source: RepositoryState,
+    }
+
+    fn three_repositories(name: &str) -> ThreeRepositories {
+        let fx = relaunch_fixture(name);
+        let held_repo = cloned_sibling(&fx._fixture, "held");
+        let missing_repo = cloned_sibling(&fx._fixture, "missing");
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("healthy admission");
+        let healthy_main = row_at_path(&first, &fx.repo).expect("healthy main").key;
+        assert!(first.runtime_checkouts.contains_key(&healthy_main));
+        let mut repository_of = |first: &mut App, repo: &Path| {
+            first.admit_repository(repo).expect("admission");
+            let main = row_at_path(first, repo).expect("main row").key;
+            if first.runtime_checkouts.contains_key(&main) {
+                close_row_session(first, main);
+            }
+            assert_eq!(
+                checkout_row_by_key(first, main).role,
+                CheckoutRole::PrimaryDefault
+            );
+            repository_key_of(first, &common_dir_of(repo)).expect("repository")
+        };
+        let held = repository_of(&mut first, &held_repo);
+        let missing = repository_of(&mut first, &missing_repo);
+        let healthy = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("healthy");
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &fx.repo,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        git(&held_repo, &["switch", "-q", "-c", "feature"]);
+        let holder = managed_root().join("other/repository-1/primary-1");
+        std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+        git(
+            &held_repo,
+            &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+        );
+        let moved_aside = fx.root.join("missing-moved-aside");
+        std::fs::rename(&missing_repo, &moved_aside).unwrap();
+
+        let state_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("state"));
+        let mut source = saved_state_at(&fx.state_root);
+        baude_core::testing::drift_like_v2(&mut source);
+        baude_core::testing::write_schema3_state(&state_file, &source);
+        ThreeRepositories {
+            fx,
+            healthy_main,
+            healthy,
+            held,
+            held_repo,
+            missing,
+            missing_repo,
+            moved_aside,
+            source,
+        }
+    }
+
+    /// `repository`'s rows in `state`, in order.
+    fn rows_of(
+        state: &RepositoryState,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> Vec<SavedCheckout> {
+        state
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == repository)
+            .cloned()
+            .collect()
+    }
+
+    /// MIGR-03, D-HELD, D-LEFT: in one v2 file the healthy repository moves
+    /// and its active row reopens, the held one's default line carries the
+    /// held reason right after restore, the missing one's rows are written
+    /// back exactly as they were, and the drawn message counts and names
+    /// both left repositories with their reasons.
+    #[test]
+    fn migration_shapes_left_repositories_are_named_and_the_healthy_one_works() {
+        let three = three_repositories("migration-shapes-left");
+        let porcelain = baude_core::testing::worktree_porcelain(&three.fx.repo);
+        let held_porcelain = baude_core::testing::worktree_porcelain(&three.held_repo);
+
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(1000, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        let healthy_row = checkout_row_by_key(&app, three.healthy_main).clone();
+        let healthy_running = app.runtime_checkouts.contains_key(&three.healthy_main);
+        let held = app.default_description(three.held);
+        let porcelain_after = baude_core::testing::worktree_porcelain(&three.fx.repo);
+        let held_porcelain_after = baude_core::testing::worktree_porcelain(&three.held_repo);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&three.fx.state_root);
+
+        assert_eq!(healthy_row.role, CheckoutRole::Main);
+        assert!(healthy_running, "the healthy active row reopens");
+        let held = held.expect("the held default is described");
+        assert_eq!(held.state, baude_core::default_row::DefaultState::Held);
+        let held_reason = held.reason.clone().unwrap_or_default();
+        assert!(held_reason.contains("workspace other"), "{held_reason}");
+        assert_eq!(
+            rows_of(&saved, three.missing),
+            rows_of(&three.source, three.missing),
+            "the missing repository's rows are written back as they were"
+        );
+        assert_eq!(porcelain_after, porcelain);
+        assert_eq!(held_porcelain_after, held_porcelain);
+        let message = rows
+            .iter()
+            .find(|row| row.starts_with(" moved 1 default row, left 2 as they were; backup at "))
+            .unwrap_or_else(|| panic!("the announcement is drawn: {rows:#?}"));
+        // Each left clause is the name, then the shared rule's reason.
+        let held_clause = message
+            .split("; left held: ")
+            .nth(1)
+            .and_then(|rest| rest.split("; left missing: ").next())
+            .unwrap_or_else(|| panic!("the held clause: {message}"));
+        assert!(
+            held_clause.starts_with("the default branch main is held: ")
+                && held_clause.contains(&held_reason),
+            "{held_clause}"
+        );
+        assert!(
+            message.contains("; left missing: cannot inspect the saved main worktree with Git"),
+            "{message}"
+        );
+        assert!(!message.contains("fatal:"), "{message}");
+        assert!(three.moved_aside.exists() && !three.missing_repo.exists());
+    }
+
+    /// The `i` frame for `repository` on a normal-width terminal.
+    fn info_frame(app: &mut App, repository: baude_core::repository::RepositoryKey) -> Vec<String> {
+        app.selected_id = Some(SelId::Repository(repository));
+        app.modal = Modal::Info;
+        let frame = render_frame(app, 120, 40);
+        app.modal = Modal::None;
+        frame
+    }
+
+    /// The text after `label` on the info modal's row that starts with it.
+    fn info_rows(frame: &[String], label: &str) -> Vec<String> {
+        frame
+            .iter()
+            .filter_map(|line| {
+                let inner = line.trim_start().trim_start_matches('│').trim_start();
+                inner
+                    .strip_prefix(label)
+                    .filter(|rest| rest.starts_with(' '))
+                    .map(|rest| rest.trim().trim_end_matches('│').trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// MIGR-03, review L93@82942f6: the one-row status bar cannot hold the
+    /// whole message on a 120-column terminal, so every left repository's
+    /// reason is readable on its own row through `i`, including the
+    /// repository whose facts could not be gathered and which has no
+    /// default line. A later published default clears the migration line.
+    #[test]
+    fn migration_shapes_a_left_reason_is_readable_on_its_row() {
+        let three = three_repositories("migration-shapes-readable");
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(120, 40);
+        drive_restore(&mut lp, &mut app);
+
+        let missing = info_frame(&mut app, three.missing);
+        let held = info_frame(&mut app, three.held);
+        let healthy = info_frame(&mut app, three.healthy);
+        app.selected_id = Some(SelId::Repository(three.held));
+        let sidebar = render_frame(&app, 120, 40);
+        let held_reason = app
+            .default_description(three.held)
+            .and_then(|description| description.reason)
+            .unwrap_or_default();
+        let missing_reason = app.migration_left_reason(three.missing).map(str::to_owned);
+
+        // The user puts the folder back; the next decided default for that
+        // repository supersedes what the migration found.
+        std::fs::rename(&three.moved_aside, &three.missing_repo).unwrap();
+        app.forget_default_row(three.missing);
+        for _ in 0..3 {
+            tick_now(&mut app);
+        }
+        let published = app.default_row(three.missing).cloned();
+        let cleared = app.migration_left_reason(three.missing).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let frame = |lines: &[String]| lines.join("\n");
+        assert_eq!(
+            info_rows(&missing, "migration"),
+            vec!["left as it was".to_owned()],
+            "{}",
+            frame(&missing)
+        );
+        assert!(
+            info_rows(&missing, "why")
+                .first()
+                .is_some_and(|why| why.contains("cannot inspect the saved main worktree with Git")),
+            "{}",
+            frame(&missing)
+        );
+        assert_eq!(
+            missing_reason.as_deref(),
+            Some("cannot inspect the saved main worktree with Git")
+        );
+        assert!(held_reason.contains("workspace other"), "{held_reason}");
+        assert_eq!(
+            info_rows(&held, "migration"),
+            vec!["left as it was".to_owned()]
+        );
+        assert!(
+            info_rows(&held, "default")
+                .first()
+                .is_some_and(|line| line == "main · held"),
+            "{}",
+            frame(&held)
+        );
+        assert!(
+            info_rows(&held, "why")
+                .iter()
+                .any(|why| why.contains("workspace other")),
+            "{}",
+            frame(&held)
+        );
+        // Phase 24 draws a held default's reason on its sidebar line.
+        assert!(
+            sidebar
+                .iter()
+                .any(|line| line.contains("default · main · branch main is")),
+            "{}",
+            frame(&sidebar)
+        );
+        assert!(
+            info_rows(&healthy, "migration").is_empty(),
+            "{}",
+            frame(&healthy)
+        );
+        assert!(published.is_some(), "a default was published");
+        assert_eq!(cleared, None, "the published default clears the reason");
+    }
+
+    /// D-SHARED: the TUI migrates only its own file; the daemon's schema 3
+    /// file in the same directory is left byte-equal and gets no backup.
+    #[test]
+    fn migration_own_file_leaves_the_daemon_state_alone() {
+        let fx = relaunch_fixture("migration-own-file");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let daemon_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("daemon-state"));
+        // A v2 daemon's own schema 3 file: the same v2.8.1 bytes shape.
+        std::fs::write(&daemon_file, &v2).unwrap();
+        let daemon = v2;
+
+        let mut app = relaunch_app(&fx, fx.root.join("outside"));
+        let mut lp = Loop::new(400, 40);
+        drive_restore(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&daemon_file).ok(), Some(daemon));
+        assert!(
+            !persist::backup_path_for(&daemon_file).exists(),
+            "no daemon backup"
         );
     }
 
