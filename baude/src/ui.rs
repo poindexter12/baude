@@ -1587,7 +1587,7 @@ fn tilde_path(p: &std::path::Path) -> String {
 /// Status bar: `hints │ ~/path ⎇ branch` with right-aligned session counts
 /// and rate-limit reset times. Transient messages take over the whole bar.
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    if let Some((msg, _)) = &app.message {
+    if let Some(msg) = app.status_text() {
         let line = Line::from(Span::styled(
             format!(" {msg}"),
             Style::default().fg(Color::Black).bg(Color::Yellow),

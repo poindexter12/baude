@@ -1028,14 +1028,37 @@ pub struct App {
     sidebar_key_gate: SidebarKeyGate,
     pub modal: Modal,
     pub message: Option<(String, u64)>,
-    /// The v3 migration's announcement, held until restore has finished.
+    /// The v3 migration's announcement, `MigrationReport::message()`
+    /// verbatim, held from `restore()` until restore has finished, Phase A's
+    /// write and Phase B's last release included, then queued once by
+    /// `queue_restore_notices` (D-ANNOUNCE).
     migration_message: Option<String>,
-    /// The latest restore error, kept apart from progress.
+    /// The latest restore error, kept apart from progress, so a later
+    /// successful release's `restoring k/N` cannot hide it and it is drawn
+    /// ahead of the announcement. Written only by `note_restore_error`
+    /// (review L88@fdd35d1, L85@2c4a1bd).
     restore_error: Option<String>,
-    /// Notices drawn ahead of `message`.
+    /// Notices drawn on the status row ahead of `message`, front first.
+    ///
+    /// The announcement has a slot of its own because the one message slot
+    /// has many writers: `step_with` runs `tick` and `sync_sizes` before
+    /// each draw and handles events after it, and each can call
+    /// `set_message`, so a text put there can be replaced before any frame
+    /// shows it. A notice instead holds the row for `MESSAGE_TTL_MS`
+    /// counted from the first frame that actually drew it, which only
+    /// `step_with` knows and reports through `note_frame_drawn`. A message
+    /// written meanwhile is kept and shown afterwards with a fresh TTL
+    /// (review L82@fdd35d1).
     status_notices: std::collections::VecDeque<String>,
-    /// When the front notice was first drawn.
+    /// When the front notice was first drawn, from `note_frame_drawn`;
+    /// `None` until a frame shows it.
     status_notice_drawn_at: Option<u64>,
+    /// Set by `age_status_notice_for_test`: the front notice's time is up.
+    /// A flag rather than moving `status_notice_drawn_at` back, because
+    /// `now_ms` counts from process start and early in a test process
+    /// there is no earlier time to move it to.
+    #[cfg(test)]
+    status_notice_aged_for_test: bool,
     pub should_quit: bool,
     pub launch_dir: PathBuf,
     config: Config,
@@ -1412,6 +1435,8 @@ impl App {
             restore_error: None,
             status_notices: std::collections::VecDeque::new(),
             status_notice_drawn_at: None,
+            #[cfg(test)]
+            status_notice_aged_for_test: false,
             should_quit: false,
             launch_dir,
             auto_archive_ms: config.auto_archive_ms(),
@@ -2046,6 +2071,11 @@ impl App {
                         if report.degraded.is_some() {
                             self.persistence_dirty = true;
                         }
+                        // The migration's own facts decide the default rows
+                        // at once, so neither Phase A's reopen nor the next
+                        // check gathers this repository again.
+                        self.seed_migrated_defaults(&report);
+                        self.migration_message = Some(report.message());
                         report.state
                     }
                     Err(error) => {
@@ -2202,7 +2232,7 @@ impl App {
                 }
                 match isolated {
                     Some(row) => {
-                        self.set_message(format!(
+                        self.note_restore_error(format!(
                             "restore save failed: {error}; {row} was stopped and the rest were restored"
                         ));
                         self.dirty = true;
@@ -2224,7 +2254,7 @@ impl App {
                         self.restore_total = 0;
                         self.restore_released = 0;
                         self.restore_releasing = false;
-                        self.set_message(format!(
+                        self.note_restore_error(format!(
                             "restore save failed: {error}; {stopped} restored session(s) were stopped and none was released"
                         ));
                         self.dirty = true;
@@ -2349,9 +2379,11 @@ impl App {
         }
         let (released, total) = (self.restore_released, self.restore_total);
         match failure {
-            Some((name, error)) => self.set_message(format!(
+            Some((name, error)) => self.note_restore_error(format!(
                 "restoring {released}/{total}: could not start {name}: {error}"
             )),
+            // Progress goes to the message slot alone and never touches
+            // `restore_error`, so it cannot hide an earlier failure.
             None => self.set_message(format!("restoring {released}/{total}")),
         }
         self.restore_releasing = self.sessions.iter().any(|s| s.is_gated());
@@ -5772,8 +5804,80 @@ impl App {
         self.dirty = true;
     }
 
+    /// Record a restore error: the one writer of `restore_error`, which also
+    /// shows the text in the message slot at once. Progress never comes
+    /// through here.
+    fn note_restore_error(&mut self, text: String) {
+        self.restore_error = Some(text.clone());
+        self.set_message(text);
+    }
+
+    /// Once restore has finished with an announcement pending, queue the
+    /// latest restore error and then the announcement as status notices,
+    /// and clear the message slot, whose progress text they replace. Only
+    /// `restore()` sets `migration_message`, so nothing is queued before
+    /// restore has run.
+    fn queue_restore_notices(&mut self) {
+        if self.migration_message.is_none() || self.restore_in_progress() || self.deferring_saves {
+            return;
+        }
+        if let Some(error) = self.restore_error.take() {
+            self.status_notices.push_back(error);
+        }
+        if let Some(announcement) = self.migration_message.take() {
+            self.status_notices.push_back(announcement);
+        }
+        self.message = None;
+        self.dirty = true;
+    }
+
+    /// Advance the status notices: the front one gives way once it has held
+    /// the row for `MESSAGE_TTL_MS` from its first drawn frame. When the
+    /// last one goes, a message written while it showed gets a fresh TTL,
+    /// because nobody has seen it yet.
+    fn advance_status_notices(&mut self) {
+        let Some(drawn_at) = self.status_notice_drawn_at else {
+            return;
+        };
+        #[cfg(test)]
+        let aged = std::mem::take(&mut self.status_notice_aged_for_test);
+        #[cfg(not(test))]
+        let aged = false;
+        if !aged && now_ms().saturating_sub(drawn_at) < MESSAGE_TTL_MS {
+            return;
+        }
+        self.status_notices.pop_front();
+        self.status_notice_drawn_at = None;
+        self.dirty = true;
+        if self.status_notices.is_empty() {
+            if let Some((_, expiry)) = &mut self.message {
+                *expiry = now_ms() + MESSAGE_TTL_MS;
+            }
+        }
+    }
+
+    /// What the status row shows: the front notice, else the message.
+    pub(crate) fn status_text(&self) -> Option<&str> {
+        self.status_notices
+            .front()
+            .map(String::as_str)
+            .or_else(|| self.message.as_ref().map(|(text, _)| text.as_str()))
+    }
+
+    /// `step_with` drew a frame: the front notice's TTL starts at the first
+    /// frame that showed it.
+    pub(crate) fn note_frame_drawn(&mut self) {
+        if !self.status_notices.is_empty() && self.status_notice_drawn_at.is_none() {
+            self.status_notice_drawn_at = Some(now_ms());
+        }
+    }
+
+    /// Make the front notice's time run out, so the next tick advances the
+    /// queue.
     #[cfg(test)]
-    fn age_status_notice_for_test(&mut self) {}
+    fn age_status_notice_for_test(&mut self) {
+        self.status_notice_aged_for_test = self.status_notice_drawn_at.is_some();
+    }
 
     /// Returns the bounded wait needed to settle a sidebar key, if one is
     /// pending. The main loop otherwise keeps its normal 50 ms idle poll.
@@ -5986,10 +6090,15 @@ impl App {
     pub fn tick(&mut self) {
         self.flush_sidebar_key_gate_at(now_ms());
         self.reconcile_early_targeted_resume_exits();
-        if let Some((_, expiry)) = &self.message {
-            if now_ms() > *expiry {
-                self.message = None;
-                self.dirty = true;
+        self.queue_restore_notices();
+        self.advance_status_notices();
+        // A message hidden behind a notice cannot expire unseen.
+        if self.status_notices.is_empty() {
+            if let Some((_, expiry)) = &self.message {
+                if now_ms() > *expiry {
+                    self.message = None;
+                    self.dirty = true;
+                }
             }
         }
         self.poll_pending_clones();
@@ -10279,6 +10388,27 @@ impl App {
             deferred.adopted = adopted;
         }
         self.deferred_default_publications.push(deferred);
+    }
+
+    /// Seed the default cache from a migration that was written: one entry
+    /// per repository it looked at, with the fingerprint taken before its
+    /// gather and the row it decided, `None` for a left repository with no
+    /// row. Sets no message; the report's one message is held by the caller.
+    /// Called only on `Ok`, so a migration that returned an error publishes
+    /// nothing.
+    fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
+        let checked_at_ms = now_unix_ms();
+        for migrated in &report.repositories {
+            self.default_rows.insert(
+                migrated.repository,
+                DefaultCacheEntry {
+                    fingerprint: migrated.fingerprint.clone(),
+                    row: migrated.outcome.row().cloned(),
+                    checked_at_ms,
+                },
+            );
+        }
+        self.dirty = true;
     }
 
     /// Restore Phase A wrote: publish every staged default.
@@ -24483,7 +24613,10 @@ mod tests {
         // Competing writers: a resize that hides the shell, then an event.
         assert!(app.runtime_checkouts.contains_key(&main), "runtime");
         app.selected_id = Some(SelId::Checkout(main));
-        app.focus = Focus::Shell;
+        // Open the shell the way ctrl+\\ does: a tick drops Shell focus from
+        // a session with no live shell.
+        app.toggle_shell(true);
+        let shell_focused = app.focus == Focus::Shell;
         lp.terminal.backend_mut().resize(400, 12);
         // Sync the terminal's cached viewport, which step_with reads before
         // it draws, so this very step's sync_sizes sees 12 rows (review
@@ -24522,6 +24655,7 @@ mod tests {
         );
         assert!(timer_after_shown.is_some(), "the first frame starts it");
 
+        assert!(shell_focused, "the shell opened and took focus");
         assert_ne!(
             focus_after_resize,
             Focus::Shell,

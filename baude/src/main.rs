@@ -809,6 +809,9 @@ where
     // This reduces CPU/battery use by gating terminal writes.
     if app.dirty {
         terminal.draw(|frame| ui::draw(frame, app))?;
+        // The only place a drawn frame is known: start the front status
+        // notice's time from it.
+        app.note_frame_drawn();
         app.dirty = false;
         drew = true;
 
