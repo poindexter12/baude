@@ -236,6 +236,8 @@ fn migrate(
     let backup =
         persist::write_schema3_backup(source.state_path(), source.source_path(), source.bytes())
             .map_err(MigrationError::Backup)?;
+    #[cfg(any(test, feature = "test-support"))]
+    stop_at(MigrationStep::AfterBackup)?;
 
     let mut next = source.file().state.clone();
     let mut targets: Vec<(u64, u64, RepositoryKey, PathBuf, PathBuf)> = next
@@ -273,6 +275,8 @@ fn migrate(
             outcome,
         });
     }
+    #[cfg(any(test, feature = "test-support"))]
+    stop_at(MigrationStep::AfterTransitions)?;
 
     let staged = StateFile {
         schema_version: persist::SCHEMA_VERSION,
@@ -586,6 +590,31 @@ impl Drop for MigrationStopGuard {
 #[cfg(any(test, feature = "test-support"))]
 pub fn stop_migration_for_test(step: MigrationStep, action: StopAction) -> MigrationStopGuard {
     MigrationStopGuard(MIGRATION_STOP.with(|stop| stop.replace(Some((step, action)))))
+}
+
+/// Act on this thread's test stop when it names `step`.
+#[cfg(any(test, feature = "test-support"))]
+fn stop_at(step: MigrationStep) -> Result<(), MigrationError> {
+    let Some((at, action)) = MIGRATION_STOP.with(|stop| stop.borrow().clone()) else {
+        return Ok(());
+    };
+    if at != step {
+        return Ok(());
+    }
+    match action {
+        StopAction::Interrupt => Err(MigrationError::Interrupted(step)),
+        StopAction::Park { ready } => park_until_killed(&ready),
+    }
+}
+
+/// Write `ready`, then sleep until the process is killed. Shared with the
+/// persist parks so every kill test waits on the same signal.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn park_until_killed(ready: &std::path::Path) -> ! {
+    std::fs::write(ready, std::process::id().to_string()).expect("write the park's ready file");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
