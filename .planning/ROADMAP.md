@@ -223,7 +223,7 @@ Plans:
   4. `scripts/gate.sh` and `scripts/gate.sh --linux` pass on the final commit, release-please proposes 3.0.0, and the owner merges that release PR by hand
   5. Released v2.8.1's TUI and its daemon each refuse a state file Phase 25 migrated, checked separately against writable copies: a scratch XDG_CONFIG_HOME whose baude/ holds copies of a migrated state-<ws>.json and daemon-state-<ws>.json, with BAUDE_WORKSPACE=<ws> so each binary derives exactly the copied filename. The TUI, run locally with BAUDE_DAEMON_URL and BAUDE_AUTO_DAEMON unset and no config file so it attaches to no daemon, shows persistence is blocked: unsupported state schema version 4 in <path> and restores no session; then n with a scratch Git repository path is refused with a message starting repository admission failed: that contains that retained schema error, and that refusal is captured. The daemon prints daemon persistence blocked: unsupported state schema version 4 in <path>, restores 0 sessions, and its startup save is refused with save state: persistence is blocked after a state load failure, which is captured as the save-guard proof; separately, as an admission check that never reaches the save guard, POST /sessions for a scratch Git repository returns HTTP 503 with daemon persistence is blocked after a state load failure. After both checks each copy's bytes equal its bytes before them. Each process keeps running, which is what Phase 25 criterion 4 means by stops; the captured refusals are the evidence, never an unchanged file alone
 
-**Plans:** 12 plans
+**Plans:** 14 plans
 
 Plans:
 **Wave 1**
@@ -231,30 +231,34 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 26-02-PLAN.md — IN-01 on the wire and the phone: a demoted GET /rows note for held and removed defaults that survives an unchanged poll, a constant PWA label chosen by state, shell cache baude-v13
-- [ ] 26-03-PLAN.md — criterion 1 in the TUI: every pinning transition on a clone and a git init repository through tick_now and the production Enter, every resolution step with the remote's answer told apart from the fallback, a schema 3 migration and default reuse on the init shape, all read back from the state file and Git
-- [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 and the line 25 fix, and the checked squash message and PR body with its BEGIN_COMMIT_OVERRIDE block
+- [ ] 26-03-PLAN.md — criterion 1 in the TUI: the pinning walk on a clone and a git init repository through tick_now and the production Enter, the remote's answer told apart from the fallback, a schema 3 migration with real controls and default reuse on the init shape
+- [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 in README's own online and offline terms, the checked squash message and PR body, and the notes, merged and release-tree checks
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration attributed at the migration boundary and right on the first GET /rows, and every pinning transition through GET /rows
-- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0, built from their tags offline and keyed by commit, refuse a file the migration wrote, and the README downgrade step restores v2.9.0's saved session from a neutral launch directory against controls
+- [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration attributed at the migration boundary with current-schema and no-switch controls, and every pinning transition through GET /rows
+- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0 refuse a file the migration wrote, pairs bound to their sources and waited on their own frames, and the README downgrade restoring v2.9.0's saved session on both surfaces
+- [ ] 26-14-PLAN.md — criterion 1 completed: a route-by-shape matrix naming a TUI test for every resolution step, pinning transition and the migration on both shapes, with the eleven missing cells added
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check judging by predicted class with a model of production resolution, preflight and leak check, rehearsed on scratch pairs with ten negative cases, and the audited rows recorded privately for the owner
+- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check judging against a production preview on a private copy, stable ids, eight explicit dispositions, preflight and the backup destination check, rehearsed on scratch pairs
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message, the release text and the leak check guarded, the drills rerun on the candidate, scripts/gate.sh and scripts/gate.sh --linux between clean-tree checks on one recorded commit, then the owner's go
+- [ ] 26-13-PLAN.md — no private audit name in anything the push carries: a history scan of every new object, the tip redacted, and the unpublished history scrubbed with git filter-branch behind a backup ref
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 26-09-PLAN.md — re-entrant push: read-only readiness from the named resume state, the owner's choice on replacing merged PR #153's head, the force-with-lease push of the gated commit and the one v3.0 PR
+- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message, the release text and the history check guarded, the drills rerun on fresh pairs, scripts/gate.sh and scripts/gate.sh --linux between clean-tree checks on one recorded commit, then the owner's go
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, an isolated build of the gated commit, the owner's fail-closed preflight, tarball and before capture, the 3.0 launch per confirmed workspace, the read-only after check
+- [ ] 26-09-PLAN.md — re-entrant push: read-only readiness from the named resume state with write intents, the gated release text, the owner's choice on replacing merged PR #153's head, the force-with-lease push and the one v3.0 PR
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 26-11-PLAN.md — the owner squash-merges with a command pinned to the gated head; the merged tree and message are proven; release-please proposes 3.0.0
+- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, an isolated build, a dry-run preview, the owner's dispositions, preflight, authoritative preview, checked destination before the tarball, before capture, every listed file launched, the read-only after check
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 26-12-PLAN.md — the agent proves the 3.0.0 release PR's notes and four release builds on its final head, the owner merges it by hand pinned to that head, the tag, Release, notes and five checksummed assets are confirmed
+- [ ] 26-11-PLAN.md — the owner squash-merges with one command that checks main and pins the gated head; the merged tree and message are proven; release-please proposes 3.0.0
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 26-12-PLAN.md — the 3.0.0 release PR is proven metadata-only with the approved notes and four builds, the owner merges it with a guarded pinned command, and the tag tree, Release, notes and four checksummed archives are confirmed
 
 ## Progress
 
@@ -265,7 +269,7 @@ Plans:
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
 | 25. v3 State Migration | v3.0 | 7/7 | Complete    | 2026-12-07 |
-| 26. Validation and v3.0.0 Release | v3.0 | 0/12 | Planned | - |
+| 26. Validation and v3.0.0 Release | v3.0 | 0/14 | Planned | - |
 
 ## Backlog
 
