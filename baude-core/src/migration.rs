@@ -2513,9 +2513,48 @@ mod tests {
     /// the ordinary suite passes it as a no-op.
     #[test]
     fn crash_child_parks_at_a_step() {
-        let Some(_mode) = std::env::var_os(CHILD_MODE) else {
+        let Some(mode) = std::env::var_os(CHILD_MODE) else {
             return;
         };
+        let marker = |name: &str| {
+            PathBuf::from(
+                std::env::var_os(name).unwrap_or_else(|| panic!("the parent sets {name}")),
+            )
+        };
+        let root = marker(CHILD_ROOT);
+        let config = marker(CHILD_CONFIG);
+        let ready = marker(CHILD_READY);
+        let workspace = std::env::var(CHILD_WORKSPACE)
+            .unwrap_or_else(|_| panic!("the parent sets {CHILD_WORKSPACE}"));
+        let _redirect = testing::TestRedirect::new(&root);
+        let _identity = crate::workspace::override_for_test(
+            &persist::Config {
+                workspace: Some(workspace),
+                ..persist::Config::default()
+            },
+            None,
+        );
+        let load = || {
+            persist::load_for_workspace_strict_at(
+                &config,
+                "state",
+                crate::workspace::active(),
+                |_| unreachable!(),
+            )
+        };
+        match mode.to_str() {
+            Some("load") => {
+                let seen = match load() {
+                    Err(persist::LoadError::Locked {
+                        holder: Some(holder),
+                        ..
+                    }) => format!("locked by {holder}"),
+                    other => format!("not refused: {other:?}"),
+                };
+                std::fs::write(&ready, seen).expect("write the load result");
+            }
+            other => panic!("unknown child mode {other:?}"),
+        }
     }
 
     /// MIGR-02 concurrency: while this process holds the workspace lock from
