@@ -4796,6 +4796,12 @@ impl App {
             self.open_remote_remove(id);
             return;
         }
+        // A local removal saves this file, and after a failed load or
+        // migration that save would stamp schema 4 over it (review 25 CR-01).
+        if self.persistence_blocked {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
+            return;
+        }
         let Some(target) = self.removal_target_for_selection() else {
             self.set_message("Cannot remove: select a local row first.".into());
             return;
@@ -5216,6 +5222,16 @@ impl App {
         previewed: &baude_core::removal::RemovalReport,
     ) -> std::result::Result<RemoveProjectOutcome, RemoveProjectError> {
         use baude_core::removal::{self, PersistenceOutcome, RemovalTarget, RowKey};
+        // The save closure below writes the file directly, past
+        // `save_durable_status`, so it refuses here the way that function
+        // and the daemon's `begin_removal` do (review 25 CR-01).
+        if self.persistence_blocked {
+            return Err(RemoveProjectError::Persistence(
+                self.persistence_block_reason
+                    .clone()
+                    .unwrap_or_else(|| "persistence is blocked after a state load failure".into()),
+            ));
+        }
         let rows_before = self.visible_hierarchy_rows();
         let parent = match target {
             RemovalTarget::Checkout(_) => self.removal_target_repository(target),
@@ -25402,6 +25418,107 @@ mod tests {
         );
         assert_eq!(std::fs::read(&state_file).unwrap(), v2);
         assert_eq!(std::fs::read_link(&backup).ok(), Some(target));
+    }
+
+    /// Review 25 CR-01: after a migration that failed before replacement,
+    /// `D` on a repository row and its confirmation write nothing. The
+    /// state file keeps its v2 bytes at raw schema 3 and the backup stays
+    /// as the failure left it: absent when its own write failed, the v2
+    /// bytes when the schema 4 write failed. The confirm path refuses on
+    /// its own too, so a modal opened by any route cannot save.
+    #[test]
+    fn migration_failure_refuses_d_removal_and_leaves_schema_3() {
+        enum Failure {
+            Backup,
+            Save,
+        }
+        for failure in [Failure::Backup, Failure::Save] {
+            let name = match failure {
+                Failure::Backup => "migration-failure-d-backup",
+                Failure::Save => "migration-failure-d-save",
+            };
+            let fx = relaunch_fixture(name);
+            // Its session closed: a row with a persisted runtime and no live
+            // handle is refused by the removal's own preflight, which would
+            // hide the save this test is about.
+            let (_, repository, state_file, v2) = v2_drifted_main(&fx, false);
+            let backup = persist::backup_path_for(&state_file);
+
+            let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+            let fault = match failure {
+                Failure::Backup => {
+                    Some(persist::fault_backups_for_test(persist::BackupFault::Write))
+                }
+                Failure::Save => {
+                    app.migration_failure_for_test = Some(persist::AtomicFailure::Rename);
+                    None
+                }
+            };
+            app.restore();
+            drop(fault);
+            let blocked = app.persistence_blocked;
+            let backup_before = std::fs::read(&backup).ok();
+            let target = baude_core::removal::RemovalTarget::Repository(repository);
+            let preview =
+                baude_core::removal::preview_removal(&app.repository_state, target).unwrap();
+
+            app.selected_id = Some(SelId::Repository(repository));
+            app.focus = Focus::Sidebar;
+            app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+            flush_sidebar_gate(&mut app);
+            let opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+            let refusal = last_message(&app).map(str::to_owned);
+            if opened {
+                confirm(&mut app);
+            }
+            let after_key = std::fs::read(&state_file).unwrap();
+            let after_key_schema = baude_core::testing::raw_schema_version(&state_file);
+
+            let direct = app.confirm_remove_project(target, &preview);
+            let kept = app
+                .repository_state
+                .repositories
+                .iter()
+                .any(|saved| saved.key == repository);
+            kill_all_and_reap(&mut app);
+
+            assert!(blocked, "{name}: persistence is blocked");
+            assert_eq!(
+                after_key_schema, 3,
+                "{name}: D and its confirmation stamped schema {after_key_schema}"
+            );
+            assert!(after_key == v2, "{name}: D wrote nothing");
+            assert!(!opened, "{name}: D opened no confirmation");
+            assert_eq!(
+                refusal.as_deref(),
+                Some(super::PERSISTENCE_ACTION_REFUSAL),
+                "{name}: D says why"
+            );
+            assert!(
+                matches!(&direct, Err(super::RemoveProjectError::Persistence(_))),
+                "{name}: the confirm path refuses on its own: {direct:?}"
+            );
+            assert!(kept, "{name}: the repository is still in memory");
+            assert_eq!(
+                baude_core::testing::raw_schema_version(&state_file),
+                3,
+                "{name}: still schema 3"
+            );
+            assert!(
+                std::fs::read(&state_file).unwrap() == v2,
+                "{name}: the v2 bytes"
+            );
+            assert!(
+                std::fs::read(&backup).ok() == backup_before,
+                "{name}: the backup is as the failure left it"
+            );
+            match failure {
+                Failure::Backup => assert!(!backup.exists(), "{name}: no backup"),
+                Failure::Save => {
+                    assert!(backup_before == Some(v2), "{name}: the backup holds v2")
+                }
+            }
+        }
     }
 
     /// Review L34@fdd35d1: a read-back failure after replacement makes no
