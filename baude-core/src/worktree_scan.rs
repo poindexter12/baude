@@ -329,6 +329,10 @@ struct StateInventory {
 /// workspace segment.
 const STATE_BASES: [&str; 2] = ["daemon-state", "state"];
 
+/// The suffix the v3 migration appends to a state file's name for the schema 3
+/// backup it keeps beside it, `persist::backup_path_for` (D-BACKUP).
+const BACKUP_SUFFIX: &str = ".schema3.bak";
+
 /// A workspace name is filesystem- and URL-safe by construction
 /// (`workspace::sanitize`), so anything outside `[A-Za-z0-9_-]` in a filename
 /// segment is not a workspace and the file is not a state file we can attribute.
@@ -365,6 +369,10 @@ fn state_inventory(
     // exist under two different filenames, and the one a fresh install writes.
     let mut workspaces = std::collections::BTreeSet::new();
     workspaces.insert(crate::workspace::DEFAULT.to_string());
+    // The exact backup names the listing showed. baude never removes a backup,
+    // so one listed here that has no entry when it is read is an observation
+    // the scan could not complete, never a clean absence (review L69@fdd35d1).
+    let mut listed_backups: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // Half one of the union: names discovered in the config directory. A
     // workspace can hold records and own no directory under the base.
@@ -384,6 +392,12 @@ fn state_inventory(
                     ConfigEntry::Irrelevant => {}
                     ConfigEntry::State { workspace } => {
                         workspaces.insert(workspace);
+                    }
+                    // A backup-only workspace is still derived and read: the
+                    // backup alone can name its worktrees.
+                    ConfigEntry::Backup { workspace } => {
+                        workspaces.insert(workspace);
+                        listed_backups.insert(name.to_string());
                     }
                     ConfigEntry::Ambiguous => unattributable(
                         config_dir.join(name),
@@ -443,7 +457,7 @@ fn state_inventory(
             for file in names {
                 files_checked.push(file.clone());
                 match crate::persist::load_named_at(config_dir, &file) {
-                    Ok(crate::persist::NamedLoad::Missing) => files_absent.push(file),
+                    Ok(crate::persist::NamedLoad::Missing) => files_absent.push(file.clone()),
                     // A workspace never opened under v3 is still at schema 3;
                     // its rows are references all the same.
                     Ok(crate::persist::NamedLoad::Unmigrated(loaded))
@@ -460,6 +474,15 @@ fn state_inventory(
                         detail: error.to_string(),
                     }),
                 }
+                backup_references(
+                    config_dir,
+                    workspace,
+                    &file,
+                    &listed_backups,
+                    &mut files_checked,
+                    &mut references,
+                    &mut uncertainty,
+                );
             }
         }
     }
@@ -490,6 +513,14 @@ enum ConfigEntry {
     /// Exactly a filename [`crate::workspace::Workspace`] derives, for this
     /// workspace.
     State { workspace: String },
+    /// Exactly `<derived state filename>.schema3.bak`, the backup the v3
+    /// migration keeps for this workspace.
+    ///
+    /// A backup is a reference source, not noise and not uncertainty. It is
+    /// never deleted, and copying it back over the state file is the documented
+    /// downgrade, which restores every row it names; a worktree only the backup
+    /// names must still exist when that happens (D-BACKUP, RESEARCH A5).
+    Backup { workspace: String },
     /// State-like but attributable to no derived filename, so it is never read
     /// and its contents are unknown. Uncertainty, not noise.
     Ambiguous,
@@ -520,6 +551,15 @@ fn classify_config_entry(name: &str) -> ConfigEntry {
     if hidden {
         return ConfigEntry::Ambiguous;
     }
+    // A migration backup is the exact derived name plus the suffix. Anything
+    // that only resembles one, such as `.schema3.bak.old` or `.schema2.bak`,
+    // falls through to the rules below and stays Ambiguous; the hidden temps
+    // the backup and the migration write leave behind were refused above.
+    if let Some(state_name) = name.strip_suffix(BACKUP_SUFFIX) {
+        if let ConfigEntry::State { workspace } = classify_config_entry(state_name) {
+            return ConfigEntry::Backup { workspace };
+        }
+    }
     let rest = &stem[base.len()..];
     if rest == ".json" {
         // The legacy un-suffixed form, which only the default workspace has.
@@ -538,6 +578,60 @@ fn classify_config_entry(name: &str) -> ConfigEntry {
         // construction, and the over-caution costs a refused removal rather
         // than an unrecoverable one.
         _ => ConfigEntry::Ambiguous,
+    }
+}
+
+/// Judge `<file>.schema3.bak`, the migration backup of one derived state
+/// file, and collect what it names for `workspace`.
+///
+/// The read is [`crate::persist::read_schema3_backup`], the rule the backup
+/// writer itself applies: no symlink is followed, and only a regular file
+/// that parses strictly at schema 3 and validates is usable. An entry the
+/// writer would refuse to keep must never count as absent here, because an
+/// absence it cannot prove would let a complete inventory clear a worktree a
+/// downgrade still needs (review L74@82942f6, L80@82942f6).
+///
+/// Every listed backup is judged here: `Backup { workspace }` is produced only
+/// for `<derived name><suffix>` of a name `State { workspace }` covers, and that
+/// derived name is in the set this is called for.
+fn backup_references(
+    config_dir: &Path,
+    workspace: &str,
+    file: &str,
+    listed_backups: &std::collections::BTreeSet<String>,
+    files_checked: &mut Vec<String>,
+    references: &mut Vec<StateReference>,
+    uncertainty: &mut Vec<Evidence>,
+) {
+    let path = crate::persist::backup_path_for(&config_dir.join(file));
+    let name = format!("{file}{BACKUP_SUFFIX}");
+    let listed = listed_backups.contains(&name);
+    match crate::persist::read_schema3_backup(&path) {
+        // No entry and never listed: no migration has run for this file,
+        // which is the normal case and recorded nowhere.
+        Ok(None) if !listed => {}
+        Ok(None) => {
+            files_checked.push(name);
+            uncertainty.push(Evidence::StateUnreadable {
+                source: path,
+                workspace: workspace.to_string(),
+                detail: "the backup was listed in the config directory but had no entry when \
+                         it was read; baude never removes a backup, so what it names is unknown"
+                    .to_string(),
+            });
+        }
+        Ok(Some(backup)) => {
+            files_checked.push(name);
+            collect_references(workspace, &backup.state, &path, references, uncertainty);
+        }
+        Err(error) => {
+            files_checked.push(name);
+            uncertainty.push(Evidence::StateUnreadable {
+                source: path,
+                workspace: workspace.to_string(),
+                detail: error.to_string(),
+            });
+        }
     }
 }
 
