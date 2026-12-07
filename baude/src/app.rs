@@ -24902,7 +24902,7 @@ mod tests {
         first.admit_repository(&fx.repo).expect("healthy admission");
         let healthy_main = row_at_path(&first, &fx.repo).expect("healthy main").key;
         assert!(first.runtime_checkouts.contains_key(&healthy_main));
-        let mut repository_of = |first: &mut App, repo: &Path| {
+        let repository_of = |first: &mut App, repo: &Path| {
             first.admit_repository(repo).expect("admission");
             let main = row_at_path(first, repo).expect("main row").key;
             if first.runtime_checkouts.contains_key(&main) {
