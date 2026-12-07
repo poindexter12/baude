@@ -157,6 +157,10 @@ pub enum MigrationError {
         backup: PathBuf,
         reason: String,
     },
+    /// A test stop from [`stop_migration_for_test`] ended the run at `step`,
+    /// as a crash there would: nothing after the step ran.
+    #[cfg(any(test, feature = "test-support"))]
+    Interrupted(MigrationStep),
 }
 
 impl MigrationError {
@@ -166,6 +170,9 @@ impl MigrationError {
         match self {
             Self::Backup(_) | Self::Save { .. } => true,
             Self::Unconfirmed { .. } => false,
+            // Both steps come before the one write.
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Interrupted(_) => true,
         }
     }
 }
@@ -190,6 +197,8 @@ impl std::fmt::Display for MigrationError {
                 path.display(),
                 backup.display()
             ),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Interrupted(step) => write!(f, "the migration was stopped by a test at {step:?}"),
         }
     }
 }
@@ -524,6 +533,59 @@ impl Drop for ReadBackFaultGuard {
 #[cfg(any(test, feature = "test-support"))]
 pub fn fail_read_back_for_test() -> ReadBackFaultGuard {
     ReadBackFaultGuard(FAIL_READ_BACK.with(|fail| fail.replace(true)))
+}
+
+/// A point inside [`migrate_default_rows`] where [`stop_migration_for_test`]
+/// can end the run.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationStep {
+    /// Right after the backup is secured, before any transition.
+    AfterBackup,
+    /// Right after the last transition is computed, before the write.
+    AfterTransitions,
+}
+
+/// What a stop does once the migration reaches its step.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StopAction {
+    /// Return [`MigrationError::Interrupted`] with nothing else done.
+    Interrupt,
+    /// Write the `ready` file, then sleep until the process is killed, so a
+    /// parent test can SIGKILL a child parked at the step.
+    Park { ready: PathBuf },
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static MIGRATION_STOP: std::cell::RefCell<Option<(MigrationStep, StopAction)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends a test stop when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the stop lasts only while the guard is alive"]
+pub struct MigrationStopGuard(Option<(MigrationStep, StopAction)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for MigrationStopGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        MIGRATION_STOP.with(|stop| *stop.borrow_mut() = previous);
+    }
+}
+
+/// Stop every migration on this thread at `step` until the guard drops.
+///
+/// An interrupt models a crash at that step: nothing after it runs, no
+/// cleanup included, and the next load starts from the file on disk, which
+/// is still the schema 3 file because both steps come before the one write
+/// (D-CRASH). A park models the same crash for a real kill: the parent test
+/// waits for `ready` and sends SIGKILL to the parked child.
+#[cfg(any(test, feature = "test-support"))]
+pub fn stop_migration_for_test(step: MigrationStep, action: StopAction) -> MigrationStopGuard {
+    MigrationStopGuard(MIGRATION_STOP.with(|stop| stop.replace(Some((step, action)))))
 }
 
 #[cfg(test)]
@@ -1898,5 +1960,141 @@ mod tests {
         let from_daemon = describe("config-daemon", &daemon);
         assert_eq!(from_tui, from_daemon);
         assert_eq!(from_tui.0, DefaultState::NotCreated);
+    }
+
+    // ---- plan 25-06: a stop or a kill at any step relaunches to the same end ----
+
+    /// One v2 state written to two state roots over the same clone:
+    /// `reference`, migrated with no stop, and `crashed`, stopped and rerun.
+    struct CrashPair {
+        reference_config: PathBuf,
+        reference_path: PathBuf,
+        config: PathBuf,
+        path: PathBuf,
+        /// The v2 bytes both roots start from.
+        original: Vec<u8>,
+    }
+
+    impl CrashPair {
+        fn new(f: &Fixture, label: &str, state: &RepositoryState) -> Self {
+            let (reference_config, reference_path, reference_bytes) =
+                v2_file(f, &format!("reference-{label}"), state);
+            let (config, path, original) = v2_file(f, &format!("crashed-{label}"), state);
+            assert_eq!(reference_bytes, original);
+            Self {
+                reference_config,
+                reference_path,
+                config,
+                path,
+                original,
+            }
+        }
+
+        /// Migrate the reference root with no stop and release its lock.
+        fn reference(&self) -> MigrationReport {
+            let report = migrate_default_rows(&load_source(&self.reference_config))
+                .expect("the uninterrupted run migrates");
+            persist::release_state_lock_for_test(&self.reference_path);
+            report
+        }
+
+        fn backup(&self) -> PathBuf {
+            persist::backup_path_for(&self.path)
+        }
+
+        /// The crashed root after its rerun: byte-equal to the reference,
+        /// the backup the v2 bytes, and no temp of any writer left in
+        /// either root.
+        fn assert_matches_reference(&self) {
+            assert_eq!(
+                String::from_utf8(std::fs::read(&self.path).unwrap()).unwrap(),
+                String::from_utf8(std::fs::read(&self.reference_path).unwrap()).unwrap(),
+                "the rerun's file is byte-equal to the uninterrupted run's"
+            );
+            assert_eq!(testing::raw_schema_version(&self.path), 4);
+            assert_eq!(
+                std::fs::read(self.backup()).unwrap(),
+                self.original,
+                "the backup is the v2 bytes"
+            );
+            assert_no_temps(&self.config);
+            assert_no_temps(&self.reference_config);
+        }
+    }
+
+    /// No `.schema3.bak.tmp-`, `.schema4.tmp-` or ordinary `.tmp-` entry.
+    fn assert_no_temps(config: &Path) {
+        let names = entries(config);
+        assert!(
+            names.iter().all(|name| !name.contains(".tmp-")),
+            "a temp was left behind: {names:?}"
+        );
+    }
+
+    /// The case (a) shape over a real clone: the main checkout's
+    /// `PrimaryDefault` row followed a switch to a feature branch.
+    fn followed_main(f: &Fixture) -> (DefaultRowRepo, RepositoryState) {
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let (mut state, _) = admitted_state(&repo);
+        testing::git_in(
+            &repo.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        testing::drift_like_v2(&mut state);
+        (repo, state)
+    }
+
+    /// MIGR-02 tracer: a stop right after the backup is published, before any
+    /// transition, costs nothing. The file is still the v2 bytes, the next
+    /// load is still a schema 3 load, and the rerun keeps the backup and ends
+    /// byte-equal to an uninterrupted run over the same clone.
+    #[test]
+    fn crash_after_backup_then_relaunch_matches_an_uninterrupted_run() {
+        let f = Fixture::new("migration-crash-after-backup");
+        let (repo, state) = followed_main(&f);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let pair = CrashPair::new(&f, "after-backup", &state);
+        let reference = pair.reference();
+
+        let stopped = {
+            let _stop = stop_migration_for_test(MigrationStep::AfterBackup, StopAction::Interrupt);
+            migrate_default_rows(&load_source(&pair.config))
+        };
+        let error = match stopped {
+            Ok(report) => panic!(
+                "the stop at AfterBackup did not stop the migration; it completed: {}",
+                report.message()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                MigrationError::Interrupted(MigrationStep::AfterBackup)
+            ),
+            "{error:?}"
+        );
+        assert!(error.still_schema3());
+        assert_eq!(
+            std::fs::read(&pair.path).unwrap(),
+            pair.original,
+            "the stop left the v2 bytes"
+        );
+        assert_eq!(std::fs::read(pair.backup()).unwrap(), pair.original);
+
+        let report = migrate_default_rows(&load_source(&pair.config))
+            .expect("the relaunch's migration completes");
+        persist::release_state_lock_for_test(&pair.path);
+
+        assert!(!report.backup_written, "the first backup is kept");
+        pair.assert_matches_reference();
+        assert_eq!(
+            report.state.checkouts.len(),
+            reference.state.checkouts.len()
+        );
+        assert_eq!(report.moved(), reference.moved());
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
     }
 }
