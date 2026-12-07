@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
-current_plan: 3
+current_plan: 4
 status: executing
-stopped_at: Completed 25-02-PLAN.md
-last_updated: "2026-12-06T22:51:48.781Z"
+stopped_at: Completed 25-03-PLAN.md
+last_updated: "2026-12-07T01:26:22.343Z"
 last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: b2ad9471fbea17b50be7457cf39c1de6f0ebfcb3
+state_head: 18489ba6a06b8060eaa04a0433e43534d6d48ed6
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 17
+  completed_plans: 18
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 7
 Status: Ready to execute
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
@@ -154,6 +154,7 @@ Progress: [█████░░░░░] 50%
 | Phase 24 P08 | 16min | 2 tasks | 3 files |
 | Phase 25 P01 | 23h 2m wall clock | 3 tasks | 9 files |
 | Phase 25 P02 | 53 min | 3 tasks | 3 files |
+| Phase 25 P03 | 87 min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -404,6 +405,8 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: 25-02: an Unresolved default counts as left whatever was demoted; Held and Removed count as left only after a PrimaryDefault demotion, so an already-held default with nothing to move stays Unchanged
 - [Phase 25]: 25-02: the left clauses live in the one shared MigrationReport::message, so the TUI shows the same left names and reasons the daemon logs
 - [Phase 25]: 25-02: the schema 3 golden comes from the v2.8.1 tag, commit 0c64963, built in a scratch worktree; its builder and capture test are in 25-02-SUMMARY.md
+- [Phase 25]: 25-03: a name ending in .schema3.bak is a Backup only when its prefix classifies as a derived State name; otherwise the existing rules apply, so look-alikes stay Ambiguous
+- [Phase 25]: 25-03: the scanner judges every derived backup with read_schema3_backup, and a listed backup with no entry at read time is StateUnreadable
 
 ### Pending Todos
 
@@ -509,8 +512,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-06T22:51:48.498Z
-Stopped at: Completed 25-02-PLAN.md
+Last session: 2026-12-07T01:26:21.892Z
+Stopped at: Completed 25-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

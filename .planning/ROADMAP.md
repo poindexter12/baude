@@ -189,7 +189,7 @@ Plans:
   3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
   4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
 
-**Plans:** 2/7 plans executed
+**Plans:** 3/7 plans executed
 
 Plans:
 **Wave 1**
@@ -197,7 +197,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 25-02-PLAN.md — per-repository outcomes over every audit shape, held and unresolved counted as left, record-stage rollback, the one four-form message, the schema 3 golden produced at v2.8.1
-- [ ] 25-03-PLAN.md — leak scanner reads the `.schema3.bak` backup by the writer's usable-backup rule as a reference source, and unmigrated schema 3 files; unusable backups, look-alikes and crash temps stay uncertain
+- [x] 25-03-PLAN.md — leak scanner reads the `.schema3.bak` backup by the writer's usable-backup rule as a reference source, and unmigrated schema 3 files; unusable backups, look-alikes and crash temps stay uncertain
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 25-04-PLAN.md — TUI: seeded defaults with no tick, one message in its own status-notice slot held from its first drawn frame and queued behind restore errors kept apart from progress, left reasons in the info modal, failure blocks with the right hint ahead of every recovery, no second migration
@@ -232,7 +232,7 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
-| 25. v3 State Migration | v3.0 | 2/7 | In Progress | - |
+| 25. v3 State Migration | v3.0 | 3/7 | In Progress | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
 ## Backlog
