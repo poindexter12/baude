@@ -912,11 +912,15 @@ fn atomic_save_current(
         }
         file.sync_all()?;
         drop(output.take());
+        #[cfg(any(test, feature = "test-support"))]
+        park_save_at(SavePark::AfterTempSync);
         if failure == Some(AtomicFailure::Rename) {
             anyhow::bail!("injected rename failure");
         }
         std::fs::rename(&temporary, &destination)?;
         replacement_committed = true;
+        #[cfg(any(test, feature = "test-support"))]
+        park_save_at(SavePark::AfterRename);
         if failure == Some(AtomicFailure::DirectorySync) {
             anyhow::bail!("injected directory sync failure");
         }
@@ -1173,6 +1177,16 @@ impl Drop for SaveParkGuard {
     fn drop(&mut self) {
         let previous = self.0.take();
         SAVE_PARK.with(|park| *park.borrow_mut() = previous);
+    }
+}
+
+/// Park here when this thread's save park names `point`.
+#[cfg(any(test, feature = "test-support"))]
+fn park_save_at(point: SavePark) {
+    if let Some((at, ready)) = SAVE_PARK.with(|park| park.borrow().clone()) {
+        if at == point {
+            park_until_killed(&ready);
+        }
     }
 }
 
@@ -1464,6 +1478,14 @@ pub fn write_schema3_backup(
             output.write_all(&bytes[..bytes.len() / 2])?;
             output.flush()?;
             return Err(std::io::Error::other("injected kill mid temp write"));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((BackupPark::MidTempWrite, ready)) =
+            BACKUP_PARK.with(|park| park.borrow().clone())
+        {
+            output.write_all(&bytes[..bytes.len() / 2])?;
+            output.flush()?;
+            park_until_killed(&ready);
         }
         output.write_all(bytes)?;
         output.flush()?;
