@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 25-03-PLAN.md
-last_updated: "2026-12-07T01:26:22.343Z"
+stopped_at: Completed 25-04-PLAN.md
+last_updated: "2026-12-07T03:35:27.591Z"
 last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 18489ba6a06b8060eaa04a0433e43534d6d48ed6
+state_head: 010d8d1bae726d3fa6408c7a127c2f735d3e2542
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 18
+  completed_plans: 19
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 7
 Status: Ready to execute
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
@@ -155,6 +155,7 @@ Progress: [█████░░░░░] 50%
 | Phase 25 P01 | 23h 2m wall clock | 3 tasks | 9 files |
 | Phase 25 P02 | 53 min | 3 tasks | 3 files |
 | Phase 25 P03 | 87 min | 2 tasks | 1 files |
+| Phase 25 P04 | 1h 49m | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -407,6 +408,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: 25-02: the schema 3 golden comes from the v2.8.1 tag, commit 0c64963, built in a scratch worktree; its builder and capture test are in 25-02-SUMMARY.md
 - [Phase 25]: 25-03: a name ending in .schema3.bak is a Backup only when its prefix classifies as a derived State name; otherwise the existing rules apply, so look-alikes stay Ambiguous
 - [Phase 25]: 25-03: the scanner judges every derived backup with read_schema3_backup, and a listed backup with no entry at read time is StateUnreadable
+- [Phase 25]: 25-04: the TUI seeds its default cache from the migration report and draws the one announcement from a status-notice slot whose TTL starts at the first frame step_with reports drawn
+- [Phase 25]: 25-04: every restore error goes through note_restore_error and is queued ahead of the announcement
+- [Phase 25]: 25-04: a failed Phase B release is tracked by session id and skipped, because the killed PTY stays marked gated
 
 ### Pending Todos
 
@@ -512,8 +516,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-07T01:26:21.892Z
-Stopped at: Completed 25-03-PLAN.md
+Last session: 2026-12-07T03:35:26.756Z
+Stopped at: Completed 25-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
