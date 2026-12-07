@@ -600,6 +600,20 @@
       + `${status !== "" ? `<div class="line2">${status}</div>` : ""}</div></div>`;
   }
 
+  // Why the v3 state migration left the repository with no default row, as a
+  // line of its own, or nothing. GET /rows carries `migration` only for such a
+  // repository and drops it once a default is published, so a phone-only user
+  // reads the reason under the heading whether or not the checkout is active.
+  // The same markup shape as defaultLine, so the stylesheet needs no change.
+  function migrationLine(removal, repository) {
+    const note = repository.migration;
+    if (!isRecord(note) || !nonEmptyString(note.reason)) return "";
+    const esc = removal.escapeHtml;
+    return `<div class="rowwrap pendingdefault migrationleft"><div class="rowline">`
+      + `<div class="line1"><span class="role">migration</span>left as it was</div>`
+      + `<div class="line2">${esc(note.reason)}</div></div></div>`;
+  }
+
   // One row: its card when it has a live session the page knows, else its
   // name and path, then what it is, then its remove control.
   //
@@ -648,6 +662,7 @@
         + `${removeControl(removal, "repository", repository.repository_key, repository.display_name)}`
         + `</div>`;
       html += defaultLine(removal, repository);
+      html += migrationLine(removal, repository);
       const described = isRecord(repository.default);
       for (const checkout of archivedLast(repository.checkouts)) {
         const label = described ? describedLabel(repository, checkout) : roleLabel(checkout.role);

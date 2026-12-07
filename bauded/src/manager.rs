@@ -991,6 +991,15 @@ pub struct Manager {
     /// `publish_default` and the failure memo, made due by
     /// `forget_default_row`; `rows()` reads it and nothing else.
     default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
+    /// The reason of every repository the migration left with no default
+    /// row, the case a gather failure produces, served as the `GET /rows`
+    /// `migration` note. A held or unresolved repository is not recorded
+    /// here: it already carries its reason in `default.reason`, as Phase 24
+    /// serves it, and a second copy would only repeat it. Filled only by
+    /// `seed_migrated_defaults`; `publish_default` drops a repository's
+    /// entry, because a newly decided default supersedes what the
+    /// migration found.
+    migration_left: HashMap<RepositoryKey, String>,
     /// Test-only: where the next poll passes park, and the gate they wait on.
     #[cfg(test)]
     default_poll_pause_for_test: Option<(DefaultPollPoint, RemovalPauseForTest)>,
@@ -1075,6 +1084,26 @@ pub struct RepositoryRowView {
     pub checkouts: Vec<CheckoutRowView>,
     /// The repository's default row; see [`DefaultRowView`].
     pub default: Option<DefaultRowView>,
+    /// Why the v3 state migration left this repository with no default
+    /// row; see [`MigrationNoteView`]. A client draws `migration · left as
+    /// it was` and the reason under the repository heading. The key is
+    /// present only for a repository the migration left with no default
+    /// row, and gone once a default is published for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration: Option<MigrationNoteView>,
+}
+
+/// The `migration` object of a `GET /rows` repository entry.
+///
+/// - `state`: always `left`.
+/// - `reason`: the public text the migration recorded, never Git's stderr.
+///
+/// A held or unresolved repository carries no note: its `default` already
+/// carries the reason.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct MigrationNoteView {
+    pub state: &'static str,
+    pub reason: String,
 }
 
 /// The `default` object of a `GET /rows` repository entry: the flat wire
@@ -1494,6 +1523,7 @@ impl Manager {
             remote_query_bound: git::REMOTE_QUERY_BOUND,
             default_refreshes: DefaultRefreshSlots::new(MAX_CONCURRENT_DEFAULT_REFRESHES),
             default_rows: HashMap::new(),
+            migration_left: HashMap::new(),
             #[cfg(test)]
             default_poll_pause_for_test: None,
             #[cfg(test)]
@@ -2633,6 +2663,7 @@ impl Manager {
                             .and_then(|entry| entry.row.as_ref()),
                     )
                     .map(DefaultRowView::from),
+                    migration: self.migration_note_view(repository.key),
                 }
             })
             .collect();
@@ -5977,6 +6008,12 @@ impl Manager {
     /// was not written. Publishes no event.
     fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
         for migrated in &report.repositories {
+            if let baude_core::migration::RepositoryMigration::Left { row: None, reason } =
+                &migrated.outcome
+            {
+                self.migration_left
+                    .insert(migrated.repository, reason.clone());
+            }
             self.default_rows.insert(
                 migrated.repository,
                 DefaultCacheEntry {
@@ -5986,6 +6023,17 @@ impl Manager {
                 },
             );
         }
+    }
+
+    /// The `GET /rows` migration note for `repository`: read from
+    /// `migration_left` alone, so `rows` stays a pure read.
+    fn migration_note_view(&self, repository: RepositoryKey) -> Option<MigrationNoteView> {
+        self.migration_left
+            .get(&repository)
+            .map(|reason| MigrationNoteView {
+                state: "left",
+                reason: reason.clone(),
+            })
     }
 
     /// The one place a cache entry and its notices become visible. Called
@@ -6001,6 +6049,7 @@ impl Manager {
         notices: &[DefaultNotice],
     ) {
         self.default_rows.insert(repository, entry);
+        self.migration_left.remove(&repository);
         let name = self.repository_display_name(repository);
         for notice in notices {
             self.publish(DaemonEvent::DefaultRowMoved(DefaultRowMovedEvent {
