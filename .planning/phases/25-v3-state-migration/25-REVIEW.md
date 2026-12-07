@@ -1,154 +1,145 @@
 ---
 phase: 25-v3-state-migration
-reviewed: 2026-12-07T05:49:57Z
+reviewed: 2026-12-07T07:30:00Z
+iteration: 2
 depth: standard
-files_reviewed: 16
+files_reviewed: 4
 files_reviewed_list:
-  - baude-core/src/lib.rs
-  - baude-core/src/migration.rs
-  - baude-core/src/persist.rs
-  - baude-core/src/testing.rs
-  - baude-core/src/worktree_scan.rs
-  - baude-core/testdata/schema3-golden.json
   - baude/src/app.rs
   - baude/src/main.rs
-  - baude/src/ui.rs
-  - bauded/src/api.rs
-  - bauded/src/manager.rs
-  - bauded/src/web.rs
-  - bauded/web/removal-controller.js
-  - bauded/web/sw.js
-  - bauded/web/tests/removal-controller.test.js
-  - scripts/gate.sh
+  - baude-core/src/persist.rs
+  - baude-core/testdata/schema3-golden-v2.9.0.json
 findings:
-  critical: 1
-  warning: 3
-  info: 5
-  total: 9
-  necessity: 1
+  critical: 0
+  warning: 1
+  info: 3
+  total: 4
+  necessity: 0
 status: issues_found
 ---
 
-# Phase 25: Code Review Report
+# Phase 25: Code Review Report, iteration 2
 
-**Reviewed:** 2026-12-07T05:49:57Z
-**Depth:** standard, with cross-file tracing between baude-core, the TUI and the daemon
-**Files Reviewed:** 16
+**Reviewed:** 2026-12-07T07:30:00Z
+**Depth:** standard, with call-path tracing into `bauded/src/manager.rs`, `baude-core/src/persist.rs` and `baude-core/src/worktree_scan.rs`
+**Files Reviewed:** 4
 **Status:** issues_found
 
 ## Summary
 
-Scope is `9dca657..HEAD` with `.planning/` excluded: 16 files. Locked decisions came from `25-CONTEXT.md`. `./CLAUDE.md` was applied too, mainly its fixture-realism rule.
+Scope is `git diff 5fbd86b..06ae079 -- . ':!.planning'`, the four fix commits 75d5afb, e0f9afd, d2f7ff6 and 06ae079. The iteration-1 findings were read from this file at 5fbd86b, and the fixer's open decisions from `25-REVIEW-FIX.md`. Repo rules from `CLAUDE.md` were applied: fixture realism, and unpiped exit codes for every test run.
 
-The core is sound. Backup publication only ever makes the backup name appear whole: a `create_new` temp is synced, then published with `hard_link` or with `renamex_np`/`renameat2` using the no-replace flag, then the directory is fsynced. The schema 4 write goes through the atomic writer in its own `schema4.` temp namespace and is read back afterwards. Leftovers are swept only by `write_schema3_backup`, `save_migrated` and the schema 4 arm of `load_for_workspace_strict_at`, and each runs under the workspace lock. Per-repository rollback is correct: `apply_default_transition` and `record_reverified_rows` each work on a clone and pass `validate_for_save`, and `validate_for_save` is exactly `validate()` plus `validate_lifecycle_views()`, so the final save cannot refuse a state that every stage accepted. The scanner reads backups through `read_schema3_backup`, which takes no lock and writes nothing. A backup that was listed and then disappeared counts as uncertainty, and hidden temps fall into the Ambiguous class. In the PWA, `migrationLine` passes the reason through `escapeHtml`, which escapes `& < > " '`, and the test covers a hostile reason. On the daemon side, every path that can save is gated on `persistence_blocked`: `save_checked`, `begin_removal`, `admit`, `reopen_checkout`, `restart` and `poll_default_rows`.
+All four iteration-1 findings are fixed in the code. Each fix was confirmed by tracing the code paths, not by reading the fix report. Targeted tests were run with `cargo nextest run --workspace -E 'test(/migration_failure_refuses_d_removal_and_leaves_schema_3|migration_failure_after_replacement_is_a_degraded_success|migration_failure_degraded_with_a_reopened_row_draws_the_failure|migration_first_draw_failure_saves_nothing_on_exit|schema3_golden_bytes_are_what_v2_|restore_save_failure_kills_paused_children/)'`. The exit code was 0, with 7 of 7 passed. No regression was found in the fixes themselves.
 
-The blocker is in the TUI. This phase is the first to leave populated rows in memory while persistence is blocked, and the `D` remove-project path never checks the block. After a failed migration, its direct save closure stamps schema 4 over the unmigrated file. Without a backup, the only way back to v2 is gone. Two warnings are new failure paths into the same "schema 4 without migration or announcement" outcome or into a silent degraded state. The third is a golden fixture that models a friendlier world than real v2 files.
+One Warning remains. It is the fixer's open decision 2, which is pre-existing and was not introduced by these commits. The Info items cover the missing persistence backstop (open decision 1), the WR-01 text sharing the single restore-error slot, and golden coverage that is still partial.
 
-Pre-existing versus phase-added is stated on each finding.
+### Iteration-1 findings: status
+
+| ID | Status | Evidence |
+|----|--------|----------|
+| CR-01 | **Fixed** | See the enumeration below. Both direct state writers in the TUI now refuse while persistence is blocked. |
+| WR-01 | **Fixed** | `app.rs:2104-2114`. `report.degraded` goes through `note_restore_error` with `source.state_path()`, which is the primary path the migration wrote, including for a legacy-source load. `queue_restore_notices` at `app.rs:5938-5951` pushes `restore_error` ahead of `migration_message`. Both tests now drive the loop without calling `app.save()` by hand. One residual is IN-07: the text shares the single restore-error slot. |
+| WR-02 | **Fixed** | `main.rs:811-813`. `await_restore()` runs as the first statement of `step_with`, before any fallible call, and `run` calls nothing fallible before `step`. `save_durable_status` refuses while `awaiting_restore` is set (`app.rs:2725-2729`). `restore()` clears the flag only after a load arm has installed state (`app.rs:2175`). The `Err` arms return earlier with `persistence_blocked` set, which is checked first. `shut_down` keeps the original order: save first, then `kill_all`. |
+| WR-03 | **Fixed** | Every shape the finding asked for is in `schema3_realistic_golden_state`: protected rows with causes, `RepositoryHealth::Unavailable`, `archived_by_user`, `resume_id`, `shell_open: true`, `ever_launched: true`, and owned runtimes. The test names v2.9.0, and `git log -1 v2.9.0` is b0d65d9, which matches the report. `git diff v2.9.0 06ae079 -- baude-core/src/repository.rs` is empty. The golden is deterministic: every value is a fixed literal, keys come from the state's own counters, and `repository.rs` uses `HashMap`/`HashSet` only in validation locals, never in serialized fields. One residual is IN-08: some variants are still not covered. |
+
+### CR-01: every TUI path to a state write, traced
+
+Two code sites in non-test code write the state file. Grepping `persist::` in `baude/src/*.rs` outside the test module finds only these two:
+
+1. `save_durable_status` (`app.rs:2717-2805`) refuses first on `persistence_blocked` (`app.rs:2718`). Everything else that saves reaches the file through this function:
+   - `App::save`, including the folder-context flush. That flush writes the breadcrumbs file, not the state file.
+   - The exit save in `shut_down`.
+   - `AppLifecycleEffects::persist_lifecycle`, used by `w`, `x`, `X`, close and branch (`app.rs:1277`).
+   - Activation and teardown recovery, `persist_standalone_change` and `reopen_checkout`.
+   - Daemon-less admission and clone completion (`app.rs:10309`, `10697`, `10715`).
+   - Default-row refresh and transitions (`app.rs:8545`, `8919`).
+   - The auto-archive save in `tick` (`app.rs:6261`).
+   - The Phase A final write and its isolated retry (`app.rs:2277`, `2292`).
+   - `save_removal_revocation`.
+2. The save closure in `confirm_remove_project` (`app.rs:5302-5317`). Its caller now refuses on `persistence_blocked` at `app.rs:5253-5262`, before the reservation, the transition and the preview. The only opener for a local `Modal::ConfirmRemove` is `open_remove_project_modal` (`app.rs:4851`). It refuses at `app.rs:4829-4832`. The other opener, `install_remote_confirmation` (`app.rs:5029`), only builds `RemovalOrigin::Remote`, which goes to the daemon.
+
+Restore saves cannot run while blocked either. Both arms that set `persistence_blocked` (`app.rs:2145`, `2168`) `return` before Phase A, so no recovery, reopen, admission or `finish_restore_phase_a` runs. `persistence_blocked` is set nowhere else. The only production caller of `restore()` is `step_with` (`main.rs:840`), and it runs synchronously before the first event is drained. A modal therefore cannot be opened before the block is set.
 
 ## Narrative Findings (AI reviewer)
 
-## Critical Issues
-
-### CR-01: TUI `D` removal writes schema 4 over an unmigrated file while persistence is blocked
-
-**File:** `baude/src/app.rs:2101-2124`, `baude/src/app.rs:6978-6990`, `baude/src/app.rs:7001`, `baude/src/app.rs:5257-5273`, and `baude-core/src/removal.rs:1278-1281`
-**Issue:** When the migration fails, the new error arm sets `self.repository_state = source.file().state.clone()` and `persistence_blocked = true`, then returns. The only place that honours the block is `save_durable_status` at `app.rs:2695`. The sidebar gate at `app.rs:6978` refuses `Branch | Close | RetryReopen | Remove | RefreshDefault` while blocked, but it does not refuse `SidebarAction::RemoveProject`, which is the `D` key. That key calls `open_remove_project_modal` at `app.rs:7001` with no check. Confirming with `y` or Enter runs `confirm_remove_project`. That function's save closure calls `persist::save_for_workspace_status` directly, which bypasses `persistence_blocked`, and `removal::persist_stage` stamps `schema_version: SCHEMA_VERSION`, which is 4.
-
-Failure scenario: the backup cannot be secured, for example `BackupErrorKind::Unusable` because a stray file sits at the backup name, or an I/O error. The TUI reports "persistence is blocked ... still at schema 3 and the next start retries". The user presses `D` on any repository row and confirms. For a `RemovalTarget::Repository` no default transition runs first, and for a checkout whose transition changes nothing no blocked save is attempted either. The closure then atomically replaces `state-<ws>.json` with schema 4 bytes holding every other repository's drifted `PrimaryDefault` rows. Results:
-- No `.schema3.bak` exists, so the v2 downgrade path is gone. That violates D-BACKUP, the one-way decision.
-- The next start loads `Current`, so the migration never runs and no announcement is ever made. That violates D-ANNOUNCE.
-- v2.x now refuses the file.
-
-The same applies after `Save` and `Unconfirmed` failures, though a backup exists in those cases. This is phase-added. Before this phase the load-error arm returned with `RepositoryState::default()`, so no row could be removed while blocked. The daemon is not affected because `begin_removal` checks the block at `manager.rs:2039`. No test covers `D` after a migration failure.
-**Fix:** Refuse at both the gate and the closure, and add a core backstop so no future closure can repeat this:
-```rust
-// app.rs sidebar gate: include RemoveProject
-| SidebarAction::Remove
-| SidebarAction::RemoveProject
-| SidebarAction::RefreshDefault
-
-// app.rs confirm_remove_project, first lines
-if self.persistence_blocked {
-    return Err(RemoveProjectError::Persistence(
-        self.persistence_block_reason.clone().unwrap_or_default(),
-    ));
-}
-```
-Backstop in `persist`: when `load_for_workspace_strict_at` returns `NeedsDefaultMigration` for a path, record that path in a process-wide "unmigrated" set kept beside `HELD_STATE_LOCKS`. `atomic_save_current` with `temp_infix == ""` then refuses `schema_version == SCHEMA_VERSION` for that path with `SaveError::before_replacement`, and `save_migrated` clears the entry once its write commits. Add a TUI test: inject a `BackupFault::Write` migration failure, press `D` on a repository, confirm, and assert that `raw_schema_version` is still 3 and the file bytes are unchanged.
-
 ## Warnings
 
-### WR-01: A degraded TUI migration drops its error and leaves actions refused with no reason
+### WR-04: A failed Phase A write can leave `persistence_dirty` false, so "state unsaved" is never shown and the dirty gates stay open (open decision 2)
 
-**File:** `baude/src/app.rs:2091-2093`
-**Issue:** On `Ok(report)` with `report.degraded == Some(text)`, which means the rename committed and the directory fsync failed, the TUI sets `persistence_dirty = true` and throws `text` away. Nothing stores it, nothing shows it, and the announcement reads as a clean success. While dirty, every lifecycle action is refused with `PERSISTENCE_ACTION_REFUSAL`: "Repair the named state file, save, then retry". No file is named and no cause is given. `finish_restore_phase_a` never clears `persistence_dirty` either, even when its deferred write succeeds, because only `App::save()` at `app.rs:2684` does. The daemon handles the same case correctly by storing `persistence_error = Some(degraded.clone())` at `manager.rs:1628-1631`. The TUI test `migration_failure_after_replacement_is_a_degraded_success` at `app.rs:25463` passes only because it calls `app.save()` by hand, which a real user never does. That fixture models a friendlier world.
-**Fix:** Route the text through the restore-error channel so it is drawn before the announcement, and clear dirty when Phase A's write lands:
+**File:** `baude/src/app.rs:2274-2332`, `baude/src/app.rs:3569-3576`, `baude/src/app.rs:2836-2846`, `baude/src/app.rs:10583-10585`, `baude/src/ui.rs:1655`, `baude/src/app.rs:7022`
+**Issue:** This is pre-existing and was not introduced by the fix commits. The concrete consequence was confirmed by tracing:
+
+1. While `deferring_saves` is set, `save_durable_status` returns `Ok(())` without writing (`app.rs:2730-2735`).
+2. Every Phase A caller treats that `Ok` as a landed write and sets `persistence_dirty = false`. Examples are `reopen_checkout`, the recovery reconcilers at `app.rs:3569-3576` and `persist_standalone_change` at `app.rs:2836-2846`.
+3. If the one real write in `finish_restore_phase_a` then fails, and the failure names no row (an atomic write error such as `ENOSPC`, or any `replacement_committed()` error, because `isolate_refused_restore_row` returns `None` for those), the all-stop branch kills the gated children and notes the error. It sets only the redraw flag `self.dirty = true`, never `persistence_dirty`.
+4. The one place that does raise dirt is `revert_deferred_defaults` (`app.rs:10583-10585`), and it only does so when a default transition had to be kept. That is why `default_row_restore_failed_write_keeps_*` see `dirty == true`. The generic case of reopened rows plus a failed write ends with `persistence_dirty == false`, and `restore_save_failure_kills_paused_children_and_records_no_unpaused_child` does not assert on it.
+
+What the user then sees and can do:
+- The status bar does not show "⚠ state unsaved" (`ui.rs:1655`), even though memory holds the reopened rows' lifecycle and the runtimes of children that were just killed, and disk does not.
+- The gate at `app.rs:7022` (Branch, Close, Remove, RefreshDefault) does not refuse. Neither do `open_pending_default` (`app.rs:10239`), `begin_online_add` (`app.rs:7634`) or the close check at `app.rs:5777`. All of these exist to refuse lifecycle work while disk lags memory.
+- With a degraded migration, the dirt that WR-01 relies on is cleared the same way by the Phase A deferral, before the write that would justify clearing it.
+
+Each later action's own save still rolls back on failure, so this is not data loss. It is a wrong persistence status that disables the guards designed for exactly this state.
+**Fix:** Make the Phase A outcome authoritative for dirt instead of the deferred `Ok`:
 ```rust
-if let Some(degraded) = &report.degraded {
-    self.persistence_dirty = true;
-    self.note_restore_error(format!(
-        "state migration wrote {} but could not confirm it is durable: {degraded}",
-        source.state_path().display()
-    ));
+// finish_restore_phase_a
+if self.deferred_save_pending.replace(false) {
+    match self.save_durable_status() {
+        Ok(()) => self.persistence_dirty = false,
+        Err(error) => {
+            self.persistence_dirty = true; // before isolation; the retry clears it on Ok
+            // ... existing isolation / all-stop handling ...
+            // in the isolated arm, after a successful retry:
+            // self.persistence_dirty = false;
+        }
+    }
 }
 ```
-In `finish_restore_phase_a`, set `self.persistence_dirty = false` after a successful `save_durable_status()`. Change the test so it drives the loop without `app.save()` and asserts that the degraded text is drawn.
-
-### WR-02: The exit-path `app.save()` can stamp an empty schema 4 file before `restore()` ever ran
-
-**File:** `baude/src/main.rs:619-621` and `baude/src/main.rs:810`
-**Issue:** `restore()` runs only after the first `terminal.draw(...)?` in `step_with` succeeds. If that draw fails, for example when the tty is already gone on an ssh drop during startup, `run` returns `Err`. `main` then calls `app.save()` unconditionally. `persistence_blocked` is false and `repository_state` is still `RepositoryState::default()`, so `save_durable_status` writes `StateFile::new(empty)` at schema 4 over the user's schema 3 file. The root cause is pre-existing: before this phase the same path wrote an empty schema 3 file, which already lost data. The phase adds a worse consequence. The file is now stamped schema 4 with no migration, no backup and no announcement, so v2.x refuses it and there is nothing to copy back. This is a "save at schema 4 before the migration commits" path.
-**Fix:** Refuse every save until `restore()` has installed loaded state. Add a `state_loaded: bool` field that `restore()` sets on its `Missing`, `Current` and successful-migration arms, check it first in `save_durable_status`, and skip the exit save in `main` when it is false:
-```rust
-if !self.state_loaded {
-    return Err(persist::SaveError::before_replacement(anyhow::anyhow!(
-        "state was never loaded; nothing to save"
-    )));
-}
-```
-
-### WR-03: The schema 3 golden pins only a friendly state, and it names v2.8.1 rather than the latest v2 release
-
-**File:** `baude-core/src/persist.rs:3661-3782` and `baude-core/testdata/schema3-golden.json`
-**Issue:** `schema3_golden_bytes_are_what_v2_8_1_wrote` is the only guard that the schema 3 bytes v3 writes are bytes v2 reads under `deny_unknown_fields`. v3 writes schema 3 in two places: the v1, v2 and legacy conversion in `save_converted_schema3`, and the backup that a downgrade copies back. The golden state has every row `CheckoutLifecycle::Inactive`, `RepositoryHealth::Available`, `archived: false`, `resume_id: None`, `ever_launched: false`, and no protected, unavailable, running, teardown or activation shapes. Real v2 files carry those shapes: the 2026-11-29 audit's live state had running sessions and resume ids. A future serde change to any variant the golden leaves out passes this test and breaks downgrade. The golden was also captured from v2.8.1, while the latest v2 tag is v2.9.0, which is what users will downgrade to. `repository.rs` and the persisted parts of `persist.rs` are byte-identical between v2.8.1, v2.9.0 and HEAD (verified with `git diff v2.9.0 HEAD -- baude-core/src/repository.rs`, which is empty), so today's bytes match. The test still pins the wrong reference and too little of the format.
-**Fix:** Extend `schema3_golden_state` with at least one row of each of these: a protected lifecycle with an `UnavailableCause`, `RepositoryHealth::Unavailable`, an archived row with `archived_by_user`, a `resume_id`, `shell_open: true`, and a standalone with `ever_launched: true`. Regenerate the golden from the `v2.9.0` tag with the same scratch-worktree method, and rename the test and docs to name v2.9.0. Keep the v2.8.1 capture as a second golden if the oldest supported downgrade target matters.
+Do not clear dirt on a deferred `Ok`, so that a degraded migration's dirt survives until the write lands. Add an assertion that `persistence_dirty` is true to `restore_save_failure_kills_paused_children_and_records_no_unpaused_child`, and add a degraded-migration variant whose Phase A write fails.
 
 ## Info
 
-### IN-01: Held and Removed repositories are announced as "left as it was" though their row was demoted
+### IN-06: No persistence-layer backstop; the schema 4 refusal lives in three call-site checks, and the removal closure ignores `awaiting_restore` (open decisions 1 and 3)
 
-**File:** `baude-core/src/migration.rs:372-375`, `baude-core/src/migration.rs:137-141`, `baude/src/ui.rs:2266`, and `bauded/web/removal-controller.js:613`
-**Issue:** `classify` returns `Left` for a demoted `Held` or `Removed` default, and the snapshot is not restored. The saved row has changed from `PrimaryDefault` to `Main` or `ManagedBranch`. The announcement still says "left 1 as it was", and the TUI `i` modal says "migration · left as it was". This follows plan 25-02, which counts held as left. The wording is still factually wrong, and it conflicts with CONTEXT D-HELD: "stops being the default".
-**Fix:** For demoted Held or Removed outcomes, use a distinct clause such as `"; {name}: no longer the default, {reason}"`, and in the `i` modal say "default moved off" instead of "left as it was". Phase 26 release notes should match whichever wording is chosen.
+**File:** `baude/src/app.rs:2717-2729`, `baude/src/app.rs:4829-4832`, `baude/src/app.rs:5253-5262`, `baude/src/app.rs:5302-5317`, `baude/src/app.rs:1503`
+**Issue:** No current caller reaches a schema 4 write over a file that still needs migration. The evidence:
+- **TUI:** the CR-01 enumeration above. The `confirm_remove_project` closure checks `persistence_blocked` but not `awaiting_restore`. That is unreachable today, because `App::new` sets `dirty: true`, so the first step always draws and runs `restore()` before any event is drained.
+- **Daemon:** `Manager::restore` runs synchronously in `bauded/src/main.rs:277`, before the poll threads and the listener exist. `persistence_blocked` is set only in `restore_loaded`'s two error arms (`manager.rs:1653`, `1671`). `save_checked` refuses on it, and `begin_removal` refuses before any `commit_removal` closure (`manager.rs:2316-2341`) can run.
+- **Scanner:** `worktree_scan` reads through `load_named_at` and `read_schema3_backup` only, and writes no state.
+- **Core:** the only schema 4 writes are `save_migrated` (`persist.rs:977`, inside the migration) and `save_current_at_status` callers. `save_converted_schema3` writes schema 3 only.
 
-### IN-02: `restore_error` keeps only the latest error, so earlier restore errors are never drawn
+The guard is still convention, not structure. There are three hand-placed `persistence_blocked` checks, and `awaiting_restore` defaults to false in `App::new` and is armed only by the main loop. A future direct-write closure, or a new entry point that skips `step_with`, repeats CR-01 or WR-02 with no test failing. This is Info because no current path exists.
+**Fix:** Pick one of these:
+- Add the core backstop iteration 1 proposed: record `NeedsDefaultMigration` paths beside `HELD_STATE_LOCKS`, and refuse `atomic_save_current` with infix `""` at `SCHEMA_VERSION` for them until `save_migrated` commits.
+- At minimum, route the removal closure's refusal through one `App::persistence_refusal() -> Option<SaveError>` helper that checks both `persistence_blocked` and `awaiting_restore`, and have `save_durable_status`, `open_remove_project_modal` and `confirm_remove_project` all call it.
 
-**File:** `baude/src/app.rs:5884-5887` and `baude/src/app.rs:5893-5906`
-**Issue:** All `note_restore_error` calls in Phase A run synchronously inside one `restore()` step, and each one overwrites both `restore_error` and `message`. Only the last one reaches a frame. For example, an `activation recovery:` error followed by a corrupt-breadcrumbs `take_load_note` leaves only the breadcrumbs note to be queued. `queue_restore_notices` also sets `self.message = None`, which drops any non-progress message written during Phase B. The single-slot loss is pre-existing. The new field's documentation promises more than it delivers.
-**Fix:** Make `restore_error` a `Vec<String>` and push each error as a separate notice, or join them with `; `.
+### IN-07: The WR-01 degraded text uses the single `restore_error` slot, so a later Phase A note erases it
 
-### IN-03: The TUI and the daemon disagree on which left repositories get a migration note, and notes outlive removed repositories
+**File:** `baude/src/app.rs:2104-2114`, `baude/src/app.rs:5928-5931`
+**Issue:** This updates iteration-1 IN-02, because the WR-01 fix now depends on that slot. `note_restore_error` overwrites `restore_error`.
 
-**File:** `baude/src/app.rs:10484-10491`, `bauded/src/manager.rs:6053-6059`, `baude/src/app.rs:1637`, and `bauded/src/manager.rs:5592`, `bauded/src/manager.rs:5656`
-**Issue:** The TUI records every `Left` outcome in `migration_left`, including Held and Unresolved, whose default line already shows the reason, so the `i` modal shows it twice. The daemon records only `Left { row: None }`. Neither binary removes the entry when `forget_default_row` or refuse-default drops a repository that is no longer in state. That is harmless today because views iterate live repositories, but it is stale state.
-**Fix:** Pick one rule in both binaries, preferably the daemon's `row: None` rule, and call `migration_left.remove(&repository)` wherever `default_rows.remove(&repository)` runs.
+One concrete sequence:
+1. A degraded migration, where the directory fsync fails.
+2. No Phase A path saves, because no row is active.
+3. A later note, for example `restore primary: …`, a corrupt-breadcrumbs `take_load_note`, or `standalone recovery: …`.
 
-### IN-04: `MigrationReport::message` claims "the text has no parentheses", but it embeds user-controlled text
+The result is that `persistence_dirty` stays true and "⚠ state unsaved" is shown. Lifecycle actions are refused with "Repair the named state file…", and the state file named by the WR-01 text is never drawn, which is the original WR-01 symptom on a narrower path. It needs two independent failures in one restore, so this is Info.
+**Fix:** Apply iteration-1 IN-02's fix: make `restore_error` a `Vec<String>` and queue every entry ahead of the announcement. Alternatively, keep the degraded text in a dedicated field that `queue_restore_notices` always pushes first.
 
-**File:** `baude-core/src/migration.rs:113-116` and `baude-core/src/migration.rs:136-141`
-**Issue:** The message includes the backup path, each repository's folder name, and `IdentityChanged` reasons that hold four absolute paths. Any of these can contain parentheses. Two repositories with the same folder name in different parents also produce identical, ambiguous `left <name>:` clauses.
-**Fix:** Drop or soften the claim in the doc comment. Disambiguate duplicate names, for example by appending the parent folder when two names collide.
+### IN-08: The realistic golden still leaves several persisted variants unpinned
 
-### IN-05: Already-defended-elsewhere — the snapshot restore after a refused apply undoes nothing
+**File:** `baude-core/src/persist.rs:3813-4077`, `baude-core/testdata/schema3-golden-v2.9.0.json`
+**Issue:** WR-03 is fixed as specified. Some variants still never appear in either golden:
+- `CheckoutLifecycle::{Active, Activating, Launching, Stopping, RemovalCommitted}`
+- `StandaloneLifecycle::{Active, Launching, Stopping, ProtectedTeardown, Io}`
+- The struct variants `UnavailableCause::{PendingActivation, ActivationRecovery, RemovalTombstone, PathChanged, IdentityChanged, Detached, NotRepository, LockedOrPrunable}`
 
-**File:** `baude-core/src/migration.rs:334-339`
-**Category:** necessity
-**Issue:** `apply_default_transition` at `default_row.rs:834-950` works on `state.clone()` and runs `*state = next` only after `validate_for_save` passes. On `Err` the caller's state is untouched. The module's own doc at `migration.rs:485-488` says "a refused apply leaves nothing for the snapshot to undo". The `*next = snapshot` in that arm is therefore a no-op. The snapshot itself is still required for the record-refusal arm.
-**Fix:** Drop the assignment in the apply `Err` arm, or keep it with a comment marking it as belt-and-braces, so a reader does not infer that apply can partially mutate.
+`Active` and the activation and removal tombstones are written by v2.9.0 during normal use and crash recovery, so a downgrade copies them back. A serde change to any of them still passes both golden tests. This is Info because `repository.rs` is byte-identical to v2.9.0 today, so nothing is broken now.
+**Fix:** Add one row per missing variant to `schema3_realistic_golden_state`, valid under both validators. Regenerate from the v2.9.0 tag with the same scratch-worktree method. Alternatively, add a third golden that pins only enum encodings, with one serialized value per variant, without needing a state that validates.
 
 ---
 
-_Reviewed: 2026-12-07T05:49:57Z_
+_Reviewed: 2026-12-07T07:30:00Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
+_Iteration: 2_
