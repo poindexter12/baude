@@ -8,3 +8,10 @@
   - `matrix_drift_row_set_change_is_409_then_resend_executes_then_replay_is_404`: "a 409 stopped agent". Passed when run alone.
   - `refresh_default::refresh_default_refuses_refreshes_beyond_capacity`: "the ssh double never started within 5 s". Passed when run alone.
   - `removals_admission_in_another_repository_survives_the_commit`: the 22.1-10 two-second window pin took 4.45 s in the full run, then 2.54 s alone. At the plan base e87cefc, with this plan's manager.rs and api.rs checked out, it passed once and then missed at 2.27 s. At HEAD it passed on the next run. So it is load-sensitive at the base too, not a regression from this plan. Plan 25-07's full gates on a quieter host should confirm.
+
+## Follow-ups accepted at UAT, 2026-12-07
+
+- IN-01: the announcement, `i` modal and PWA say "left as it was" for held and removed repositories that were demoted. Reword and split the counts before the v3.0.0 release, Phase 26.
+- IN-06: no core backstop refuses a schema 4 write over a path that still needs migration; guards are three hand-placed checks. Not reachable today. Candidate for a later hardening phase.
+- IN-07: the WR-01 degraded-write message shares the single restore-error slot and can be replaced by a later Phase A error.
+- IN-08: several persisted variants are absent from both schema 3 goldens.

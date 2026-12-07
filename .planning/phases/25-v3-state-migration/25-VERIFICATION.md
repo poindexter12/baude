@@ -1,7 +1,7 @@
 ---
 phase: 25-v3-state-migration
 verified: 2026-12-07T07:42:16Z
-status: human_needed
+status: passed
 score: 3/4 must-haves verified
 covered_files:
   - .planning/phases/25-v3-state-migration/25-01-PLAN.md
@@ -37,7 +37,12 @@ covered_files:
   - scripts/gate.sh
 covered_digest: "v4:sha256:214fb38abee1d2391a8c576904337fabb317585ddc64ec24aa836fafd4f321f9"
 behavior_unverified: 0
-overrides_applied: 0
+overrides_applied: 1
+overrides:
+  - must_have: "A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works"
+    reason: "CONTEXT D-HELD, 2026-12-03: a held default follows the Phase 24 rule, so the row is demoted and the default line shows held with its reason; unresolvable and missing repositories stay byte-equal. The 'left as it was' wording for held and removed rows, IN-01, is a Phase 26 follow-up"
+    accepted_by: "owner"
+    accepted_at: "2026-12-07T18:39:40Z"
 deferred:
   - truth: "Released v2.8.1 binary, run for real against migrated state, stops naming the file and schema 4 and leaves the file unchanged"
     addressed_in: "Phase 26"
