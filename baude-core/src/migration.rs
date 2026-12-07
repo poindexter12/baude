@@ -2148,9 +2148,15 @@ mod tests {
     /// Every in-process stop, each on a fresh pair of roots over the case
     /// (b) shape, leaves the v2 bytes, and the rerun with no stop ends
     /// byte-equal to the uninterrupted run with the v2 backup and no temp of
-    /// any writer left. The `StopAfterLink` rerun takes the Kept path, so its
-    /// clean listing proves the Kept path swept the link's leftover temp
-    /// (review L124@fdd35d1).
+    /// any writer left.
+    ///
+    /// The `StopAfterLink` case first relaunches once with a stop right
+    /// after the backup step, which takes the Kept path, and requires that
+    /// step alone to leave no backup temp (review L124@fdd35d1). Without that
+    /// relaunch the full rerun's post-commit `sweep_migration_leftovers`
+    /// would remove the temp too and hide a Kept path that skipped its own
+    /// sweep. Every case runs even when one fails, so a regression names
+    /// each case it breaks.
     #[test]
     fn crash_at_every_step_then_relaunch_matches_an_uninterrupted_run() {
         use persist::{AtomicFailure, BackupFault};
@@ -2158,87 +2164,123 @@ mod tests {
         let (repo, state) = followed_linked_default(&f);
         let porcelain = testing::worktree_porcelain(&repo.clone);
         let heads = testing::branch_heads(&repo.clone);
+        // Each case and whether its stop came after the backup was published.
         let cases = [
             (
                 "after-transitions",
                 Stop::Step(MigrationStep::AfterTransitions),
-                false,
+                true,
             ),
             (
                 "backup-stop-after-temp",
                 Stop::Backup(BackupFault::StopAfterTemp),
-                true,
+                false,
             ),
             (
                 "backup-torn-temp",
                 Stop::Backup(BackupFault::TornTemp),
-                true,
+                false,
             ),
             (
                 "backup-stop-after-link",
                 Stop::Backup(BackupFault::StopAfterLink),
-                false,
+                true,
             ),
-            ("write", Stop::Write(AtomicFailure::Write), false),
-            ("sync", Stop::Write(AtomicFailure::Sync), false),
-            ("rename", Stop::Write(AtomicFailure::Rename), false),
+            ("write", Stop::Write(AtomicFailure::Write), true),
+            ("sync", Stop::Write(AtomicFailure::Sync), true),
+            ("rename", Stop::Write(AtomicFailure::Rename), true),
         ];
+        let absent = |path: &Path| {
+            matches!(std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        };
 
-        for (label, stop, rerun_writes_backup) in cases {
-            let pair = CrashPair::new(&f, label, &state);
-            let reference = pair.reference();
-            let source = load_source(&pair.config);
-            let stopped = match &stop {
-                Stop::Step(step) => {
-                    let _stop = stop_migration_for_test(*step, StopAction::Interrupt);
-                    migrate_default_rows(&source)
-                }
-                Stop::Backup(fault) => {
-                    let _fault = persist::fault_backups_for_test(fault.clone());
-                    migrate_default_rows(&source)
-                }
-                Stop::Write(failure) => migrate_default_rows_for_test(&source, Some(*failure)),
-            };
-            let error = match stopped {
-                Ok(report) => panic!("{label}: the stop did not stop: {}", report.message()),
-                Err(error) => error,
-            };
-            assert!(error.still_schema3(), "{label}: {error:?}");
-            assert_eq!(
-                std::fs::read(&pair.path).unwrap(),
-                pair.original,
-                "{label}: the stop left the v2 bytes"
-            );
-            if matches!(stop, Stop::Backup(BackupFault::TornTemp)) {
-                assert!(
-                    matches!(std::fs::symlink_metadata(pair.backup()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-                    "{label}: a torn temp never puts an entry at the backup name"
+        let mut failed = Vec::new();
+        for (label, stop, published) in cases {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let pair = CrashPair::new(&f, label, &state);
+                let reference = pair.reference();
+                let source = load_source(&pair.config);
+                let stopped = match &stop {
+                    Stop::Step(step) => {
+                        let _stop = stop_migration_for_test(*step, StopAction::Interrupt);
+                        migrate_default_rows(&source)
+                    }
+                    Stop::Backup(fault) => {
+                        let _fault = persist::fault_backups_for_test(fault.clone());
+                        migrate_default_rows(&source)
+                    }
+                    Stop::Write(failure) => migrate_default_rows_for_test(&source, Some(*failure)),
+                };
+                let error = match stopped {
+                    Ok(report) => {
+                        panic!("{label}: the stop did not stop: {}", report.message())
+                    }
+                    Err(error) => error,
+                };
+                assert!(error.still_schema3(), "{label}: {error:?}");
+                assert_eq!(
+                    std::fs::read(&pair.path).unwrap(),
+                    pair.original,
+                    "{label}: the stop left the v2 bytes"
                 );
+                assert_eq!(
+                    !absent(&pair.backup()),
+                    published,
+                    "{label}: the backup name holds an entry only once it is published whole"
+                );
+                if published {
+                    assert_eq!(std::fs::read(pair.backup()).unwrap(), pair.original);
+                }
+
+                if matches!(stop, Stop::Backup(BackupFault::StopAfterLink)) {
+                    let error = {
+                        let _stop = stop_migration_for_test(
+                            MigrationStep::AfterBackup,
+                            StopAction::Interrupt,
+                        );
+                        migrate_default_rows(&load_source(&pair.config)).unwrap_err()
+                    };
+                    assert!(
+                        matches!(
+                            error,
+                            MigrationError::Interrupted(MigrationStep::AfterBackup)
+                        ),
+                        "{label}: {error:?}"
+                    );
+                    assert_no_temps(&pair.config);
+                }
+
+                let report = migrate_default_rows(&load_source(&pair.config))
+                    .unwrap_or_else(|error| panic!("{label}: the rerun migrates: {error}"));
+                persist::release_state_lock_for_test(&pair.path);
+
+                pair.assert_matches_reference();
+                assert_eq!(
+                    report.backup_written, !published,
+                    "{label}: a published backup is kept, an unpublished one is written"
+                );
+                assert_eq!(
+                    report.state.checkouts.len(),
+                    reference.state.checkouts.len(),
+                    "{label}"
+                );
+                assert_eq!(report.moved(), 1, "{label}: {}", report.message());
+                assert_eq!(
+                    testing::worktree_porcelain(&repo.clone),
+                    porcelain,
+                    "{label}"
+                );
+                assert_eq!(testing::branch_heads(&repo.clone), heads, "{label}");
+            }));
+            if run.is_err() {
+                failed.push(label);
             }
-
-            let report = migrate_default_rows(&load_source(&pair.config))
-                .unwrap_or_else(|error| panic!("{label}: the rerun migrates: {error}"));
-            persist::release_state_lock_for_test(&pair.path);
-
-            pair.assert_matches_reference();
-            assert_eq!(
-                report.backup_written, rerun_writes_backup,
-                "{label}: a backup that was published is kept, one that was not is written"
-            );
-            assert_eq!(
-                report.state.checkouts.len(),
-                reference.state.checkouts.len(),
-                "{label}"
-            );
-            assert_eq!(report.moved(), 1, "{label}: {}", report.message());
-            assert_eq!(
-                testing::worktree_porcelain(&repo.clone),
-                porcelain,
-                "{label}"
-            );
-            assert_eq!(testing::branch_heads(&repo.clone), heads, "{label}");
         }
+        assert!(
+            failed.is_empty(),
+            "cases that did not relaunch to the reference: {failed:?}"
+        );
     }
 
     /// Review L133@82942f6: a stop after an adoption was computed, then a
