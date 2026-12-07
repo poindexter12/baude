@@ -3740,6 +3740,39 @@ mod tests {
         state
     }
 
+    /// The checks every schema 3 golden gets: v3 serializing `state` at
+    /// schema 3 writes `golden` byte for byte, `golden` parses back to the
+    /// same value, and the loader takes `golden` as a file to migrate.
+    fn assert_schema3_golden(state: crate::repository::RepositoryState, golden: &[u8], tag: &str) {
+        let fixed = StateFile {
+            schema_version: 3,
+            state,
+        };
+        let written = serde_json::to_vec_pretty(&fixed).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(golden),
+            "v3 writes the schema 3 bytes {tag} wrote"
+        );
+        assert_eq!(written.as_slice(), golden);
+
+        let parsed: StateFile = serde_json::from_slice(golden).unwrap();
+        assert_eq!(parsed, fixed);
+
+        let root = isolated_root(&format!("schema3-golden-{tag}"));
+        let workspace = test_workspace("claude");
+        let path = root.join(workspace.state_file("state"));
+        std::fs::write(&path, golden).unwrap();
+        let outcome =
+            load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
+        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
+            panic!("the {tag} schema 3 bytes load as NeedsDefaultMigration, got {outcome:?}");
+        };
+        assert_eq!(source.file(), &fixed);
+        assert_eq!(source.bytes(), golden);
+        release_state_lock_for_test(&path);
+    }
+
     /// Review L54@82942f6, T-25-38: the schema 3 bytes v3 writes are the
     /// bytes released v2.8.1 writes and reads.
     ///
@@ -3754,36 +3787,292 @@ mod tests {
     /// `persist.rs` in a scratch worktree, which wrote
     /// `serde_json::to_vec_pretty(&StateFile::new(schema3_golden_state()))`,
     /// and `StateFile::new` stamps 3 there. Plan 25-02's SUMMARY holds both,
-    /// so the golden can be regenerated.
+    /// so the golden can be regenerated. It pins only a friendly state; the
+    /// v2.9.0 golden below pins the shapes real files carry.
     #[test]
     fn schema3_golden_bytes_are_what_v2_8_1_wrote() {
-        const GOLDEN: &[u8] = include_bytes!("../testdata/schema3-golden.json");
-        let fixed = StateFile {
-            schema_version: 3,
-            state: schema3_golden_state(),
-        };
-        let written = serde_json::to_vec_pretty(&fixed).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&written),
-            String::from_utf8_lossy(GOLDEN),
-            "v3 writes the schema 3 bytes v2.8.1 wrote"
+        assert_schema3_golden(
+            schema3_golden_state(),
+            include_bytes!("../testdata/schema3-golden.json"),
+            "v2.8.1",
         );
-        assert_eq!(written.as_slice(), GOLDEN);
+    }
 
-        let parsed: StateFile = serde_json::from_slice(GOLDEN).unwrap();
-        assert_eq!(parsed, fixed);
-
-        let root = isolated_root("schema3-golden");
-        let workspace = test_workspace("claude");
-        let path = root.join(workspace.state_file("state"));
-        std::fs::write(&path, GOLDEN).unwrap();
-        let outcome =
-            load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
-        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
-            panic!("the v2.8.1 schema 3 bytes load as NeedsDefaultMigration, got {outcome:?}");
+    /// The fixed state the v2.9.0 schema 3 golden pins, in the shapes a
+    /// real v2 file carries: a drifted PrimaryDefault main row running with
+    /// its owned agent and shell, a resume id and the shell open; an
+    /// archived baude-made linked row with a resume id; a user-owned linked
+    /// row protected by a branch change; a linked row whose close stopped
+    /// part of its runtime; a second repository whose main folder is gone;
+    /// and standalones that ran, run and went missing. Every path, pid and
+    /// id is a fixed fake value, never a machine value.
+    ///
+    /// The v2.9.0 tag compiled this same builder, character for character,
+    /// to produce `testdata/schema3-golden-v2.9.0.json`; keep the two in
+    /// step.
+    fn schema3_realistic_golden_state() -> crate::repository::RepositoryState {
+        use std::path::PathBuf;
+        let identity = |pid: u32| ProcessIdentity {
+            pid,
+            start_time: 1_764_000_000_000_000 + u64::from(pid),
+            process_group: pid as i32,
+            session: pid as i32,
         };
-        assert_eq!(source.file(), &fixed);
-        assert_eq!(source.bytes(), GOLDEN);
-        release_state_lock_for_test(&path);
+        let second = RuntimeGeneration::initial().successor().unwrap();
+        let mut state = crate::repository::RepositoryState::default();
+
+        let wallet = state.allocate_repository_key().unwrap();
+        let wallet_order = state.allocate_first_seen_order().unwrap();
+        let main = PathBuf::from("/w/maxwells-wallet");
+        state.repositories.push(SavedRepository {
+            key: wallet,
+            observed_common_dir: PersistedPath::from_path(&main.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&main),
+            first_seen_order: wallet_order,
+            health: RepositoryHealth::Available,
+            physical_key: wallet.get().to_string(),
+        });
+        let main_key = state.allocate_checkout_key().unwrap();
+        let main_order = state.allocate_first_seen_order().unwrap();
+        let mut running = SavedCheckout::new(
+            main_key,
+            wallet,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&main),
+            Some("refs/heads/claude/deps-sweep-in-range".into()),
+            main_order,
+            CheckoutLifecycle::Running(second),
+            RetainedSessionState {
+                name: "maxwells-wallet".into(),
+                cwd: PersistedPath::from_path(&main),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("claude/deps-sweep-in-range".into()),
+                is_worktree: false,
+                shell_open: true,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("0b9d6c1e-5a43-4f2e-9d7a-2c8e41f0a6b3".into()),
+            },
+        );
+        running.set_owned_runtime(Some(OwnedRuntime {
+            generation: second,
+            agent: identity(41_001),
+            shell: ShellOwnership::Owned(identity(41_002)),
+        }));
+        state.checkouts.push(running);
+
+        let made =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/gsd-v2.3-milestone-close");
+        let made_key = state.allocate_checkout_key().unwrap();
+        let made_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            made_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&made),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            made_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet:gsd/v2.3-milestone-close".into(),
+                cwd: PersistedPath::from_path(&made),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: true,
+                archived_by_user: true,
+                resume_id: Some("7f3a2e10-c4b8-4d6f-8e21-95b0d3c7a4e8".into()),
+            },
+        ));
+
+        let owned = PathBuf::from("/w/maxwells-wallet-review");
+        let owned_key = state.allocate_checkout_key().unwrap();
+        let owned_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            owned_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            false,
+            PersistedPath::from_path(&owned),
+            Some("refs/heads/review/budget-import".into()),
+            owned_order,
+            CheckoutLifecycle::Protected(UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/review/budget-import".into()),
+                observed: Some("refs/heads/review/budget-export".into()),
+            }),
+            RetainedSessionState {
+                name: "maxwells-wallet:review/budget-import".into(),
+                cwd: PersistedPath::from_path(&owned),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("review/budget-import".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+
+        let stopping =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/fix-ledger-rounding");
+        let stopping_key = state.allocate_checkout_key().unwrap();
+        let stopping_order = state.allocate_first_seen_order().unwrap();
+        let mut teardown = SavedCheckout::new(
+            stopping_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&stopping),
+            Some("refs/heads/fix/ledger-rounding".into()),
+            stopping_order,
+            CheckoutLifecycle::Protected(UnavailableCause::TeardownPending {
+                agent_pid: Some(41_101),
+                shell_pid: None,
+                agent_identity: Some(identity(41_101)),
+                shell_identity: None,
+                agent_stopped: false,
+                shell_stopped: true,
+                detail: "agent did not exit within the close window".into(),
+            }),
+            RetainedSessionState {
+                name: "maxwells-wallet:fix/ledger-rounding".into(),
+                cwd: PersistedPath::from_path(&stopping),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("fix/ledger-rounding".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("c2e8f4a1-7b30-4e9c-a5d6-18f2b7e0c943".into()),
+            },
+        );
+        teardown.set_owned_runtime(Some(OwnedRuntime {
+            generation: RuntimeGeneration::initial(),
+            agent: identity(41_101),
+            shell: ShellOwnership::Closed,
+        }));
+        state.checkouts.push(teardown);
+
+        let scorecard = state.allocate_repository_key().unwrap();
+        let scorecard_order = state.allocate_first_seen_order().unwrap();
+        let gone = PathBuf::from("/w/ai-scorecard");
+        state.repositories.push(SavedRepository {
+            key: scorecard,
+            observed_common_dir: PersistedPath::from_path(&gone.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&gone),
+            first_seen_order: scorecard_order,
+            health: RepositoryHealth::Unavailable(UnavailableCause::Missing),
+            physical_key: scorecard.get().to_string(),
+        });
+        let gone_key = state.allocate_checkout_key().unwrap();
+        let gone_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            gone_key,
+            scorecard,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&gone),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            gone_order,
+            CheckoutLifecycle::Protected(UnavailableCause::Missing),
+            RetainedSessionState {
+                name: "ai-scorecard".into(),
+                cwd: PersistedPath::from_path(&gone),
+                repo_root: PersistedPath::from_path(&gone),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: false,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("e41d0b7c-2f95-4a38-b6c1-0d7e93a5f218".into()),
+            },
+        ));
+
+        let launched = state.allocate_standalone_key().unwrap();
+        let launched_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            launched,
+            PersistedPath::from_path(&PathBuf::from("/w/scratch")),
+            launched_order,
+            StandaloneLifecycle::Inactive,
+            None,
+            RetainedStandaloneSessionState {
+                name: "scratch".into(),
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("5d2c9e47-a1b6-4f03-8c7e-6b0a2f9d4e15".into()),
+                ever_launched: true,
+            },
+        ));
+        let live = state.allocate_standalone_key().unwrap();
+        let live_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            live,
+            PersistedPath::from_path(&PathBuf::from("/w/notes")),
+            live_order,
+            StandaloneLifecycle::Running(RuntimeGeneration::initial()),
+            Some(OwnedRuntime {
+                generation: RuntimeGeneration::initial(),
+                agent: identity(41_201),
+                shell: ShellOwnership::Owned(identity(41_202)),
+            }),
+            RetainedStandaloneSessionState {
+                name: "notes".into(),
+                shell_open: true,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("9a7e1f3b-d058-4c2a-b9e4-3f6c8d1a0b72".into()),
+                ever_launched: true,
+            },
+        ));
+        let missing = state.allocate_standalone_key().unwrap();
+        let missing_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            missing,
+            PersistedPath::from_path(&PathBuf::from("/w/old-notes")),
+            missing_order,
+            StandaloneLifecycle::Missing,
+            None,
+            RetainedStandaloneSessionState {
+                name: "old-notes".into(),
+                shell_open: false,
+                archived: true,
+                archived_by_user: false,
+                resume_id: None,
+                ever_launched: true,
+            },
+        ));
+        state
+    }
+
+    /// Review 25 WR-03: the schema 3 bytes v3 writes are the bytes v2.9.0,
+    /// the latest v2 release and so the downgrade target, writes and
+    /// reads, for the shapes a real v2 file carries: running rows with
+    /// their owned runtimes, resume ids, an open shell, archived rows,
+    /// protected rows with their causes, an unavailable repository and
+    /// standalones that ran, run and went missing. A serde change to any of
+    /// those variants breaks a downgrade, and the v2.8.1 golden's friendly
+    /// state would not notice.
+    ///
+    /// `testdata/schema3-golden-v2.9.0.json` was produced by the v2.9.0 tag
+    /// itself, commit b0d65d9, never by this tree: the builder above and an
+    /// ignored capture test were appended to that tag's `persist.rs` in a
+    /// scratch worktree with its own target directory. The capture asserted
+    /// that `StateFile::new` stamps 3, that both validators accept the
+    /// state, and that the tag's own `load_current_at` reads the written
+    /// bytes back equal, then wrote
+    /// `serde_json::to_vec_pretty(&StateFile::new(schema3_realistic_golden_state()))`.
+    /// The fix report for review 25 holds the capture test.
+    #[test]
+    fn schema3_golden_bytes_are_what_v2_9_0_wrote() {
+        assert_schema3_golden(
+            schema3_realistic_golden_state(),
+            include_bytes!("../testdata/schema3-golden-v2.9.0.json"),
+            "v2.9.0",
+        );
     }
 }
