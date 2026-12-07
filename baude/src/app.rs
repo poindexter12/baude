@@ -1154,6 +1154,8 @@ pub struct App {
     /// Phase A's write independently (plan 25-04).
     #[cfg(test)]
     migration_failure_for_test: Option<persist::AtomicFailure>,
+    #[cfg(test)]
+    fail_release_for_test: Option<String>,
     /// Runs on the path of a default worktree Enter just created, between
     /// its creation and the save (plan 24-05 compensation-failure seam).
     #[cfg(test)]
@@ -1492,6 +1494,8 @@ impl App {
             atomic_failure_for_test: None,
             #[cfg(test)]
             migration_failure_for_test: None,
+            #[cfg(test)]
+            fail_release_for_test: None,
             #[cfg(test)]
             created_default_hook_for_test: None,
             #[cfg(test)]
@@ -24552,24 +24556,11 @@ mod tests {
             kill_all_and_reap(&mut first);
             (main, None, repository)
         };
-        git(
-            &fx.repo,
-            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
-        );
-        let state_file = fx
-            .state_root
-            .join(baude_core::workspace::active().state_file("state"));
-        let mut state = saved_state_at(&fx.state_root);
         assert_eq!(
-            state
-                .checkouts
-                .iter()
-                .find(|checkout| checkout.key == main)
-                .map(|checkout| checkout.role),
-            Some(CheckoutRole::PrimaryDefault)
+            saved_row(&fx.state_root, main).role,
+            CheckoutRole::PrimaryDefault
         );
-        baude_core::testing::drift_like_v2(&mut state);
-        let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+        let (state_file, v2, _) = drift_and_write_v2(fx);
         (main, repository, state_file, v2)
     }
 
@@ -25107,6 +25098,567 @@ mod tests {
         assert!(
             !persist::backup_path_for(&daemon_file).exists(),
             "no daemon backup"
+        );
+    }
+
+    /// The Task 1 drift on whatever the first App saved: a real
+    /// `git switch -c claude/deps-sweep-in-range` in the clone, then the
+    /// state rewritten the way v2.9.0 followed it, at schema 3. Returns the
+    /// state file, the v2 bytes and the v2 state.
+    fn drift_and_write_v2(fx: &RelaunchFixture) -> (PathBuf, Vec<u8>, RepositoryState) {
+        git(
+            &fx.repo,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let state_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&fx.state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+        (state_file, v2, state)
+    }
+
+    /// The ending of a migration failure that left the file at schema 3.
+    fn still_schema3_ending(source: &Path) -> String {
+        format!(
+            "; {} is still at schema 3 and the next start retries the migration",
+            source.display()
+        )
+    }
+
+    const UNCONFIRMED_ENDING: &str = "; restart baude to load the state file as it is on disk";
+
+    /// Step until restore has finished; the rows drawn meanwhile.
+    fn until_restored(lp: &mut Loop, app: &mut App) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut steps = 0;
+        while !lp.finished {
+            rows.extend(lp.step(app));
+            steps += 1;
+            assert!(steps < 20, "restore finishes");
+        }
+        rows
+    }
+
+    /// The next drawn status row, forcing a draw.
+    fn next_row(lp: &mut Loop, app: &mut App) -> String {
+        lp.step(app).unwrap_or_else(|| lp.draw(app))
+    }
+
+    /// MIGR-02, D-CRASH, D-KEEP, RESEARCH Pitfall 1, review L80@2c4a1bd: a
+    /// migration write that fails before replacement leaves the v2 file
+    /// byte-equal ahead of a real save-capable activation recovery, blocks
+    /// persistence with the schema 3 hint naming the file the loader read,
+    /// and the next start migrates, recovers and announces.
+    #[test]
+    fn migration_failure_save_before_replacement_keeps_schema_3_and_retries() {
+        let fx = relaunch_fixture("migration-failure-before-replacement");
+        // A second repository in the same root, cloned, with a worktree a
+        // crash mid-activation left recorded as pending.
+        let second = cloned_sibling(&fx._fixture, "recovering");
+        git(&second, &["branch", "occupied-before-crash"]);
+        let occupied = fx.root.join("occupied-before-crash");
+        git(
+            &second,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                occupied.to_str().unwrap(),
+                "occupied-before-crash",
+            ],
+        );
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let snapshot = baude_core::git::discover_repository(&second).unwrap();
+        let prepared = baude_core::lifecycle::prepare_activation(
+            &mut first.repository_state,
+            &snapshot,
+            "occupied-before-crash",
+        )
+        .unwrap();
+        baude_core::lifecycle::record_pending_activation(
+            &mut first.repository_state,
+            &snapshot,
+            &prepared,
+        )
+        .unwrap();
+        first.save_durable_status().unwrap();
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let (state_file, v2, source) = drift_and_write_v2(&fx);
+        let backup = persist::backup_path_for(&state_file);
+        let file_name = state_file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::Rename);
+        persist::created_temps_for_test();
+        app.restore();
+        let temps = persist::created_temps_for_test();
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bytes = std::fs::read(&state_file).unwrap();
+        let backup_bytes = std::fs::read(&backup).ok();
+        let blocked = app.persistence_blocked;
+        let sessions = app.sessions.len();
+        let memory = app.repository_state.clone();
+        let cached = app.default_rows.len();
+        let left: Vec<_> = memory
+            .repositories
+            .iter()
+            .filter_map(|repository| app.migration_left_reason(repository.key))
+            .map(str::to_owned)
+            .collect();
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        drop(app);
+
+        assert_eq!(
+            raw, 3,
+            "a save ran ahead of the migration and stamped schema {raw}"
+        );
+        assert_eq!(bytes, v2, "no recovery saved ahead of the migration");
+        assert_eq!(
+            backup_bytes.as_ref(),
+            Some(&v2),
+            "the backup is the v2 file"
+        );
+        let names: Vec<String> = temps
+            .iter()
+            .map(|temp| temp.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .first()
+                .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema3.bak.tmp-"))),
+            "the backup temp is the first temp created: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with(&format!(".{file_name}.tmp-"))),
+            "no ordinary save ran: {names:?}"
+        );
+        assert!(blocked, "persistence is blocked");
+        assert_eq!(sessions, 0, "no session spawned");
+        assert_eq!(memory, source, "memory holds the schema 3 rows");
+        assert_eq!(cached, 0, "no default is published");
+        assert!(left.is_empty(), "no left reason is published: {left:?}");
+        assert!(message.starts_with("persistence is blocked: "), "{message}");
+        assert!(
+            message.contains(&state_file.display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+
+        // The next start, without the failure, finishes the migration.
+        let mut retry = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut retry);
+        let recovered = row_at_path(&retry, &occupied).map(|row| row.key);
+        let recovered_running =
+            recovered.is_some_and(|key| retry.runtime_checkouts.contains_key(&key));
+        kill_all_and_reap(&mut retry);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&backup).ok(), Some(v2), "D-KEEP");
+        assert!(recovered_running, "the activation recovery ran");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(" moved 1 default row")),
+            "{rows:#?}"
+        );
+    }
+
+    /// D-BACKUP: a backup that cannot be written blocks persistence, names
+    /// the backup path, and leaves the state file and the directory as they
+    /// were.
+    #[test]
+    fn migration_failure_backup_write_blocks_and_changes_nothing() {
+        let fx = relaunch_fixture("migration-failure-backup-write");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let fault = persist::fault_backups_for_test(persist::BackupFault::Write);
+        app.restore();
+        drop(fault);
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        let temps: Vec<String> = std::fs::read_dir(&fx.state_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".schema3.bak.tmp-"))
+            .collect();
+
+        assert!(!backup.exists(), "no backup");
+        assert!(temps.is_empty(), "no backup temp: {temps:?}");
+        assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+        assert!(blocked);
+        assert!(message.contains(&backup.display().to_string()), "{message}");
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+    }
+
+    /// D-BACKUP: an unusable entry at the backup name, a dangling symlink,
+    /// blocks persistence and is left exactly as it was.
+    #[cfg(unix)]
+    #[test]
+    fn migration_failure_unusable_backup_blocks_and_touches_nothing() {
+        let fx = relaunch_fixture("migration-failure-unusable-backup");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let target = fx.root.join("nowhere");
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.restore();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+
+        assert!(blocked);
+        assert!(
+            message.contains(&backup.display().to_string()) && message.contains("move it aside"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+        assert_eq!(std::fs::read_link(&backup).ok(), Some(target));
+    }
+
+    /// Review L34@fdd35d1: a read-back failure after replacement makes no
+    /// claim that the file is still at schema 3, and the next start loads
+    /// the file as current.
+    #[test]
+    fn migration_failure_read_back_after_replacement_is_not_called_schema_3() {
+        let fx = relaunch_fixture("migration-failure-read-back");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let fault = baude_core::migration::fail_read_back_for_test();
+        app.restore();
+        drop(fault);
+        let blocked = app.persistence_blocked;
+        let sessions = app.sessions.len();
+        let cached = app.default_rows.len();
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        drop(app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        let mut next = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut next);
+        let row = checkout_row_by_key(&next, main).clone();
+        kill_all_and_reap(&mut next);
+
+        assert!(blocked);
+        assert_eq!(sessions, 0);
+        assert_eq!(cached, 0);
+        assert!(message.starts_with("persistence is blocked: "), "{message}");
+        assert!(
+            message.contains(&state_file.display().to_string())
+                && message.contains(&backup.display().to_string()),
+            "{message}"
+        );
+        assert!(message.ends_with(UNCONFIRMED_ENDING), "{message}");
+        assert!(!message.contains("still at schema 3"), "{message}");
+        assert_eq!(raw, 4);
+        assert!(
+            !rows.iter().any(|row| row.contains("backup at")),
+            "no migration message: {rows:#?}"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+    }
+
+    /// A migration write that fails after replacement is a success: the
+    /// file is at schema 4, persistence is dirty rather than blocked, the
+    /// message is drawn, and the next successful save clears the dirt.
+    #[test]
+    fn migration_failure_after_replacement_is_a_degraded_success() {
+        let fx = relaunch_fixture("migration-failure-degraded");
+        let (_, _, state_file, _) = v2_drifted_main(&fx, false);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        let mut lp = Loop::new(400, 40);
+        lp.step(&mut app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let dirty = app.persistence_dirty;
+        let blocked = app.persistence_blocked;
+        let mut rows = until_restored(&mut lp, &mut app);
+        rows.extend(drive_restore(&mut lp, &mut app));
+        app.save();
+        let dirty_after_save = app.persistence_dirty;
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(raw, 4);
+        assert!(dirty, "persistence is dirty right after restore");
+        assert!(!blocked);
+        assert!(rows.contains(&moved_one(&state_file)), "{rows:#?}");
+        assert!(!dirty_after_save, "the next successful save clears it");
+    }
+
+    /// Review L93@82942f6, the all-stop path: a Phase A write failure after
+    /// the migration's own write committed keeps the schema 4 file, its
+    /// backup and the seeded default, and draws the failure, then the
+    /// announcement.
+    #[test]
+    fn migration_failure_phase_a_after_a_committed_migration_still_announces() {
+        let fx = relaunch_fixture("migration-failure-phase-a");
+        let (main, repository, state_file, v2) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let migrated = std::fs::read(&state_file).unwrap();
+        let default = app.default_row(repository).cloned();
+        let first = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third = next_row(&mut lp, &mut app);
+        let held = app.migration_message.clone();
+        let queued = app.status_notices.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            migrated,
+            "nothing wrote after the migration"
+        );
+        let saved = saved_row(&fx.state_root, main);
+        assert_eq!(saved.role, CheckoutRole::Main, "the migration's write");
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(v2)
+        );
+        assert_eq!(default, Some(not_created("main")));
+        assert!(first.starts_with(" restore save failed: "), "{first}");
+        assert_eq!(second, moved_one(&state_file));
+        assert!(
+            !third.starts_with(" restore save failed") && third != moved_one(&state_file),
+            "{third}"
+        );
+        assert_eq!(held, None);
+        assert_eq!(queued, 0);
+    }
+
+    /// Review L88@fdd35d1: Phase A's isolated path stops one row and Phase B
+    /// releases the other in the same loop pass, overwriting the error in
+    /// the message slot with progress; the error is still drawn first.
+    #[test]
+    fn migration_failure_isolated_phase_a_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-isolated");
+        let (_, linked, _) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        let (state_file, _, _) = drift_and_write_v2(&fx);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::RefusedRow(
+            ValidationRow::Checkout(linked),
+        ));
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let first = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third = next_row(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            first.starts_with(" restore save failed: ")
+                && first.ends_with("was stopped and the rest were restored"),
+            "{first}"
+        );
+        assert_eq!(second, moved_one(&state_file));
+        for row in [&first, &second, &third] {
+            assert!(!row.contains("restoring"), "{row}");
+        }
+    }
+
+    /// Review L88@fdd35d1: a failed first release, then a successful second
+    /// one whose progress replaces it in the message slot; the failure is
+    /// still drawn first, then the announcement, and `restoring 2/2` never.
+    #[test]
+    fn migration_failure_early_release_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-early-release");
+        let (main, linked, _) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        let (state_file, _, source) = drift_and_write_v2(&fx);
+        let name_of = |key: CheckoutKey| {
+            source
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row")
+                .session
+                .name
+                .clone()
+        };
+        let first_name = name_of(main);
+        let failure =
+            format!(" restoring 1/2: could not start {first_name}: injected release failure");
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.fail_release_for_test = Some(first_name.clone());
+        let mut lp = Loop::new(400, 40);
+        let during = until_restored(&mut lp, &mut app);
+        let after = [
+            next_row(&mut lp, &mut app),
+            {
+                app.age_status_notice_for_test();
+                next_row(&mut lp, &mut app)
+            },
+            {
+                app.age_status_notice_for_test();
+                next_row(&mut lp, &mut app)
+            },
+        ];
+        let live = |app: &App, key: CheckoutKey| {
+            app.runtime_checkouts
+                .get(&key)
+                .and_then(|id| app.session(*id))
+                .is_some_and(|session| !session.claude.is_exited())
+        };
+        let first_live = live(&app, main);
+        let second_live = live(&app, linked);
+        kill_all_and_reap(&mut app);
+
+        assert!(during.contains(&failure), "{during:#?}");
+        assert_eq!(after[0], failure);
+        assert_eq!(after[1], moved_one(&state_file));
+        assert!(
+            after[2] != failure && after[2] != moved_one(&state_file),
+            "{}",
+            after[2]
+        );
+        for row in &after {
+            assert!(!row.contains("restoring 2/2"), "{row}");
+        }
+        assert!(!first_live, "the failed release left no running session");
+        assert!(second_live, "the second runs");
+    }
+
+    /// Review L85@2c4a1bd: a restore error `App::restore` writes itself, with
+    /// no gated release after it, reaches `restore_error` and is drawn
+    /// before the announcement instead of being erased by the queue.
+    #[test]
+    fn migration_failure_standalone_recovery_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-standalone");
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        close_row_session(&mut first, main);
+        first
+            .admit_standalone(&fx.standalone)
+            .unwrap()
+            .expect("standalone runtime");
+        let standalone = first
+            .repository_state
+            .standalone_sessions
+            .first()
+            .expect("one standalone row")
+            .key;
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let (state_file, _, _) = drift_and_write_v2(&fx);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.contradict_restore_for_test = Some((
+            RestoreSite::Standalone,
+            ValidationRow::Standalone(standalone),
+        ));
+        let mut lp = Loop::new(400, 40);
+        lp.step(&mut app);
+        let in_progress = app.restore_in_progress();
+        let gated = gated_count(&app);
+        let error = app.restore_error.clone().unwrap_or_default();
+        let blocked = app.persistence_blocked;
+        let first_row = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second_row = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third_row = next_row(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "the migration succeeded");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert!(!in_progress, "no gated release follows");
+        assert_eq!(gated, 0);
+        assert!(
+            error.starts_with("standalone recovery: ")
+                && error.contains(&format!("standalone session {}", standalone.get())),
+            "{error}"
+        );
+        assert!(
+            first_row.starts_with(" standalone recovery: "),
+            "{first_row}"
+        );
+        assert_eq!(second_row, moved_one(&state_file));
+        assert!(
+            !third_row.starts_with(" standalone recovery") && third_row != moved_one(&state_file),
+            "{third_row}"
+        );
+    }
+
+    /// A migrated file is loaded as current on the next launch: no backup
+    /// write and no migration message.
+    #[test]
+    fn migration_relaunch_after_success_does_nothing_again() {
+        let fx = relaunch_fixture("migration-relaunch");
+        let (_, _, state_file, _) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let mut migrated = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let first_rows = drive_restore(&mut lp, &mut migrated);
+        kill_all_and_reap(&mut migrated);
+        drop(migrated);
+        let bytes = std::fs::read(&backup).unwrap();
+        let modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            first_rows.contains(&moved_one(&state_file)),
+            "{first_rows:#?}"
+        );
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("backup at")),
+            "{rows:#?}"
         );
     }
 
