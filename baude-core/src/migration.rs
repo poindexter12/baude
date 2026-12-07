@@ -603,17 +603,7 @@ fn stop_at(step: MigrationStep) -> Result<(), MigrationError> {
     }
     match action {
         StopAction::Interrupt => Err(MigrationError::Interrupted(step)),
-        StopAction::Park { ready } => park_until_killed(&ready),
-    }
-}
-
-/// Write `ready`, then sleep until the process is killed. Shared with the
-/// persist parks so every kill test waits on the same signal.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn park_until_killed(ready: &std::path::Path) -> ! {
-    std::fs::write(ready, std::process::id().to_string()).expect("write the park's ready file");
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        StopAction::Park { ready } => persist::park_until_killed(&ready),
     }
 }
 
@@ -2595,8 +2585,384 @@ mod tests {
                 };
                 std::fs::write(&ready, seen).expect("write the load result");
             }
-            other => panic!("unknown child mode {other:?}"),
+            Some(park) => {
+                let source = match load() {
+                    Ok(LoadOutcome::NeedsDefaultMigration(source)) => source,
+                    other => panic!("the child expected a schema 3 load, got {other:?}"),
+                };
+                let collide = park.starts_with("collision-");
+                let _collision = collide.then(persist::collide_first_temp_for_test);
+                let ready = ready.clone();
+                let _stop;
+                let _save;
+                let _backup;
+                match park.trim_start_matches("collision-") {
+                    "after-transitions" if !collide => {
+                        _stop = stop_migration_for_test(
+                            MigrationStep::AfterTransitions,
+                            StopAction::Park { ready },
+                        );
+                    }
+                    "after-temp-sync" => {
+                        _save =
+                            persist::park_save_for_test(persist::SavePark::AfterTempSync, ready);
+                    }
+                    "after-rename" => {
+                        _save = persist::park_save_for_test(persist::SavePark::AfterRename, ready);
+                    }
+                    "backup-mid-temp" if !collide => {
+                        _backup =
+                            persist::park_backup_for_test(persist::BackupPark::MidTempWrite, ready);
+                    }
+                    _ => panic!("unknown child park {park:?}"),
+                }
+                let result = migrate_default_rows(&source);
+                panic!("the child returned from {park} instead of parking: {result:?}");
+            }
+            None => panic!("the child mode is not UTF-8"),
         }
+    }
+
+    /// Re-execute the child at `park` over the state root at `config`, wait
+    /// for it to park, bounded at 30 s, then SIGKILL it. Returns its pid,
+    /// which names every temp it created. A killed child prints no test
+    /// summary, so this asserts the kill itself: signal 9, never an exit.
+    fn kill_child_parked_at(f: &Fixture, park: &str, config: &Path) -> u32 {
+        use std::os::unix::process::ExitStatusExt;
+        let ready = f.root.join(format!("ready-{park}"));
+        let mut child = child_command(f, park, config, &ready)
+            .spawn()
+            .expect("re-exec the test binary");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().expect("poll the child") {
+                panic!(
+                    "the child exited at {park} before it parked: {status:?}\n{}",
+                    child_output(f, &ready)
+                );
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the child never parked at {park} within 30 s\n{}",
+                    child_output(f, &ready)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().expect("SIGKILL the parked child");
+        let status = child.wait().expect("reap the killed child");
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "the child at {park} must die by SIGKILL, not exit: {status:?}\n{}",
+            child_output(f, &ready)
+        );
+        assert_eq!(status.code(), None, "{status:?}");
+        pid
+    }
+
+    /// Every entry of `config` whose name starts with `.<state file>.<kind>`.
+    fn hidden_entries(config: &Path, path: &Path, kind: &str) -> Vec<String> {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let prefix = format!(".{name}.{kind}");
+        entries(config)
+            .into_iter()
+            .filter(|entry| entry.starts_with(&prefix))
+            .collect()
+    }
+
+    /// The leak scanner over `config` and the managed worktree base.
+    fn scan(config: &Path) -> crate::worktree_scan::ScanReport {
+        crate::worktree_scan::scan_at(&crate::worktree_scan::ScanRoots {
+            worktrees_base: crate::git::worktrees_base(),
+            config_dir: config.to_path_buf(),
+        })
+        .expect("the scan runs")
+    }
+
+    /// A scan of a crashed root before its relaunch: the migration's own
+    /// leftover keeps the inventory incomplete, so nothing is cleared on its
+    /// account.
+    fn assert_fail_closed(config: &Path) {
+        let report = scan(config);
+        assert!(
+            !report.state_inventory.complete,
+            "a migration leftover keeps the inventory incomplete: {:?}",
+            report.state_inventory
+        );
+        assert!(
+            report.candidates.iter().all(|found| !matches!(
+                found.verdict,
+                crate::worktree_scan::Verdict::Removable { .. }
+            )),
+            "{:?}",
+            report.candidates
+        );
+    }
+
+    /// After the relaunch the crashed root scans exactly as the reference
+    /// root does: complete, over the same file names.
+    fn assert_scans_as_reference(pair: &CrashPair) {
+        let crashed = scan(&pair.config).state_inventory;
+        let reference = scan(&pair.reference_config).state_inventory;
+        assert!(reference.complete, "{reference:?}");
+        assert_eq!(crashed.complete, reference.complete, "{crashed:?}");
+        assert_eq!(crashed.files_checked, reference.files_checked);
+    }
+
+    /// A kill after every transition and before the write leaves the v2
+    /// bytes and a complete backup; the parent's relaunch, once the kill
+    /// released the child's lock, migrates to the uninterrupted result.
+    #[test]
+    fn crash_killed_between_transitions_and_write_relaunches_to_the_same_result() {
+        let f = Fixture::new("migration-kill-after-transitions");
+        let (repo, state) = followed_linked_default(&f);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+
+        kill_child_parked_at(&f, "after-transitions", &pair.config);
+
+        assert_eq!(std::fs::read(&pair.path).unwrap(), pair.original);
+        assert_eq!(std::fs::read(pair.backup()).unwrap(), pair.original);
+        assert!(hidden_entries(&pair.config, &pair.path, "schema4.tmp-").is_empty());
+        let report = migrate_default_rows(&load_source(&pair.config))
+            .expect("the relaunch's migration completes");
+        persist::release_state_lock_for_test(&pair.path);
+        assert!(!report.backup_written);
+        pair.assert_matches_reference();
+        assert_scans_as_reference(&pair);
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+    }
+
+    /// A kill inside the writer after its temp is synced and before the
+    /// rename leaves the v2 file and an orphan holding the full result.
+    ///
+    /// The orphan is the migration's own temp, `.<state file>.schema4.tmp-`:
+    /// only `save_migrated` makes such names, under the workspace lock. Until
+    /// the next migration the scanner keeps it fail-closed, so nothing is
+    /// pruned on its account; the relaunch's `save_migrated` removes it under
+    /// the lock before writing, after which the root scans exactly as the
+    /// uninterrupted run's does.
+    #[test]
+    fn crash_killed_inside_the_write_before_rename_relaunches_to_the_same_result() {
+        let f = Fixture::new("migration-kill-after-temp-sync");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+        let result = std::fs::read(&pair.reference_path).unwrap();
+
+        let pid = kill_child_parked_at(&f, "after-temp-sync", &pair.config);
+
+        assert_eq!(std::fs::read(&pair.path).unwrap(), pair.original);
+        assert_eq!(std::fs::read(pair.backup()).unwrap(), pair.original);
+        let orphans = hidden_entries(&pair.config, &pair.path, "schema4.tmp-");
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        let name = pair
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            orphans[0].starts_with(&format!(".{name}.schema4.tmp-{pid}-")),
+            "the orphan is the child's own temp: {orphans:?}"
+        );
+        assert_eq!(
+            std::fs::read(pair.config.join(&orphans[0])).unwrap(),
+            result,
+            "the orphan holds the full schema 4 result"
+        );
+        assert_fail_closed(&pair.config);
+
+        migrate_default_rows(&load_source(&pair.config))
+            .expect("the relaunch's migration completes");
+        persist::release_state_lock_for_test(&pair.path);
+        pair.assert_matches_reference();
+        assert_scans_as_reference(&pair);
+    }
+
+    /// A kill inside the writer after the rename and before the directory
+    /// sync leaves the full result and no temp; the relaunch loads it as
+    /// `Current`, migrates nothing and leaves the backup unchanged.
+    #[test]
+    fn crash_killed_after_rename_before_directory_sync_relaunches_as_current() {
+        let f = Fixture::new("migration-kill-after-rename");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+
+        kill_child_parked_at(&f, "after-rename", &pair.config);
+
+        assert_eq!(testing::raw_schema_version(&pair.path), 4);
+        pair.assert_matches_reference();
+        let loaded = persist::load_for_workspace_strict_at(
+            &pair.config,
+            "state",
+            crate::workspace::active(),
+            |_| unreachable!(),
+        )
+        .expect("the relaunch loads");
+        persist::release_state_lock_for_test(&pair.path);
+        assert!(
+            matches!(loaded, LoadOutcome::Current(_)),
+            "nothing is migrated again: {loaded:?}"
+        );
+        pair.assert_matches_reference();
+        assert_scans_as_reference(&pair);
+    }
+
+    /// Review L33@fdd35d1, plan 25-01's cycle 2 contract under a real kill:
+    /// the backup name only ever appears whole. A kill mid temp write leaves
+    /// no entry at the backup name, only the child's torn temp, and the
+    /// parent's relaunch, with no fault and no manual step, sweeps it and
+    /// writes the complete backup.
+    #[test]
+    fn crash_killed_mid_backup_temp_write_relaunches_unattended() {
+        let f = Fixture::new("migration-kill-backup-mid-temp");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+
+        let pid = kill_child_parked_at(&f, "backup-mid-temp", &pair.config);
+
+        assert_eq!(std::fs::read(&pair.path).unwrap(), pair.original);
+        assert!(
+            matches!(std::fs::symlink_metadata(pair.backup()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "a kill mid temp write leaves no entry at the backup name"
+        );
+        let torn = hidden_entries(&pair.config, &pair.path, "schema3.bak.tmp-");
+        assert_eq!(torn.len(), 1, "{torn:?}");
+        let name = pair
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            torn[0].starts_with(&format!(".{name}.schema3.bak.tmp-{pid}-")),
+            "{torn:?}"
+        );
+        let bytes = std::fs::read(pair.config.join(&torn[0])).unwrap();
+        assert!(bytes.len() < pair.original.len(), "the temp is torn");
+        assert_eq!(
+            bytes,
+            pair.original[..bytes.len()],
+            "a prefix of the v2 bytes"
+        );
+        assert_fail_closed(&pair.config);
+
+        let report = migrate_default_rows(&load_source(&pair.config))
+            .expect("the relaunch migrates with no manual step");
+        persist::release_state_lock_for_test(&pair.path);
+        assert!(
+            report.backup_written,
+            "the relaunch writes the whole backup"
+        );
+        pair.assert_matches_reference();
+        assert_scans_as_reference(&pair);
+    }
+
+    /// Review L125@fdd35d1, plan 25-01's cycle 2 contract under a real kill:
+    /// every migration attempt's temp stays in the migration namespace. After
+    /// a forced temp-name collision and a kill after the retry's temp sync,
+    /// the only leftovers are the collision entry and the retry's orphan,
+    /// both `.<state file>.schema4.tmp-`, and the relaunch sweeps both.
+    #[test]
+    fn crash_killed_after_a_temp_collision_leaves_only_migration_orphans() {
+        let f = Fixture::new("migration-kill-collision");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+        let result = std::fs::read(&pair.reference_path).unwrap();
+
+        kill_child_parked_at(&f, "collision-after-temp-sync", &pair.config);
+
+        assert_eq!(std::fs::read(&pair.path).unwrap(), pair.original);
+        assert_eq!(std::fs::read(pair.backup()).unwrap(), pair.original);
+        let orphans = hidden_entries(&pair.config, &pair.path, "schema4.tmp-");
+        assert_eq!(orphans.len(), 2, "{orphans:?}");
+        let mut contents: Vec<Vec<u8>> = orphans
+            .iter()
+            .map(|orphan| std::fs::read(pair.config.join(orphan)).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![Vec::new(), result],
+            "the empty collision entry and the retry's full orphan"
+        );
+        assert!(
+            hidden_entries(&pair.config, &pair.path, "tmp-").is_empty(),
+            "no ordinary-namespace temp"
+        );
+        assert_fail_closed(&pair.config);
+
+        migrate_default_rows(&load_source(&pair.config))
+            .expect("the relaunch's migration completes");
+        persist::release_state_lock_for_test(&pair.path);
+        pair.assert_matches_reference();
+        assert_scans_as_reference(&pair);
+    }
+
+    /// Review L122@2c4a1bd, plan 25-01's cycle 3 contract under a real kill:
+    /// after a collision, the retry's rename and a kill before the directory
+    /// sync, the collision entry survives a committed write, because
+    /// `save_migrated`'s post-commit sweep never ran. Nothing migrates again,
+    /// so the next locked load of the schema 4 file is its only cleanup: that
+    /// load is `Current`, changes neither the state file nor the backup, and
+    /// removes the entry, after which the root scans as the reference does.
+    #[test]
+    fn crash_killed_after_a_temp_collision_and_the_rename_relaunches_as_current_and_clean() {
+        let f = Fixture::new("migration-kill-collision-rename");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "kill", &state);
+        pair.reference();
+
+        kill_child_parked_at(&f, "collision-after-rename", &pair.config);
+
+        assert_eq!(testing::raw_schema_version(&pair.path), 4);
+        let state_bytes = std::fs::read(&pair.path).unwrap();
+        let backup_bytes = std::fs::read(pair.backup()).unwrap();
+        assert_eq!(state_bytes, std::fs::read(&pair.reference_path).unwrap());
+        assert_eq!(backup_bytes, pair.original);
+        let leftovers = hidden_entries(&pair.config, &pair.path, "schema4.tmp-");
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "only the collision entry: {leftovers:?}"
+        );
+        let collision = pair.config.join(&leftovers[0]);
+        assert!(std::fs::read(&collision).unwrap().is_empty());
+        assert!(hidden_entries(&pair.config, &pair.path, "tmp-").is_empty());
+        assert!(hidden_entries(&pair.config, &pair.path, "schema3.bak.tmp-").is_empty());
+        assert_fail_closed(&pair.config);
+
+        let loaded = persist::load_for_workspace_strict_at(
+            &pair.config,
+            "state",
+            crate::workspace::active(),
+            |_| unreachable!(),
+        )
+        .expect("the relaunch loads");
+        persist::release_state_lock_for_test(&pair.path);
+        assert!(
+            matches!(loaded, LoadOutcome::Current(_)),
+            "nothing is migrated again: {loaded:?}"
+        );
+        assert_eq!(std::fs::read(&pair.path).unwrap(), state_bytes);
+        assert_eq!(std::fs::read(pair.backup()).unwrap(), backup_bytes);
+        assert!(
+            matches!(std::fs::symlink_metadata(&collision),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "the locked load removed the collision entry"
+        );
+        assert_no_temps(&pair.config);
+        assert_scans_as_reference(&pair);
     }
 
     /// MIGR-02 concurrency: while this process holds the workspace lock from

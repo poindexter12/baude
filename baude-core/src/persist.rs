@@ -1134,6 +1134,97 @@ fn record_created_temp(path: &std::path::Path) {
     CREATED_TEMPS.with(|temps| temps.borrow_mut().push(path.to_path_buf()));
 }
 
+/// Write `ready`, then sleep until the process is killed. Every test park,
+/// the migration's and the writers', signals its parent test this one way.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn park_until_killed(ready: &std::path::Path) -> ! {
+    std::fs::write(ready, std::process::id().to_string()).expect("write the park's ready file");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Where [`park_save_for_test`] parks `atomic_save_current`.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SavePark {
+    /// After the temp's `sync_all` and the close of its handle, before the
+    /// rename: a kill here leaves the synced temp as an orphan.
+    AfterTempSync,
+    /// After the rename, before the directory sync: a kill here leaves the
+    /// replaced file and no temp, and the caller's post-commit work never
+    /// runs.
+    AfterRename,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SAVE_PARK: std::cell::RefCell<Option<(SavePark, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends a save park when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the park lasts only while the guard is alive"]
+pub struct SaveParkGuard(Option<(SavePark, PathBuf)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for SaveParkGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        SAVE_PARK.with(|park| *park.borrow_mut() = previous);
+    }
+}
+
+/// Park every `atomic_save_current` on this thread at `point`: write
+/// `ready`, then sleep until the process is killed.
+///
+/// Only a kill exercises these windows. An injected [`AtomicFailure`]
+/// returns through the writer's own cleanup, which removes the temp, and a
+/// crash runs no cleanup at all; so the orphan a real kill leaves, and the
+/// committed file whose post-commit sweep never ran, exist only under a
+/// park and a SIGKILL from the parent test (review L132@82942f6).
+#[cfg(any(test, feature = "test-support"))]
+pub fn park_save_for_test(point: SavePark, ready: PathBuf) -> SaveParkGuard {
+    SaveParkGuard(SAVE_PARK.with(|park| park.replace(Some((point, ready)))))
+}
+
+/// Where [`park_backup_for_test`] parks [`write_schema3_backup`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupPark {
+    /// After the first half of the bytes is written and flushed to the
+    /// temp, before its `sync_all`: the window where writing the backup name
+    /// directly would have left a torn backup (review L33@fdd35d1).
+    MidTempWrite,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BACKUP_PARK: std::cell::RefCell<Option<(BackupPark, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends a backup park when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the park lasts only while the guard is alive"]
+pub struct BackupParkGuard(Option<(BackupPark, PathBuf)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for BackupParkGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BACKUP_PARK.with(|park| *park.borrow_mut() = previous);
+    }
+}
+
+/// Park every [`write_schema3_backup`] on this thread at `point`: write
+/// `ready`, then sleep until the process is killed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn park_backup_for_test(point: BackupPark, ready: PathBuf) -> BackupParkGuard {
+    BackupParkGuard(BACKUP_PARK.with(|park| park.replace(Some((point, ready)))))
+}
+
 /// The one usable-backup rule: is the entry at `path` a schema 3 backup
 /// v2.8.1 could load?
 ///
