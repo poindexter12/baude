@@ -208,8 +208,8 @@ mod tests {
         // A new cache name is what makes an installed page drop the shell it
         // cached before the confirmation named a removed default's branch.
         assert!(
-            worker.contains("\"baude-v11\""),
-            "cache name is not baude-v11"
+            worker.contains("\"baude-v12\""),
+            "cache name is not baude-v12"
         );
         assert!(
             !worker.contains("baude-v10"),
