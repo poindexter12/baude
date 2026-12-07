@@ -2126,4 +2126,435 @@ mod tests {
         assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
         assert_eq!(testing::branch_heads(&repo.clone), heads);
     }
+
+    /// The case (b) shape: the baude-made linked default followed a switch
+    /// to a milestone branch while the main checkout went back to `main`, so
+    /// the migration both demotes and promotes a row.
+    fn followed_linked_default(f: &Fixture) -> (DefaultRowRepo, RepositoryState) {
+        let (repo, mut state, _, _, _, linked) = baude_made_default(f);
+        testing::git_in(&linked, &["switch", "-q", "-c", "gsd/v2.3-milestone-close"]);
+        testing::git_in(&repo.clone, &["switch", "-q", "main"]);
+        testing::drift_like_v2(&mut state);
+        (repo, state)
+    }
+
+    /// One in-process stop: a test stop, a backup fault or a write failure.
+    enum Stop {
+        Step(MigrationStep),
+        Backup(persist::BackupFault),
+        Write(persist::AtomicFailure),
+    }
+
+    /// Every in-process stop, each on a fresh pair of roots over the case
+    /// (b) shape, leaves the v2 bytes, and the rerun with no stop ends
+    /// byte-equal to the uninterrupted run with the v2 backup and no temp of
+    /// any writer left. The `StopAfterLink` rerun takes the Kept path, so its
+    /// clean listing proves the Kept path swept the link's leftover temp
+    /// (review L124@fdd35d1).
+    #[test]
+    fn crash_at_every_step_then_relaunch_matches_an_uninterrupted_run() {
+        use persist::{AtomicFailure, BackupFault};
+        let f = Fixture::new("migration-crash-every-step");
+        let (repo, state) = followed_linked_default(&f);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let cases = [
+            (
+                "after-transitions",
+                Stop::Step(MigrationStep::AfterTransitions),
+                false,
+            ),
+            (
+                "backup-stop-after-temp",
+                Stop::Backup(BackupFault::StopAfterTemp),
+                true,
+            ),
+            (
+                "backup-torn-temp",
+                Stop::Backup(BackupFault::TornTemp),
+                true,
+            ),
+            (
+                "backup-stop-after-link",
+                Stop::Backup(BackupFault::StopAfterLink),
+                false,
+            ),
+            ("write", Stop::Write(AtomicFailure::Write), false),
+            ("sync", Stop::Write(AtomicFailure::Sync), false),
+            ("rename", Stop::Write(AtomicFailure::Rename), false),
+        ];
+
+        for (label, stop, rerun_writes_backup) in cases {
+            let pair = CrashPair::new(&f, label, &state);
+            let reference = pair.reference();
+            let source = load_source(&pair.config);
+            let stopped = match &stop {
+                Stop::Step(step) => {
+                    let _stop = stop_migration_for_test(*step, StopAction::Interrupt);
+                    migrate_default_rows(&source)
+                }
+                Stop::Backup(fault) => {
+                    let _fault = persist::fault_backups_for_test(fault.clone());
+                    migrate_default_rows(&source)
+                }
+                Stop::Write(failure) => migrate_default_rows_for_test(&source, Some(*failure)),
+            };
+            let error = match stopped {
+                Ok(report) => panic!("{label}: the stop did not stop: {}", report.message()),
+                Err(error) => error,
+            };
+            assert!(error.still_schema3(), "{label}: {error:?}");
+            assert_eq!(
+                std::fs::read(&pair.path).unwrap(),
+                pair.original,
+                "{label}: the stop left the v2 bytes"
+            );
+            if matches!(stop, Stop::Backup(BackupFault::TornTemp)) {
+                assert!(
+                    matches!(std::fs::symlink_metadata(pair.backup()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "{label}: a torn temp never puts an entry at the backup name"
+                );
+            }
+
+            let report = migrate_default_rows(&load_source(&pair.config))
+                .unwrap_or_else(|error| panic!("{label}: the rerun migrates: {error}"));
+            persist::release_state_lock_for_test(&pair.path);
+
+            pair.assert_matches_reference();
+            assert_eq!(
+                report.backup_written, rerun_writes_backup,
+                "{label}: a backup that was published is kept, one that was not is written"
+            );
+            assert_eq!(
+                report.state.checkouts.len(),
+                reference.state.checkouts.len(),
+                "{label}"
+            );
+            assert_eq!(report.moved(), 1, "{label}: {}", report.message());
+            assert_eq!(
+                testing::worktree_porcelain(&repo.clone),
+                porcelain,
+                "{label}"
+            );
+            assert_eq!(testing::branch_heads(&repo.clone), heads, "{label}");
+        }
+    }
+
+    /// Review L133@82942f6: a stop after an adoption was computed, then a
+    /// rerun, adopts the same unrowed worktree exactly once, with the same
+    /// key and both counters equal to the uninterrupted run's, because each
+    /// rerun starts from the schema 3 file and its counters.
+    #[test]
+    fn crash_after_transitions_with_an_adoption_replays_to_the_same_keys() {
+        let f = Fixture::new("migration-crash-adoption");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let mut state = RepositoryState::default();
+        let (repository, _) = admit(&mut state, &repo);
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        // A worktree the user made holds main and has no row.
+        let user = add_worktree(&repo.clone, &repo.root.join("wt-main"), &[], Some("main"));
+        testing::drift_like_v2(&mut state);
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        let at_user = |state: &RepositoryState| -> Vec<CheckoutKey> {
+            state
+                .checkouts
+                .iter()
+                .filter(|row| row.observed_path.to_path_buf() == user)
+                .map(|row| row.key)
+                .collect()
+        };
+        assert!(at_user(&state).is_empty(), "the user worktree has no row");
+        let pair = CrashPair::new(&f, "adoption", &state);
+        let reference = pair.reference();
+        let adopted = at_user(&reference.state);
+        assert_eq!(adopted.len(), 1, "the reference adopts the worktree once");
+        assert_eq!(
+            outcome_of(&reference, repository),
+            &RepositoryMigration::Moved(DefaultRow::Checkout(adopted[0])),
+            "the adopted worktree is the default"
+        );
+
+        let error = {
+            let _stop =
+                stop_migration_for_test(MigrationStep::AfterTransitions, StopAction::Interrupt);
+            migrate_default_rows(&load_source(&pair.config)).unwrap_err()
+        };
+        assert!(
+            matches!(
+                error,
+                MigrationError::Interrupted(MigrationStep::AfterTransitions)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&pair.path).unwrap(), pair.original);
+        let report = migrate_default_rows(&load_source(&pair.config)).expect("the rerun migrates");
+        persist::release_state_lock_for_test(&pair.path);
+
+        assert_eq!(
+            at_user(&report.state),
+            adopted,
+            "the same key, adopted once"
+        );
+        assert_eq!(
+            report.state.checkouts.len(),
+            reference.state.checkouts.len()
+        );
+        assert_eq!(
+            report.state.next_checkout_key,
+            reference.state.next_checkout_key
+        );
+        assert_eq!(
+            report.state.next_first_seen_order,
+            reference.state.next_first_seen_order
+        );
+        assert_eq!(
+            report.state.next_checkout_key,
+            state.next_checkout_key + 1,
+            "one key was allocated, for the one adoption"
+        );
+        pair.assert_matches_reference();
+        assert_eq!(
+            testing::worktree_porcelain(&repo.clone),
+            porcelain,
+            "no worktree was created"
+        );
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// A write that fails after the rename, at the directory sync, is a
+    /// degraded success: the file is the full schema 4 result, the next load
+    /// is `Current`, and nothing is migrated a second time.
+    #[test]
+    fn crash_after_rename_is_a_degraded_success_and_is_not_rerun() {
+        let f = Fixture::new("migration-crash-after-rename");
+        let (_repo, state) = followed_linked_default(&f);
+        let pair = CrashPair::new(&f, "directory-sync", &state);
+        pair.reference();
+
+        let report = migrate_default_rows_for_test(
+            &load_source(&pair.config),
+            Some(persist::AtomicFailure::DirectorySync),
+        )
+        .expect("a failure after the rename is a degraded success");
+        assert!(report.degraded.is_some(), "{report:?}");
+        assert!(report.backup_written);
+        persist::release_state_lock_for_test(&pair.path);
+
+        pair.assert_matches_reference();
+        let loaded = persist::load_for_workspace_strict_at(
+            &pair.config,
+            "state",
+            crate::workspace::active(),
+            |_| unreachable!(),
+        )
+        .expect("the relaunch loads");
+        assert!(
+            matches!(loaded, LoadOutcome::Current(_)),
+            "nothing is migrated again: {loaded:?}"
+        );
+        persist::release_state_lock_for_test(&pair.path);
+        pair.assert_matches_reference();
+    }
+
+    /// Each entry of `dir` but the workspace lock, with its size and
+    /// modified time.
+    fn listing(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+        entries(dir)
+            .into_iter()
+            .filter(|name| !name.ends_with(".lock"))
+            .map(|name| {
+                let metadata = std::fs::symlink_metadata(dir.join(&name)).unwrap();
+                (name, metadata.len(), metadata.modified().unwrap())
+            })
+            .collect()
+    }
+
+    /// A relaunch after a successful migration writes nothing: no backup, no
+    /// transition, no write. Only the workspace lock, which every load
+    /// stamps with its pid, may change.
+    #[test]
+    fn relaunch_after_success_writes_nothing() {
+        let f = Fixture::new("migration-relaunch-after-success");
+        let (_repo, state) = followed_main(&f);
+        let (config, path, original) = v2_file(&f, "config", &state);
+        migrate_default_rows(&load_source(&config)).expect("the migration completes");
+        persist::release_state_lock_for_test(&path);
+        let before = listing(&config);
+        let backup = persist::backup_path_for(&path);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(
+            before.iter().any(|(name, ..)| backup.ends_with(name)),
+            "{before:?}"
+        );
+
+        let loaded = persist::load_for_workspace_strict_at(
+            &config,
+            "state",
+            crate::workspace::active(),
+            |_| unreachable!(),
+        )
+        .expect("the relaunch loads");
+        persist::release_state_lock_for_test(&path);
+
+        assert!(matches!(loaded, LoadOutcome::Current(_)), "{loaded:?}");
+        assert_eq!(listing(&config), before);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+    }
+
+    /// D-KEEP: after a downgrade, which copies the backup over the state
+    /// file, and a v2-style change to that file, a re-upgrade keeps the first
+    /// backup byte for byte and migrates the changed file.
+    #[test]
+    fn downgrade_and_reupgrade_keeps_the_first_backup() {
+        let f = Fixture::new("migration-downgrade");
+        let (repo, state) = followed_main(&f);
+        let (config, path, original) = v2_file(&f, "config", &state);
+        let first = migrate_default_rows(&load_source(&config)).expect("the first upgrade");
+        persist::release_state_lock_for_test(&path);
+        assert!(first.backup_written);
+        let backup = persist::backup_path_for(&path);
+        let first_backup = std::fs::read(&backup).unwrap();
+        assert_eq!(first_backup, original);
+
+        // The downgrade steps: copy the backup over the state file.
+        std::fs::copy(&backup, &path).unwrap();
+        // v2 runs on and follows a switch.
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "topic"]);
+        let mut downgraded: StateFile = serde_json::from_slice(&std::fs::read(&path).unwrap())
+            .expect("the downgraded file parses");
+        testing::drift_like_v2(&mut downgraded.state);
+        let changed = testing::write_schema3_state(&path, &downgraded.state);
+        assert_ne!(changed, first_backup, "v2 changed the file");
+
+        let report = migrate_default_rows(&load_source(&config)).expect("the re-upgrade");
+        persist::release_state_lock_for_test(&path);
+
+        assert!(!report.backup_written, "the first backup is kept");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            first_backup,
+            "the first backup is byte for byte unchanged"
+        );
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let main = report
+            .state
+            .checkouts
+            .iter()
+            .find(|row| row.observed_path.to_path_buf() == repo.clone)
+            .expect("the main row");
+        assert_eq!(main.role, CheckoutRole::Main);
+        assert_eq!(main.observed_branch.as_deref(), Some("refs/heads/topic"));
+        assert_eq!(
+            report.repositories[0].outcome,
+            RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+    }
+
+    // ---- the re-executed child for the cross-process tests ----
+
+    /// The child entry's own marker variables. It reads these and nothing
+    /// else from its environment.
+    const CHILD_MODE: &str = "BAUDE_MIGRATION_CHILD_MODE";
+    const CHILD_ROOT: &str = "BAUDE_MIGRATION_CHILD_ROOT";
+    const CHILD_CONFIG: &str = "BAUDE_MIGRATION_CHILD_CONFIG";
+    const CHILD_WORKSPACE: &str = "BAUDE_MIGRATION_CHILD_WORKSPACE";
+    const CHILD_READY: &str = "BAUDE_MIGRATION_CHILD_READY";
+    const CHILD_TEST: &str = "migration::tests::crash_child_parks_at_a_step";
+
+    /// This test binary re-executed for [`CHILD_TEST`] in `mode`, over the
+    /// parent fixture's root and the state root at `config`, with its output
+    /// in files under the fixture root, outside every config directory.
+    fn child_command(
+        f: &Fixture,
+        mode: &str,
+        config: &Path,
+        ready: &Path,
+    ) -> std::process::Command {
+        let logs = f.subdir("child-logs");
+        let stem = ready
+            .file_name()
+            .expect("the ready file has a name")
+            .to_string_lossy()
+            .into_owned();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_MODE, mode)
+            .env(CHILD_ROOT, &f.root)
+            .env(CHILD_CONFIG, config)
+            .env(CHILD_WORKSPACE, &crate::workspace::active().name)
+            .env(CHILD_READY, ready)
+            .env("BAUDE_TEST_FIXTURE_ROOT", &f.root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(logs.join(format!("{stem}.stdout"))).unwrap())
+            .stderr(std::fs::File::create(logs.join(format!("{stem}.stderr"))).unwrap());
+        command
+    }
+
+    /// The child's captured stdout and stderr, for a failure message.
+    fn child_output(f: &Fixture, ready: &Path) -> String {
+        let logs = f.root.join("child-logs");
+        let stem = ready.file_name().unwrap().to_string_lossy().into_owned();
+        let read = |suffix: &str| {
+            std::fs::read_to_string(logs.join(format!("{stem}.{suffix}"))).unwrap_or_default()
+        };
+        format!(
+            "--- stdout ---\n{}\n--- stderr ---\n{}",
+            read("stdout"),
+            read("stderr")
+        )
+    }
+
+    /// The child entry. With [`CHILD_MODE`] absent it returns at once, so
+    /// the ordinary suite passes it as a no-op.
+    #[test]
+    fn crash_child_parks_at_a_step() {
+        let Some(_mode) = std::env::var_os(CHILD_MODE) else {
+            return;
+        };
+    }
+
+    /// MIGR-02 concurrency: while this process holds the workspace lock from
+    /// a load, a second process loading the same file gets `Locked`, naming
+    /// this process, so two migrations of one file never run at once.
+    #[test]
+    fn crash_two_loaders_of_one_workspace_cannot_both_migrate() {
+        let f = Fixture::new("migration-two-loaders");
+        let (_repo, state) = followed_main(&f);
+        let (config, path, original) = v2_file(&f, "config", &state);
+        let source = load_source(&config);
+        let result = f.root.join("second-loader");
+
+        let output = child_command(&f, "load", &config, &result)
+            .status()
+            .expect("re-exec the test binary");
+        let log = child_output(&f, &result);
+        assert!(output.success(), "the child failed\n{log}");
+        assert!(log.contains("1 passed"), "the child must have run\n{log}");
+        let seen = std::fs::read_to_string(&result)
+            .unwrap_or_else(|error| panic!("the child wrote no load result: {error}\n{log}"));
+        assert_eq!(
+            seen,
+            format!("locked by {}", std::process::id()),
+            "the second loader is refused and names this process"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "the child wrote nothing"
+        );
+        assert!(
+            !persist::backup_path_for(&path).exists(),
+            "the child backed up nothing"
+        );
+
+        let report = migrate_default_rows(&source).expect("the lock holder migrates");
+        persist::release_state_lock_for_test(&path);
+        assert!(report.backup_written);
+        assert_eq!(testing::raw_schema_version(&path), 4);
+    }
 }
