@@ -2088,8 +2088,17 @@ impl App {
                 let migrated = baude_core::migration::migrate_default_rows(&source);
                 match migrated {
                     Ok(report) => {
-                        if report.degraded.is_some() {
+                        // The write committed but its durability is not
+                        // confirmed: the dirt refuses lifecycle actions, so
+                        // its reason and the file it names are drawn ahead
+                        // of the announcement (review 25 WR-01).
+                        if let Some(degraded) = &report.degraded {
                             self.persistence_dirty = true;
+                            self.note_restore_error(format!(
+                                "state migration wrote {} but could not confirm it is durable: \
+                                 {degraded}",
+                                source.state_path().display()
+                            ));
                         }
                         // The migration's own facts decide the default rows
                         // at once, so neither Phase A's reopen nor the next
@@ -25573,9 +25582,22 @@ mod tests {
         );
     }
 
+    /// The drawn row a degraded migration write shows: the state file it
+    /// wrote and the injected failure.
+    fn degraded_row(state_file: &Path) -> String {
+        format!(
+            " state migration wrote {} but could not confirm it is durable: \
+             injected directory sync failure",
+            state_file.display()
+        )
+    }
+
     /// A migration write that fails after replacement is a success: the
-    /// file is at schema 4, persistence is dirty rather than blocked, the
-    /// message is drawn, and the next successful save clears the dirt.
+    /// file is at schema 4 and persistence is dirty rather than blocked.
+    /// Review 25 WR-01: the loop alone, with no save by hand, draws the
+    /// failure naming the state file ahead of the announcement, so the
+    /// refusal that dirt causes has its reason on screen. Nothing in this
+    /// restore writes again, so the dirt stays.
     #[test]
     fn migration_failure_after_replacement_is_a_degraded_success() {
         let fx = relaunch_fixture("migration-failure-degraded");
@@ -25590,15 +25612,51 @@ mod tests {
         let blocked = app.persistence_blocked;
         let mut rows = until_restored(&mut lp, &mut app);
         rows.extend(drive_restore(&mut lp, &mut app));
-        app.save();
-        let dirty_after_save = app.persistence_dirty;
+        let dirty_after_restore = app.persistence_dirty;
         kill_all_and_reap(&mut app);
 
         assert_eq!(raw, 4);
         assert!(dirty, "persistence is dirty right after restore");
         assert!(!blocked);
-        assert!(rows.contains(&moved_one(&state_file)), "{rows:#?}");
-        assert!(!dirty_after_save, "the next successful save clears it");
+        let degraded = rows
+            .iter()
+            .position(|row| *row == degraded_row(&state_file));
+        let announced = rows.iter().position(|row| *row == moved_one(&state_file));
+        assert!(degraded.is_some(), "the failure is drawn: {rows:#?}");
+        assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
+        assert!(degraded < announced, "the failure first: {rows:#?}");
+        assert!(dirty_after_restore, "no write since: still dirty");
+    }
+
+    /// Review 25 WR-01, with the main row running: Phase A reopens it and
+    /// writes, the failure is still drawn ahead of the announcement, and
+    /// the file Phase A wrote is the schema 4 one.
+    #[test]
+    fn migration_failure_degraded_with_a_reopened_row_draws_the_failure() {
+        let fx = relaunch_fixture("migration-failure-degraded-reopened");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        let mut lp = Loop::new(400, 40);
+        let mut rows: Vec<String> = lp.step(&mut app).into_iter().collect();
+        rows.extend(until_restored(&mut lp, &mut app));
+        rows.extend(drive_restore(&mut lp, &mut app));
+        let running = app.runtime_checkouts.contains_key(&main);
+        let dirty_after_restore = app.persistence_dirty;
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        kill_all_and_reap(&mut app);
+
+        assert!(running, "Phase A reopened the main row");
+        assert_eq!(raw, 4);
+        let degraded = rows
+            .iter()
+            .position(|row| *row == degraded_row(&state_file));
+        let announced = rows.iter().position(|row| *row == moved_one(&state_file));
+        assert!(degraded.is_some(), "the failure is drawn: {rows:#?}");
+        assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
+        assert!(degraded < announced, "the failure first: {rows:#?}");
+        assert!(!dirty_after_restore, "Phase A wrote the state since");
     }
 
     /// Review L93@82942f6, the all-stop path: a Phase A write failure after
