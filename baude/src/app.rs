@@ -1144,6 +1144,11 @@ pub struct App {
     /// the one-shot status line that named the cause has expired (#71).
     persistence_block_reason: Option<String>,
     persistence_dirty: bool,
+    /// Set by the main loop until `restore()` has installed the loaded
+    /// state. Until then memory holds an empty state, and a save would
+    /// replace the user's file with it, at schema 4 with no migration or
+    /// backup, so every save is refused (review 25 WR-02).
+    awaiting_restore: bool,
     #[cfg(test)]
     persistence_root_for_test: Option<PathBuf>,
     #[cfg(test)]
@@ -1495,6 +1500,7 @@ impl App {
             persistence_blocked: false,
             persistence_block_reason: None,
             persistence_dirty: false,
+            awaiting_restore: false,
             #[cfg(test)]
             persistence_root_for_test: None,
             #[cfg(test)]
@@ -1560,6 +1566,12 @@ impl App {
     /// does not, and every refused action after it needs the cause on screen.
     pub fn persistence_blocked(&self) -> bool {
         self.persistence_blocked
+    }
+
+    /// Called by the main loop before restore has run: refuse every save
+    /// until `restore()` has installed the loaded state.
+    pub(crate) fn await_restore(&mut self) {
+        self.awaiting_restore = true;
     }
 
     pub fn hierarchy_rows(&self) -> Vec<LocalRow> {
@@ -2159,6 +2171,8 @@ impl App {
                 return;
             }
         };
+        // The loaded state is installed, so saves may write it.
+        self.awaiting_restore = false;
         // Restore Phase A begins: every save below is deferred into one write.
         self.deferring_saves = true;
         // Every restore error from here on goes through `note_restore_error`,
@@ -2706,6 +2720,11 @@ impl App {
                 self.persistence_block_reason.clone().unwrap_or_else(|| {
                     "persistence is blocked after a state load failure".into()
                 })
+            )));
+        }
+        if self.awaiting_restore {
+            return Err(persist::SaveError::before_replacement(anyhow::anyhow!(
+                "state was never loaded, so nothing was saved"
             )));
         }
         if self.deferring_saves {
@@ -25657,6 +25676,109 @@ mod tests {
         assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
         assert!(degraded < announced, "the failure first: {rows:#?}");
         assert!(!dirty_after_restore, "Phase A wrote the state since");
+    }
+
+    /// A terminal that is gone, the way an ssh drop during startup leaves
+    /// it: every draw fails, everything else is a `TestBackend`.
+    struct GoneTerminal(ratatui::backend::TestBackend);
+
+    impl ratatui::backend::Backend for GoneTerminal {
+        type Error = std::io::Error;
+
+        fn draw<'a, I>(&mut self, _content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the terminal is gone",
+            ))
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            Ok(ratatui::layout::Position::default())
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _position: P,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clear_region(
+            &mut self,
+            _clear_type: ratatui::backend::ClearType,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            self.0.size().map_err(|never| match never {})
+        }
+
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            self.0.window_size().map_err(|never| match never {})
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Review 25 WR-02: when the loop's first draw fails, restore never
+    /// runs, and `main`'s exit save must not write the empty state in
+    /// memory over the user's file. The v2 file stays byte-equal at
+    /// schema 3 with no backup, so the next start migrates it. A loop that
+    /// did restore still saves on the same exit path.
+    #[test]
+    fn migration_first_draw_failure_saves_nothing_on_exit() {
+        let fx = relaunch_fixture("migration-first-draw-failure");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, false);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut terminal =
+            ratatui::Terminal::new(GoneTerminal(ratatui::backend::TestBackend::new(400, 40)))
+                .unwrap();
+        let (mut started, mut finished) = (false, false);
+        let stepped = crate::step_with(&mut terminal, &mut app, &mut started, &mut finished, false);
+        crate::shut_down(&mut app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bytes = std::fs::read(&state_file).unwrap();
+        drop(app);
+
+        assert!(stepped.is_err(), "the first draw failed");
+        assert!(!started, "restore never ran");
+        assert_eq!(raw, 3, "the exit save stamped schema {raw}");
+        assert!(bytes == v2, "the v2 bytes are kept");
+        assert!(!backup.exists(), "no backup was written");
+
+        let mut next = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut next);
+        crate::shut_down(&mut next);
+        let dirty = next.persistence_dirty;
+
+        assert!(rows.contains(&moved_one(&state_file)), "{rows:#?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert!(
+            std::fs::read(&backup).ok() == Some(v2),
+            "the backup holds v2"
+        );
+        assert!(!dirty, "a restored loop's exit save writes");
     }
 
     /// Review L93@82942f6, the all-stop path: a Phase A write failure after

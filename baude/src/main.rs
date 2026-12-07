@@ -618,8 +618,7 @@ fn main() -> Result<()> {
 
     let result = run(&mut terminal, &mut app, &mut timing);
 
-    app.save();
-    app.kill_all();
+    shut_down(&mut app);
     restore_terminal();
 
     // Print timing output if enabled
@@ -629,6 +628,14 @@ fn main() -> Result<()> {
     }
 
     result
+}
+
+/// What `main` does with the App once the loop has returned, by `q` or by
+/// an error: the last save, then every child stopped. The tests call it so
+/// a loop that failed is checked on this same path.
+pub(crate) fn shut_down(app: &mut App) {
+    app.save();
+    app.kill_all();
 }
 
 /// Result of one iteration of the main loop.
@@ -798,6 +805,12 @@ pub(crate) fn step_with<B: ratatui::backend::Backend>(
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    // Until restore has run, memory holds no loaded state, so no save may
+    // write it, including the exit save after a failed first draw (review
+    // 25 WR-02). A test that marks the first frame drawn by hand skips this.
+    if !*restore_started && !app.first_frame_drawn {
+        app.await_restore();
+    }
     app.tick();
 
     let area = terminal.get_frame().area();
