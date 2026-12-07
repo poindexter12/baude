@@ -1206,6 +1206,11 @@ pub struct App {
     default_check_cursor: usize,
     /// Transitions restore Phase A staged, published after its write.
     deferred_default_publications: Vec<DeferredDefault>,
+    /// Why the v3 migration left each repository as it was, from its
+    /// report, so `i` can show the reason on the repository's own row even
+    /// when no default line exists (MIGR-03, review L93@82942f6). Cleared
+    /// for a repository by its next published default.
+    migration_left: HashMap<RepositoryKey, String>,
 }
 
 /// Outer (bordered) rects for the claude pane and optional shell pane.
@@ -1513,6 +1518,7 @@ impl App {
             default_rows: HashMap::new(),
             default_check_cursor: 0,
             deferred_default_publications: Vec::new(),
+            migration_left: HashMap::new(),
         }
     }
 
@@ -5856,9 +5862,10 @@ impl App {
         }
     }
 
-    /// Why the migration left `repository` as it was.
-    pub(crate) fn migration_left_reason(&self, _repository: RepositoryKey) -> Option<&str> {
-        None
+    /// Why the v3 migration left `repository` as it was, until a default
+    /// is next published for it.
+    pub(crate) fn migration_left_reason(&self, repository: RepositoryKey) -> Option<&str> {
+        self.migration_left.get(&repository).map(String::as_str)
     }
 
     /// What the status row shows: the front notice, else the message.
@@ -10370,6 +10377,10 @@ impl App {
         if previous != Some(&entry.row) {
             self.dirty = true;
         }
+        // A newly decided default supersedes what the migration found.
+        if self.migration_left.remove(&repository).is_some() {
+            self.dirty = true;
+        }
         self.default_rows.insert(repository, entry);
         for message in messages {
             self.set_message(message);
@@ -10404,6 +10415,12 @@ impl App {
     fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
         let checked_at_ms = now_unix_ms();
         for migrated in &report.repositories {
+            if let baude_core::migration::RepositoryMigration::Left { reason, .. } =
+                &migrated.outcome
+            {
+                self.migration_left
+                    .insert(migrated.repository, reason.clone());
+            }
             self.default_rows.insert(
                 migrated.repository,
                 DefaultCacheEntry {
@@ -24961,16 +24978,15 @@ mod tests {
         frame
     }
 
-    /// The text after `label` on the info modal's row that starts with it.
+    /// The value on each info modal row labelled `label`: the modal draws
+    /// `│  {label:<16}{value}` inside its border, centered over the panes.
     fn info_rows(frame: &[String], label: &str) -> Vec<String> {
+        let start = format!("│  {label:<16}");
         frame
             .iter()
             .filter_map(|line| {
-                let inner = line.trim_start().trim_start_matches('│').trim_start();
-                inner
-                    .strip_prefix(label)
-                    .filter(|rest| rest.starts_with(' '))
-                    .map(|rest| rest.trim().trim_end_matches('│').trim().to_owned())
+                let (_, rest) = line.split_once(&start)?;
+                Some(rest.split('│').next().unwrap_or_default().trim().to_owned())
             })
             .collect()
     }
@@ -24983,9 +24999,13 @@ mod tests {
     #[test]
     fn migration_shapes_a_left_reason_is_readable_on_its_row() {
         let three = three_repositories("migration-shapes-readable");
+        let porcelain = [&three.fx.repo, &three.held_repo]
+            .map(|repo| baude_core::testing::worktree_porcelain(repo));
         let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
         let mut lp = Loop::new(120, 40);
         drive_restore(&mut lp, &mut app);
+        let porcelain_after = [&three.fx.repo, &three.held_repo]
+            .map(|repo| baude_core::testing::worktree_porcelain(repo));
 
         let missing = info_frame(&mut app, three.missing);
         let held = info_frame(&mut app, three.held);
@@ -25010,6 +25030,7 @@ mod tests {
         kill_all_and_reap(&mut app);
 
         let frame = |lines: &[String]| lines.join("\n");
+        assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
         assert_eq!(
             info_rows(&missing, "migration"),
             vec!["left as it was".to_owned()],
