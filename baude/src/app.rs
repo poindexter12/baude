@@ -23498,6 +23498,10 @@ mod tests {
             stopped.owned_runtime().is_none(),
             "the stopped row was disowned so the retry could be written"
         );
+        assert!(
+            !saved.app.persistence_dirty,
+            "the retry landed, so the state is not reported unsaved"
+        );
         assert!(saved.app.restore_in_progress(), "the rest still release");
         while saved.app.restore_step() {}
         assert_eq!(gated_count(&saved.app), 0, "the other rows all released");
