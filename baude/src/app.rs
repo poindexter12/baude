@@ -1028,6 +1028,14 @@ pub struct App {
     sidebar_key_gate: SidebarKeyGate,
     pub modal: Modal,
     pub message: Option<(String, u64)>,
+    /// The v3 migration's announcement, held until restore has finished.
+    migration_message: Option<String>,
+    /// The latest restore error, kept apart from progress.
+    restore_error: Option<String>,
+    /// Notices drawn ahead of `message`.
+    status_notices: std::collections::VecDeque<String>,
+    /// When the front notice was first drawn.
+    status_notice_drawn_at: Option<u64>,
     pub should_quit: bool,
     pub launch_dir: PathBuf,
     config: Config,
@@ -1400,6 +1408,10 @@ impl App {
             sidebar_key_gate: SidebarKeyGate::Idle,
             modal: Modal::None,
             message: None,
+            migration_message: None,
+            restore_error: None,
+            status_notices: std::collections::VecDeque::new(),
+            status_notice_drawn_at: None,
             should_quit: false,
             launch_dir,
             auto_archive_ms: config.auto_archive_ms(),
@@ -5759,6 +5771,9 @@ impl App {
         self.message = Some((msg, now_ms() + MESSAGE_TTL_MS));
         self.dirty = true;
     }
+
+    #[cfg(test)]
+    fn age_status_notice_for_test(&mut self) {}
 
     /// Returns the bounded wait needed to settle a sidebar key, if one is
     /// pending. The main loop otherwise keeps its normal 50 ms idle poll.
@@ -24306,6 +24321,239 @@ mod tests {
         kill_all_and_reap(&mut first);
         drop(first);
         (main, linked_key, repository)
+    }
+
+    // ---- Phase 25 plan 04: the v3 migration in the TUI ----
+
+    /// The status bar of the frame `terminal` drew last: its bottom row,
+    /// trimmed at the end.
+    fn drawn_status_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let y = buffer.area.height - 1;
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The loop's state for one App driven through `crate::step_with`.
+    struct Loop {
+        terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
+        started: bool,
+        finished: bool,
+    }
+
+    impl Loop {
+        fn new(width: u16, height: u16) -> Self {
+            Loop {
+                terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .unwrap(),
+                started: false,
+                finished: false,
+            }
+        }
+
+        /// One step, without events. The drawn status row when it drew.
+        fn step(&mut self, app: &mut App) -> Option<String> {
+            let stepped = crate::step_with(
+                &mut self.terminal,
+                app,
+                &mut self.started,
+                &mut self.finished,
+                false,
+            )
+            .expect("step");
+            stepped.drew.then(|| drawn_status_row(&self.terminal))
+        }
+
+        /// One step that draws whatever is current.
+        fn draw(&mut self, app: &mut App) -> String {
+            app.dirty = true;
+            self.step(app).expect("a dirty step draws")
+        }
+    }
+
+    /// The Task 1 shape: the relaunch fixture's clone admitted with its
+    /// PrimaryDefault main row running, then switched by a real
+    /// `git switch -c claude/deps-sweep-in-range` and saved the way v2.9.0
+    /// followed it, at schema 3. Returns the main row, the repository, the
+    /// state file and the v2 bytes.
+    fn v2_drifted_main(
+        fx: &RelaunchFixture,
+        active: bool,
+    ) -> (
+        CheckoutKey,
+        baude_core::repository::RepositoryKey,
+        PathBuf,
+        Vec<u8>,
+    ) {
+        let (main, _, repository) = if active {
+            relaunch_with_active_rows(fx, false)
+        } else {
+            let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+            first.admit_repository(&fx.repo).expect("admission");
+            let main = row_at_path(&first, &fx.repo).expect("main row").key;
+            close_row_session(&mut first, main);
+            let repository =
+                repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+            kill_all_and_reap(&mut first);
+            (main, None, repository)
+        };
+        git(
+            &fx.repo,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let state_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&fx.state_root);
+        assert_eq!(
+            state
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == main)
+                .map(|checkout| checkout.role),
+            Some(CheckoutRole::PrimaryDefault)
+        );
+        baude_core::testing::drift_like_v2(&mut state);
+        let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+        (main, repository, state_file, v2)
+    }
+
+    /// The one announcement a single moved default draws.
+    fn moved_one(state_file: &Path) -> String {
+        format!(
+            " moved 1 default row to their default branch; backup at {}",
+            persist::backup_path_for(state_file).display()
+        )
+    }
+
+    /// MIGR-01 and D-ANNOUNCE, the tracer: the first v3 launch of the TUI
+    /// on a drifted v2 file shows the moved default at once, from the
+    /// migration's own facts, and draws the one message in a slot of its
+    /// own, held for its time from the first frame that showed it whatever
+    /// `sync_sizes` or an event handler writes meanwhile (review
+    /// L82@fdd35d1, L86@2c4a1bd).
+    #[test]
+    fn migration_restore_seeds_the_default_and_announces_after_restore() {
+        let fx = relaunch_fixture("migration-restore-announce");
+        let (main, repository, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let announcement = moved_one(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("outside"));
+        let mut lp = Loop::new(400, 40);
+        let before_restore = lp.step(&mut app).expect("the first frame is drawn");
+        assert!(lp.started, "restore ran in the first drawn step");
+
+        // Right after the step restore ran in, before any later tick.
+        let default = app.default_row(repository).cloned();
+        let due = app.default_row_due(
+            repository,
+            &baude_core::default_row::head_fingerprint(&common_dir_of(&fx.repo)),
+        );
+        let row = checkout_row_by_key(&app, main).clone();
+        let running = app.runtime_checkouts.contains_key(&main);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let backup_bytes = std::fs::read(&backup).ok();
+        let mut timer_before_shown = vec![app.status_notice_drawn_at];
+
+        let mut steps = 0;
+        while !lp.finished {
+            lp.step(&mut app);
+            timer_before_shown.push(app.status_notice_drawn_at);
+            steps += 1;
+            assert!(steps < 10, "restore finishes");
+        }
+        let mut rows = vec![before_restore.clone()];
+        let mut shown = false;
+        for _ in 0..10 {
+            if let Some(drawn) = lp.step(&mut app) {
+                rows.push(drawn.clone());
+                if drawn == announcement {
+                    shown = true;
+                    break;
+                }
+            }
+            timer_before_shown.push(app.status_notice_drawn_at);
+        }
+        let timer_after_shown = app.status_notice_drawn_at;
+
+        // Competing writers: a resize that hides the shell, then an event.
+        assert!(app.runtime_checkouts.contains_key(&main), "runtime");
+        app.selected_id = Some(SelId::Checkout(main));
+        app.focus = Focus::Shell;
+        lp.terminal.backend_mut().resize(400, 12);
+        // Sync the terminal's cached viewport, which step_with reads before
+        // it draws, so this very step's sync_sizes sees 12 rows (review
+        // L86@2c4a1bd).
+        lp.terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 400, 12))
+            .unwrap();
+        let resize_row = lp.step(&mut app);
+        let focus_after_resize = app.focus;
+        let slot_after_resize = last_message(&app).map(str::to_owned);
+        app.set_message("event message".into());
+        let event_row = lp.step(&mut app);
+        app.age_status_notice_for_test();
+        let aged_row = lp.step(&mut app);
+        let held = app.migration_message.clone();
+        let queued = app.status_notices.len();
+        let later: Vec<String> = (0..3).map(|_| lp.draw(&mut app)).collect();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(default, Some(not_created("main")));
+        assert!(!due, "the seeded default is not due for a gather");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert!(running, "the main row's session runs");
+        assert_eq!(raw, 4);
+        assert_eq!(backup_bytes, Some(v2), "the backup holds the v2 bytes");
+
+        assert_ne!(before_restore, announcement, "nothing before restore");
+        assert!(shown, "a frame draws the announcement: {rows:#?}");
+        assert!(
+            timer_before_shown.iter().all(Option::is_none),
+            "no notice timer before its first frame: {timer_before_shown:?}"
+        );
+        assert!(timer_after_shown.is_some(), "the first frame starts it");
+
+        assert_ne!(
+            focus_after_resize,
+            Focus::Shell,
+            "sync_sizes saw 12 rows and hid the shell"
+        );
+        assert!(
+            slot_after_resize
+                .as_deref()
+                .is_some_and(|text| text.starts_with("shell hidden at this terminal height")),
+            "the resize writer ran: {slot_after_resize:?}"
+        );
+        assert_eq!(
+            resize_row.as_deref(),
+            Some(announcement.as_str()),
+            "the resize step's frame still shows the announcement"
+        );
+        assert_eq!(
+            event_row.as_deref(),
+            Some(announcement.as_str()),
+            "an event message does not displace it"
+        );
+        assert_eq!(
+            aged_row.as_deref(),
+            Some(" event message"),
+            "the hidden message is kept and shown afterwards"
+        );
+        assert_eq!(held, None);
+        assert_eq!(queued, 0);
+        assert!(
+            later.iter().all(|row| *row != announcement),
+            "the announcement is shown once: {later:#?}"
+        );
     }
 
     /// Review 24 WR-06: when restore's transition demotes a protected,
