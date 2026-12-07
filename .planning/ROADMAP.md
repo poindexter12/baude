@@ -189,7 +189,7 @@ Plans:
   3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
   4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
 
-**Plans:** 6/7 plans executed
+**Plans:** 7/7 plans executed
 
 Plans:
 **Wave 1**
@@ -205,7 +205,7 @@ Plans:
 - [x] 25-06-PLAN.md — crash safety: every stop point, an adoption replay, and a real SIGKILL before the write, inside the atomic writer, mid backup temp write and after a temp-name collision relaunch to the uninterrupted result with no manual step; every orphan is cleared; the first backup survives a downgrade and re-upgrade
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 25-07-PLAN.md — the released v2.8.1 run handed to Phase 26 as a success criterion; workspace run of every migration and default-row test; scripts/gate.sh and scripts/gate.sh --linux on one final commit
+- [x] 25-07-PLAN.md — the released v2.8.1 run handed to Phase 26 as a success criterion; workspace run of every migration and default-row test; scripts/gate.sh and scripts/gate.sh --linux on one final commit
 
 ### Phase 26: Validation and v3.0.0 Release
 
@@ -233,7 +233,7 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
-| 25. v3 State Migration | v3.0 | 6/7 | In Progress | - |
+| 25. v3 State Migration | v3.0 | 7/7 | In Progress | - |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
 ## Backlog

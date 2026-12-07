@@ -5,17 +5,17 @@ milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
 current_plan: 7
-status: executing
-stopped_at: Completed 25-06-PLAN.md
-last_updated: "2026-12-07T04:49:57.115Z"
+status: verifying
+stopped_at: Completed 25-07-PLAN.md
+last_updated: "2026-12-07T05:39:19.054Z"
 last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 1b3e8d1ea0aea1296103962baa3cdde4cc3961dc
+state_head: fb1723715ab11867efb6080da0893d507fb91f9b
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 21
+  completed_plans: 22
   percent: 50
 ---
 
@@ -33,7 +33,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 Phase: 25 — v3 State Migration
 Current Plan: 7
 Total Plans in Phase: 7
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
 
 Progress: [█████░░░░░] 50%
@@ -158,6 +158,7 @@ Progress: [█████░░░░░] 50%
 | Phase 25 P04 | 1h 49m | 3 tasks | 3 files |
 | Phase 25 P05 | 37m | 3 tasks | 4 files |
 | Phase 25 P06 | 30 min | 3 tasks | 2 files |
+| Phase 25 P07 | 50 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -419,6 +420,7 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: Plan 25-06: the two-loaders test re-executes the test binary, because a second load in one process hits the process-wide lock cache and proves nothing
 - [Phase 25]: Plan 25-06: the StopAfterLink crash case relaunches once with a stop after the backup step, because the post-commit sweep also removes backup temps and hid a Kept path that skipped its own sweep
 - [Phase 25]: Plan 25-06: persist::park_until_killed is the one ready-then-sleep park every test seam shares
+- [Phase 25]: Plan 25-07: the released v2.8.1 run is Phase 26 success criterion 5, with per-binary observations and stops defined; filter, gate.sh and gate.sh --linux all exit 0 on fb17237
 
 ### Pending Todos
 
@@ -524,8 +526,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-07T04:49:55.869Z
-Stopped at: Completed 25-06-PLAN.md
+Last session: 2026-12-07T05:39:17.322Z
+Stopped at: Completed 25-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
