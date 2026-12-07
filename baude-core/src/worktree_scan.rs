@@ -358,6 +358,15 @@ fn after_config_listing_for_test(hook: Box<dyn FnOnce()>) {
     AFTER_CONFIG_LISTING.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
+/// Run and clear the hook [`after_config_listing_for_test`] set; nothing
+/// outside tests.
+fn after_config_listing() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_CONFIG_LISTING.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// Read every workspace's persisted state under `config_dir` and extract the
 /// ownership claims it makes.
 ///
@@ -431,6 +440,8 @@ fn state_inventory(
             ),
         ),
     }
+
+    after_config_listing();
 
     // Half two: names observed under the worktrees base. A workspace can own a
     // directory and have written no state yet, and deriving names from the
