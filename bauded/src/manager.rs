@@ -907,6 +907,14 @@ fn lifts_on_reconcile(row: &SavedCheckout) -> bool {
     )
 }
 
+/// The daemon's one migration log line: `state migration: ` and the
+/// report's message, verbatim, which counts what moved and what was left,
+/// names the backup and gives each left repository's reason (D-ANNOUNCE,
+/// D-LEFT).
+fn migration_log_line(report: &baude_core::migration::MigrationReport) -> String {
+    format!("state migration: {}", report.message())
+}
+
 /// Lock the manager, recovering from poisoning (a panicked handler must not
 /// take the whole daemon's session list with it).
 pub fn lock(shared: &Shared) -> MutexGuard<'_, Manager> {
@@ -989,12 +997,19 @@ pub struct Manager {
     /// Test-only: every default-row failure the daemon logged, in order.
     #[cfg(test)]
     default_row_log_for_test: Vec<String>,
+    /// Test-only: the last migration's report and the persistence status at
+    /// the moment the migration arm finished, before any recovery, reopen
+    /// or closing save could change either. A degraded write is real only
+    /// until the next successful save clears it, so this is where a test
+    /// reads it (review L112@82942f6).
+    #[cfg(test)]
+    last_migration_for_test: Option<(baude_core::migration::MigrationReport, PersistenceStatus)>,
     /// Test-only: how many metadata passes `poll` has run.
     #[cfg(test)]
     meta_polls_for_test: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct PersistenceStatus {
     pub enabled: bool,
     pub blocked: bool,
@@ -1484,6 +1499,8 @@ impl Manager {
             #[cfg(test)]
             default_row_log_for_test: Vec::new(),
             #[cfg(test)]
+            last_migration_for_test: None,
+            #[cfg(test)]
             meta_polls_for_test: 0,
         }
     }
@@ -1524,6 +1541,18 @@ impl Manager {
         restored
     }
 
+    /// Install what the loader read, then recover and reopen.
+    ///
+    /// A schema 3 file migrates here, in `restore`, single-threaded, before
+    /// the shared manager, the poll threads and the listener exist
+    /// (bauded/src/main.rs), and before every recovery and reopen, each of
+    /// which can save. On success the default cache is seeded from the
+    /// report, each repository under the fingerprint taken before its
+    /// gather, so the first `GET /rows` is right without a poll and reopen
+    /// makes no repeat gather for a seeded repository. Seeding avoids a
+    /// repeat gather only while a repository is unchanged: the poll still
+    /// enumerates every repository, and gathers one whose HEAD fingerprint
+    /// changed, whose entry went stale, or that the migration did not seed.
     fn restore_loaded(
         &mut self,
         loaded: std::result::Result<LoadOutcome, persist::LoadError>,
@@ -1547,6 +1576,18 @@ impl Manager {
                         if let Some(degraded) = &report.degraded {
                             self.persistence_dirty = true;
                             self.persistence_error = Some(degraded.clone());
+                        }
+                        self.seed_migrated_defaults(&report);
+                        // One line replaces per-row notices: no
+                        // default_row_moved event is published for a
+                        // migration (RESEARCH Anti-Patterns).
+                        let line = migration_log_line(&report);
+                        eprintln!("{line}");
+                        #[cfg(test)]
+                        {
+                            self.default_row_log_for_test.push(line);
+                            self.last_migration_for_test =
+                                Some((report.clone(), self.persistence_status()));
                         }
                         report.state
                     }
@@ -5874,6 +5915,15 @@ impl Manager {
         self.default_row_log_for_test.clone()
     }
 
+    /// Test-only: the last migration's report and the persistence status
+    /// recorded at the migration arm.
+    #[cfg(test)]
+    pub(crate) fn last_migration_for_test(
+        &self,
+    ) -> Option<(baude_core::migration::MigrationReport, PersistenceStatus)> {
+        self.last_migration_for_test.clone()
+    }
+
     /// Test-only: when `repository`'s cache entry was last checked.
     #[cfg(test)]
     pub(crate) fn default_checked_at_for_test(&self, repository: RepositoryKey) -> Option<u64> {
@@ -5918,6 +5968,24 @@ impl Manager {
         lifecycle::record_checkout_reconciliation(&mut self.repository_state, key, &result)
             .expect("record the reconcile");
         self.save_checked().expect("save the protection");
+    }
+
+    /// Seed the default cache from a migration that wrote: one entry per
+    /// repository the migration looked at, its row as the migration decided
+    /// it and the fingerprint taken before the migration's gather, checked
+    /// now. Called only on `Ok`, so nothing is served for a migration that
+    /// was not written. Publishes no event.
+    fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
+        for migrated in &report.repositories {
+            self.default_rows.insert(
+                migrated.repository,
+                DefaultCacheEntry {
+                    fingerprint: migrated.fingerprint.clone(),
+                    row: migrated.outcome.row().cloned(),
+                    checked_at_ms: now_unix_ms(),
+                },
+            );
+        }
     }
 
     /// The one place a cache entry and its notices become visible. Called

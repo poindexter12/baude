@@ -10607,8 +10607,12 @@ mod tests {
             git(&clone, &["switch", "-q", "-c", "topic"]);
             let changed_gathers = gathers_in_one_pass(&shared);
             let lines = migration_lines(&shared);
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
             crate::manager::lock(&shared).kill_all_and_reap_for_test();
 
+            let (report, status) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(report.moved(), 1);
+            assert!(!status.blocked && !status.dirty, "{status:?}");
             let entry = checkout_entry(&parent, key);
             assert_eq!(entry["role"], "main", "{parent}");
             assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
