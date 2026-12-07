@@ -10475,8 +10475,11 @@ mod tests {
     /// default-row rule runs in the daemon's poll pass, at admission, reopen
     /// and removal, and `GET /rows` serves its description.
     mod migration_api {
-        use super::default_row_api::{checkout_entry, default_row_fixture, only_repository, poll};
+        use super::default_row_api::{
+            checkout_entry, default_row_fixture, only_repository, poll, DefaultRowFixture,
+        };
         use super::*;
+        use baude_core::repository::RepositoryState;
 
         /// MIGR-01 tracer, daemon: a `daemon-state` file v2.9.0 left behind,
         /// its default main checkout followed onto a feature branch by a
@@ -10524,6 +10527,110 @@ mod tests {
             assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
             assert_eq!(parent["default"]["state"], "not_created", "{parent}");
             assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// The state the fixture's daemon last saved, rewritten the way a
+        /// running v2.9.0 left it after whatever `git switch` the test made:
+        /// followed by v2 and written at schema 3. Returns the state file, the
+        /// v2 bytes and the v2 state.
+        fn rewrite_like_v2(fixture: &DefaultRowFixture) -> (PathBuf, Vec<u8>, RepositoryState) {
+            let state_file = removal_state_file(&fixture.root, &fixture.workspace);
+            let mut state = baude_core::persist::load_current_at(
+                &fixture.root,
+                &fixture.workspace.state_file("daemon-state"),
+            )
+            .expect("the daemon saved its state")
+            .state;
+            baude_core::testing::drift_like_v2(&mut state);
+            let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+            (state_file, v2, state)
+        }
+
+        /// A fresh persisting daemon over the fixture's root, `configure`d
+        /// before its `restore_at`, wrapped in a router. Returns how many
+        /// sessions restore brought back.
+        fn restored_daemon(
+            fixture: &DefaultRowFixture,
+            configure: impl FnOnce(&mut Manager),
+        ) -> (usize, Shared, Router) {
+            let mut restored = Manager::new(REMOVAL_AGENT_CMD.into(), true);
+            restored.persist_at_for_test(&fixture.root, &fixture.workspace, None);
+            configure(&mut restored);
+            let count = restored.restore_at(&fixture.root, &fixture.workspace);
+            let shared: Shared = Arc::new(Mutex::new(restored));
+            let app = super::super::router(Arc::clone(&shared));
+            (count, shared, app)
+        }
+
+        /// The migration lines the daemon logged.
+        fn migration_lines(shared: &Shared) -> Vec<String> {
+            crate::manager::lock(shared)
+                .default_row_log_for_test()
+                .into_iter()
+                .filter(|line| line.starts_with("state migration: "))
+                .collect()
+        }
+
+        /// How many gathers one poll pass makes, counted at the poll's
+        /// `Gathering` hook, which fires before every gather. The gate is
+        /// released at once, so the pass never parks.
+        fn gathers_in_one_pass(shared: &Shared) -> usize {
+            let pause = crate::manager::lock(shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            pause.release();
+            poll(shared);
+            pause.entered()
+        }
+
+        /// MIGR-01, review L107@fdd35d1: a v3 daemon started on a v2 file
+        /// whose default main checkout was followed onto a feature branch
+        /// serves the moved default on its very first `GET /rows`, with no
+        /// poll pass run. The next pass makes no repeat gather for the
+        /// freshly seeded, unchanged repository, and still gathers it once
+        /// its HEAD changes. The daemon logs exactly one migration line.
+        #[tokio::test]
+        async fn migration_rows_are_right_on_the_first_request() {
+            let fixture = default_row_fixture("migration-rows-first");
+            let clone = fixture.clone_path();
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, _, _) = rewrite_like_v2(&fixture);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let parent = only_repository(&app).await;
+            let unchanged_gathers = gathers_in_one_pass(&shared);
+            git(&clone, &["switch", "-q", "-c", "topic"]);
+            let changed_gathers = gathers_in_one_pass(&shared);
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            assert!(parent.get("migration").is_none(), "{parent}");
+            assert_eq!(
+                unchanged_gathers, 0,
+                "the freshly seeded, unchanged repository was gathered again"
+            );
+            assert_eq!(
+                changed_gathers, 1,
+                "a changed HEAD fingerprint is still gathered"
+            );
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "state migration: moved 1 default row to their default branch; backup at {}",
+                    baude_core::persist::backup_path_for(&state_file).display()
+                )]
+            );
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
         }
     }
 
