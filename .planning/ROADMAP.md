@@ -223,7 +223,38 @@ Plans:
   4. `scripts/gate.sh` and `scripts/gate.sh --linux` pass on the final commit, release-please proposes 3.0.0, and the owner merges that release PR by hand
   5. Released v2.8.1's TUI and its daemon each refuse a state file Phase 25 migrated, checked separately against writable copies: a scratch XDG_CONFIG_HOME whose baude/ holds copies of a migrated state-<ws>.json and daemon-state-<ws>.json, with BAUDE_WORKSPACE=<ws> so each binary derives exactly the copied filename. The TUI, run locally with BAUDE_DAEMON_URL and BAUDE_AUTO_DAEMON unset and no config file so it attaches to no daemon, shows persistence is blocked: unsupported state schema version 4 in <path> and restores no session; then n with a scratch Git repository path is refused with a message starting repository admission failed: that contains that retained schema error, and that refusal is captured. The daemon prints daemon persistence blocked: unsupported state schema version 4 in <path>, restores 0 sessions, and its startup save is refused with save state: persistence is blocked after a state load failure, which is captured as the save-guard proof; separately, as an admission check that never reaches the save guard, POST /sessions for a scratch Git repository returns HTTP 503 with daemon persistence is blocked after a state load failure. After both checks each copy's bytes equal its bytes before them. Each process keeps running, which is what Phase 25 criterion 4 means by stops; the captured refusals are the evidence, never an unchanged file alone
 
-**Plans**: TBD
+**Plans:** 12 plans
+
+Plans:
+**Wave 1**
+- [ ] 26-01-PLAN.md — IN-01 at its source: a Demoted outcome, the semicolon notice with demoted and left counts and clauses, carried by the TUI notice, the daemon log line and the TUI i modal
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 26-02-PLAN.md — IN-01 on the wire and the phone: a demoted GET /rows note, a constant PWA label chosen by state, shell cache baude-v13
+- [ ] 26-03-PLAN.md — criterion 1 in the TUI: every pinning transition on a clone and a git init repository, every resolution step including the master fallback, a schema 3 migration and default reuse on the init shape, all read back from the state file and Git
+- [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 and the line 25 fix, and the checked squash message and PR body with its BEGIN_COMMIT_OVERRIDE block
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration and every pinning transition through GET /rows
+- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0, built from their tags offline, refuse a file the migration wrote, and the README downgrade step restores v2.9.0
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check, rehearsed on a scratch migration with four negative cases, and the audited rows recorded for the owner
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message and the release text guarded, scripts/gate.sh and scripts/gate.sh --linux on one recorded commit, then the owner's go
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 26-09-PLAN.md — read-only push readiness, the owner's choice on replacing merged PR #153's head, the force-with-lease push of the gated commit and the one v3.0 PR
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, the owner's tarball and 3.0 launch per audited workspace, the read-only after check
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 26-11-PLAN.md — the owner squash-merges with the curated text; release-please proposes 3.0.0
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 26-12-PLAN.md — the agent reads the 3.0.0 release PR, the owner merges it by hand, the tag, Release and assets are confirmed
 
 ## Progress
 
@@ -234,7 +265,7 @@ Plans:
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
 | 25. v3 State Migration | v3.0 | 7/7 | Complete    | 2026-12-07 |
-| 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
+| 26. Validation and v3.0.0 Release | v3.0 | 0/12 | Planned | - |
 
 ## Backlog
 
