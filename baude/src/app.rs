@@ -1154,6 +1154,10 @@ pub struct App {
     /// Phase A's write independently (plan 25-04).
     #[cfg(test)]
     migration_failure_for_test: Option<persist::AtomicFailure>,
+    /// Fails the Phase B release of the session with this name, exactly as
+    /// a failed PTY gate write is handled: the session is killed and the
+    /// release reports `injected release failure`. A release fails only when
+    /// that gate write fails, which no fixture can provoke reliably.
     #[cfg(test)]
     fail_release_for_test: Option<String>,
     /// Runs on the path of a default worktree Enter just created, between
@@ -1198,6 +1202,11 @@ pub struct App {
     restore_total: usize,
     restore_released: usize,
     restore_releasing: bool,
+    /// Sessions whose Phase B release failed. A failed gate write leaves the
+    /// PTY marked gated after the kill, so without this the next step would
+    /// find the same session first again, restore would never finish and
+    /// no later session would be released.
+    restore_release_failed: Vec<u64>,
     /// When the last default-row check ran, in Unix milliseconds. Tests
     /// reset it to 0 so the next tick checks at once.
     pub(crate) last_default_check_ms: u64,
@@ -1518,6 +1527,7 @@ impl App {
             restore_total: 0,
             restore_released: 0,
             restore_releasing: false,
+            restore_release_failed: Vec::new(),
             last_default_check_ms: 0,
             default_rows: HashMap::new(),
             default_check_cursor: 0,
@@ -2090,9 +2100,27 @@ impl App {
                     }
                     Err(error) => {
                         // Memory keeps the loaded schema 3 rows; nothing saves
-                        // this session and nothing is restored.
+                        // this session and nothing is restored, so no cache
+                        // entry, left reason or announcement is published.
                         self.repository_state = source.file().state.clone();
-                        let reason = format!("persistence is blocked: {error}");
+                        // Say the file is still at schema 3 only when that is
+                        // proven, and name the file the loader read: the legacy
+                        // un-suffixed state.json when no per-workspace file
+                        // existed, never a primary file the migration has not
+                        // created. An unconfirmed write says only what is known
+                        // (review L34@fdd35d1, L36@2c4a1bd).
+                        let reason = if error.still_schema3() {
+                            format!(
+                                "persistence is blocked: {error}; {} is still at schema 3 \
+                                 and the next start retries the migration",
+                                source.source_path().display()
+                            )
+                        } else {
+                            format!(
+                                "persistence is blocked: {error}; \
+                                 restart baude to load the state file as it is on disk"
+                            )
+                        };
                         self.persistence_blocked = true;
                         self.persistence_block_reason = Some(reason.clone());
                         self.set_message(reason);
@@ -2124,19 +2152,21 @@ impl App {
         };
         // Restore Phase A begins: every save below is deferred into one write.
         self.deferring_saves = true;
+        // Every restore error from here on goes through `note_restore_error`,
+        // so the queue that clears the message slot cannot erase it.
         if let Err(error) = self.reconcile_teardown_recoveries() {
-            self.set_message(format!("teardown recovery: {error}"));
+            self.note_restore_error(format!("teardown recovery: {error}"));
         }
         if let Err(error) = self.reconcile_activation_recoveries() {
-            self.set_message(format!("activation recovery: {error}"));
+            self.note_restore_error(format!("activation recovery: {error}"));
         }
         if let Err(error) = self.restore_standalones() {
-            self.set_message(format!("standalone recovery: {error}"));
+            self.note_restore_error(format!("standalone recovery: {error}"));
         }
         let active = active_restore_checkouts(&self.repository_state);
         for key in active {
             if let Err(error) = self.ensure_primary(key) {
-                self.set_message(format!("restore primary: {error}"));
+                self.note_restore_error(format!("restore primary: {error}"));
             }
         }
         // Load this folder's breadcrumbs before admission so the launch
@@ -2165,7 +2195,7 @@ impl App {
                 now_ms(),
             );
             if let Some(note) = context.take_load_note() {
-                self.set_message(note);
+                self.note_restore_error(note);
             }
             self.folder_context = Some(context);
         }
@@ -2194,7 +2224,7 @@ impl App {
                 self.stop_sessions_added_since(&admitted_before);
                 // The admission's staged defaults went with its state.
                 self.deferred_default_publications = deferred_before;
-                self.set_message(refused.to_string());
+                self.note_restore_error(refused.to_string());
             }
         }
         // Selection: the session last used from this folder when it is still
@@ -2260,6 +2290,11 @@ impl App {
                         if let Some(hook) = self.before_restore_revert_hook_for_test.take() {
                             hook(&mut self.repository_state);
                         }
+                        // The migration's seeded entries are not in the memo,
+                        // so this leaves them alone: its write is on disk.
+                        // `migration_message` is kept too and is queued behind
+                        // this error, because no later migration would ever
+                        // announce a committed one (review L93@82942f6).
                         self.revert_deferred_defaults();
                         self.restore_total = 0;
                         self.restore_released = 0;
@@ -2279,6 +2314,7 @@ impl App {
         let gated = self.sessions.iter().filter(|s| s.is_gated()).count();
         self.restore_total = gated;
         self.restore_released = 0;
+        self.restore_release_failed.clear();
         self.restore_releasing = gated > 0;
         // Phase B reports `restoring k/N` as it releases; with nothing gated
         // there is nothing new to draw, so leave `dirty` alone.
@@ -2380,23 +2416,44 @@ impl App {
             return false;
         }
         let mut failure = None;
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.is_gated()) {
-            if let Err(error) = session.release_gates() {
-                failure = Some((session.name.clone(), error.to_string()));
+        #[cfg(test)]
+        let injected = self.fail_release_for_test.clone();
+        let failed = &self.restore_release_failed;
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.is_gated() && !failed.contains(&s.id))
+        {
+            #[cfg(test)]
+            let released = if injected.as_deref() == Some(session.name.as_str()) {
+                Err(anyhow::anyhow!("injected release failure"))
+            } else {
+                session.release_gates()
+            };
+            #[cfg(not(test))]
+            let released = session.release_gates();
+            if let Err(error) = released {
+                failure = Some((session.id, session.name.clone(), error.to_string()));
                 session.kill();
             }
             self.restore_released += 1;
         }
+        if let Some((id, _, _)) = &failure {
+            self.restore_release_failed.push(*id);
+        }
         let (released, total) = (self.restore_released, self.restore_total);
         match failure {
-            Some((name, error)) => self.note_restore_error(format!(
+            Some((_, name, error)) => self.note_restore_error(format!(
                 "restoring {released}/{total}: could not start {name}: {error}"
             )),
             // Progress goes to the message slot alone and never touches
             // `restore_error`, so it cannot hide an earlier failure.
             None => self.set_message(format!("restoring {released}/{total}")),
         }
-        self.restore_releasing = self.sessions.iter().any(|s| s.is_gated());
+        self.restore_releasing = self
+            .sessions
+            .iter()
+            .any(|s| s.is_gated() && !self.restore_release_failed.contains(&s.id));
         self.dirty = true;
         self.restore_releasing
     }
@@ -5817,6 +5874,13 @@ impl App {
     /// Record a restore error: the one writer of `restore_error`, which also
     /// shows the text in the message slot at once. Progress never comes
     /// through here.
+    ///
+    /// Every restore error must come through here: `queue_restore_notices`
+    /// clears the message slot, so an error written any other way is erased
+    /// before the first frame after restore whenever no gated release
+    /// follows it (review L85@2c4a1bd). The load-error arm and the
+    /// migration's own error arm keep `set_message`, because each returns
+    /// before Phase A and no announcement is ever queued behind it.
     fn note_restore_error(&mut self, text: String) {
         self.restore_error = Some(text.clone());
         self.set_message(text);
