@@ -1014,7 +1014,12 @@ pub struct Manager {
     #[cfg(test)]
     last_migration_for_test: Option<(baude_core::migration::MigrationReport, PersistenceStatus)>,
     /// Test-only: a write failure for the migration's own write and no
-    /// other save.
+    /// other save. Consulted by the migration arm ahead of the scheduled
+    /// fault. Both exist because the scheduled fault goes to whichever save
+    /// asks first: a test of save ordering needs a fault only the
+    /// migration's write can consume, so a recovery save moved ahead of the
+    /// migration is not faulted and shows up as a schema 4 write, while the
+    /// degraded-save test keeps the scheduled one (review L101@2c4a1bd).
     #[cfg(test)]
     pub(crate) migration_failure_for_test: Option<persist::AtomicFailure>,
     /// Test-only: how many metadata passes `poll` has run.
@@ -1602,12 +1607,21 @@ impl Manager {
             Ok(LoadOutcome::NeedsDefaultMigration(source)) => {
                 #[cfg(test)]
                 let migrated = {
-                    let failure = self.scheduled_atomic_failure_for_test();
+                    let failure = self
+                        .migration_failure_for_test
+                        .take()
+                        .or_else(|| self.scheduled_atomic_failure_for_test());
                     baude_core::migration::migrate_default_rows_for_test(&source, failure)
                 };
                 #[cfg(not(test))]
                 let migrated = baude_core::migration::migrate_default_rows(&source);
                 match migrated {
+                    // A degraded write replaced the file: the migration
+                    // succeeded, and dirty with the error records the step
+                    // that failed after replacement. That state is real only
+                    // until the next successful save, which clears both, so
+                    // tests read it from the boundary record below
+                    // (review L112@82942f6).
                     Ok(report) => {
                         if let Some(degraded) = &report.degraded {
                             self.persistence_dirty = true;
@@ -1627,11 +1641,28 @@ impl Manager {
                         }
                         report.state
                     }
+                    // Memory keeps the loaded rows, nothing is seeded and no
+                    // note is recorded, and the arm returns before every
+                    // recovery, so restore's closing save refuses. The hint
+                    // says the file is still at schema 3 only when that is
+                    // known, and then names the file the loader read, which
+                    // is the legacy un-suffixed file when no primary state
+                    // file exists (review L34@fdd35d1, L36@2c4a1bd).
                     Err(error) => {
                         self.repository_state = source.file().state.clone();
                         self.persistence_blocked = true;
-                        self.persistence_error = Some(error.to_string());
-                        eprintln!("daemon persistence blocked: {error}");
+                        let text = if error.still_schema3() {
+                            format!(
+                                "{error}; {} is still at schema 3 and the next start retries the migration",
+                                source.source_path().display()
+                            )
+                        } else {
+                            format!(
+                                "{error}; restart bauded to load the state file as it is on disk"
+                            )
+                        };
+                        eprintln!("daemon persistence blocked: {text}");
+                        self.persistence_error = Some(text);
                         return 0;
                     }
                 }
