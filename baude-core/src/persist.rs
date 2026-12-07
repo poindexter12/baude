@@ -3214,7 +3214,7 @@ mod tests {
     /// lock is written.
     #[test]
     fn schema_newer_than_supported_is_refused_unchanged() {
-        assert!(SCHEMA_VERSION > LAST_V2_SCHEMA_VERSION);
+        const { assert!(SCHEMA_VERSION > LAST_V2_SCHEMA_VERSION) };
         let newer = u64::from(SCHEMA_VERSION) + 1;
         let empty = serde_json::json!({
             "schema_version": newer,
