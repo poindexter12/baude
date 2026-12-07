@@ -93,7 +93,7 @@ MILESTONES.md.
 
 - [x] **Phase 23: Remote-Authoritative Default Branch** - The default branch comes from the remote's own HEAD, then `<remote>/main` or `<remote>/master`, never from the branch a checkout happens to be on (completed 2026-12-01)
 - [x] **Phase 24: Pinned Default Rows** - A `git switch` no longer drags the default row off the default branch, and TUI, daemon and PWA agree on it (completed 2026-12-03)
-- [ ] **Phase 25: v3 State Migration** - Drifted default rows in existing state move to the default branch on first load, crash-safe and with a v2 backup
+- [x] **Phase 25: v3 State Migration** - Drifted default rows in existing state move to the default branch on first load, crash-safe and with a v2 backup (completed 2026-12-07)
 - [ ] **Phase 26: Validation and v3.0.0 Release** - Proven on realistic fixtures and on live state, documented as breaking, shipped as v3.0.0
 
 ### Phase 23: Remote-Authoritative Default Branch
@@ -189,7 +189,7 @@ Plans:
   3. A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository folder missing) stays as it was with the reason shown, and every other row loads and works
   4. Starting the released v2.8.1 binary against migrated state stops with a message naming the state file and its schema version, and leaves the file unchanged
 
-**Plans:** 7/7 plans executed
+**Plans:** 7/7 plans complete
 
 Plans:
 **Wave 1**
@@ -233,7 +233,7 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 23. Remote-Authoritative Default Branch | v3.0 | 7/7 | Complete    | 2026-12-01 |
 | 24. Pinned Default Rows | v3.0 | 8/8 | Complete    | 2026-12-03 |
-| 25. v3 State Migration | v3.0 | 7/7 | In Progress | - |
+| 25. v3 State Migration | v3.0 | 7/7 | Complete    | 2026-12-07 |
 | 26. Validation and v3.0.0 Release | v3.0 | 0/? | Not started | - |
 
 ## Backlog
