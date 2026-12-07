@@ -2274,7 +2274,13 @@ impl App {
     fn finish_restore_phase_a(&mut self) {
         self.deferring_saves = false;
         if self.deferred_save_pending.replace(false) {
-            if let Err(error) = self.save_durable_status() {
+            // Every Phase A caller took the deferred `Ok` as a landed write
+            // and cleared the dirt, a degraded migration's included. Only
+            // this write lands, so its outcome decides the flag (review 25
+            // WR-04).
+            let saved = self.save_durable_status();
+            self.persistence_dirty = saved.is_err();
+            if let Err(error) = saved {
                 // BL-07 backstop: a refusal that names one row costs that row.
                 // Stop it, disown its runtime record so the retry writes a
                 // state the save will take, and release the rest. A refusal
@@ -2291,6 +2297,8 @@ impl App {
                     }
                     if self.save_durable_status().is_err() {
                         isolated = None;
+                    } else {
+                        self.persistence_dirty = false;
                     }
                 }
                 match isolated {
@@ -22952,6 +22960,57 @@ mod tests {
             .unwrap_or_default();
         assert!(message.starts_with("restore save failed"), "got: {message}");
         assert!(message.contains("none was released"), "got: {message}");
+        assert!(
+            app.persistence_dirty,
+            "the one write failed, so disk lags memory"
+        );
+    }
+
+    /// Press `w` on the first repository row the way a user does, past the
+    /// sidebar settle window: the message it leaves and whether the branch
+    /// modal opened.
+    fn press_branch_on_repository(app: &mut App) -> (Option<String>, bool) {
+        let repository = app.repository_state.repositories[0].key;
+        app.selected_id = Some(SelId::Repository(repository));
+        app.message = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+        let message = app.message.as_ref().map(|(text, _)| text.clone());
+        (message, !matches!(app.modal, Modal::None))
+    }
+
+    /// Let the drawn restore error run out its time the way the clock
+    /// does, then draw the bar it leaves behind.
+    fn status_bar_after_message_expires(lp: &mut Loop, app: &mut App) -> String {
+        if let Some((_, expiry)) = app.message.as_mut() {
+            *expiry = 0;
+        }
+        lp.step(app);
+        assert!(app.status_text().is_none(), "the message expired");
+        lp.draw(app)
+    }
+
+    /// Review 25 WR-04: Phase A's reopens each see the deferred `Ok` and
+    /// clear the dirt, so when the one real write then fails with an error
+    /// that names no row, the outcome of that write has to decide the flag.
+    /// Driven through the loop alone, with no save by hand: the bar says
+    /// the state is unsaved and a lag-gated action is refused.
+    #[test]
+    fn restore_save_failure_leaves_persistence_dirty_and_refuses_lifecycle_actions() {
+        let (_fixture, mut app, _order, _root) =
+            saved_sessions_fixture("restore-save-fails-dirty", 2);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Write);
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let dirty = app.persistence_dirty;
+        let bar = status_bar_after_message_expires(&mut lp, &mut app);
+        let (refusal, modal_opened) = press_branch_on_repository(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(dirty, "the one write failed, so disk lags memory");
+        assert!(bar.contains("⚠ state unsaved"), "bar: {bar}");
+        assert!(!modal_opened, "no branch modal while disk lags memory");
+        assert_eq!(refusal.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
     }
 
     /// The one way a real worktree stops reconciling, one case per
@@ -25676,6 +25735,43 @@ mod tests {
         assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
         assert!(degraded < announced, "the failure first: {rows:#?}");
         assert!(!dirty_after_restore, "Phase A wrote the state since");
+    }
+
+    /// Review 25 WR-04, degraded variant: the migration's write is not
+    /// confirmed durable, Phase A reopens the main row, and its one write
+    /// then fails with an error that names no row. The reopen's deferred
+    /// `Ok` must not have cleared the migration's dirt, because nothing has
+    /// landed since: the bar says unsaved and a lag-gated action is refused.
+    #[test]
+    fn migration_degraded_dirt_survives_a_failed_restore_write() {
+        let fx = relaunch_fixture("migration-degraded-restore-write-fails");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Write);
+        let mut lp = Loop::new(400, 40);
+        let mut rows: Vec<String> = lp.step(&mut app).into_iter().collect();
+        rows.extend(until_restored(&mut lp, &mut app));
+        rows.extend(drive_restore(&mut lp, &mut app));
+        let reopened = app.runtime_checkouts.contains_key(&main);
+        let dirty = app.persistence_dirty;
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bar = status_bar_after_message_expires(&mut lp, &mut app);
+        let (refusal, modal_opened) = press_branch_on_repository(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(reopened, "Phase A reopened the main row");
+        assert_eq!(raw, 4, "the migration's write landed");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(" restore save failed")),
+            "the failed write is drawn: {rows:#?}"
+        );
+        assert!(dirty, "nothing has landed since the degraded migration");
+        assert!(bar.contains("⚠ state unsaved"), "bar: {bar}");
+        assert!(!modal_opened, "no branch modal while disk lags memory");
+        assert_eq!(refusal.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
     }
 
     /// A terminal that is gone, the way an ssh drop during startup leaves
