@@ -64,7 +64,7 @@ None.
 ## Specific Ideas
 
 - Criterion 5 procedure is fully specified in ROADMAP Phase 26 criterion 5; apply it to v2.8.1 and v2.9.0.
-- The 8 audited drifted rows from 2026-11-29 include maxwells-wallet on claude/deps-sweep-in-range and ai-scorecard on gsd/v3.0... see the milestone record; the Phase 25 scratch run already showed loadout, jacaranda-apps and maxwells-wallet demoted in the poindexter12 workspace.
+- The 8 audited drifted rows from 2026-11-29 include maxwells-wallet on claude/deps-sweep-in-range and ai-scorecard on gsd/v2.3-milestone-close, two of them baude-made worktrees; the full list is in the milestone record; the Phase 25 scratch run already showed loadout, jacaranda-apps and maxwells-wallet demoted in the poindexter12 workspace.
 
 </specifics>
 
