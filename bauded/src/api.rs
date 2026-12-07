@@ -10476,10 +10476,11 @@ mod tests {
     /// and removal, and `GET /rows` serves its description.
     mod migration_api {
         use super::default_row_api::{
-            checkout_entry, default_row_fixture, only_repository, poll, DefaultRowFixture,
+            baude_made_default, checkout_entry, close_session, default_row_fixture,
+            only_repository, poll, saved_checkout, DefaultRowFixture,
         };
         use super::*;
-        use baude_core::repository::RepositoryState;
+        use baude_core::repository::{RepositoryKey, RepositoryState, SavedCheckout};
 
         /// MIGR-01 tracer, daemon: a `daemon-state` file v2.9.0 left behind,
         /// its default main checkout followed onto a feature branch by a
@@ -10635,6 +10636,366 @@ mod tests {
                 )]
             );
             assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        }
+
+        /// The `GET /rows` repository entry whose display name is `name`.
+        fn repository_named(rows: &serde_json::Value, name: &str) -> serde_json::Value {
+            rows["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["display_name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no repository {name} in {rows}"))
+        }
+
+        /// `repository`'s rows in `state`, in order.
+        fn rows_of(state: &RepositoryState, repository: RepositoryKey) -> Vec<SavedCheckout> {
+            state
+                .checkouts
+                .iter()
+                .filter(|checkout| checkout.repository_key == repository)
+                .cloned()
+                .collect()
+        }
+
+        /// A real `git clone` of the fixture's upstream at `<root>/<name>`,
+        /// inside the fixture's redirect, as discovery reports its path.
+        fn sibling_clone(fixture: &DefaultRowFixture, name: &str) -> PathBuf {
+            let clone = fixture.root.join(name);
+            git(
+                &fixture.root,
+                &[
+                    "clone",
+                    "-q",
+                    fixture.topology.origin.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
+            );
+            clone.canonicalize().unwrap()
+        }
+
+        /// MIGR-01, PIN-03 carried: a daemon-made default worktree that v2
+        /// followed to `gsd/v2.3-milestone-close`, after the main checkout
+        /// went back to `main`, is served after restore as a baude-made
+        /// managed branch whose folder a removal deletes, and the main
+        /// checkout is the default. Restore creates and moves no worktree.
+        #[tokio::test]
+        async fn migration_shapes_daemon_made_default_becomes_removable() {
+            let made = baude_made_default("migration-shapes-made").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            // The user also works in the main checkout, on `feature`.
+            let (_, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            assert_eq!(
+                checkout_entry(&only_repository(&fixture.app).await, main_key)["role"],
+                "main"
+            );
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &made.path,
+                &["switch", "-q", "-c", "gsd/v2.3-milestone-close"],
+            );
+            git(&clone, &["switch", "-q", "main"]);
+            rewrite_like_v2(fixture);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+
+            let (_, shared, app) = restored_daemon(fixture, |_| {});
+            let parent = only_repository(&app).await;
+            let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+            let report = preview_report(&app, made.key).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let made_entry = checkout_entry(&parent, made.key);
+            assert_eq!(made_entry["role"], "managed_branch", "{parent}");
+            assert_eq!(made_entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(made_entry["branch"], "gsd/v2.3-milestone-close", "{parent}");
+            let main_entry = checkout_entry(&parent, main_key);
+            assert_eq!(main_entry["role"], "primary_default", "{parent}");
+            assert_eq!(main_entry["branch"], "main", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            assert!(parent.get("migration").is_none(), "{parent}");
+            let deleted = report_paths(&report, "paths_deleted");
+            assert!(
+                deleted.contains(&made.path.display().to_string()),
+                "{report}"
+            );
+            assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
+        }
+
+        /// MIGR-03, D-HELD, D-LEFT, review L113@82942f6: one v2 file with a
+        /// healthy drifted repository, a repository whose default another
+        /// workspace holds, and a repository whose main folder was moved
+        /// away while its checkout was active. The migration leaves the
+        /// missing one's rows exactly as the source held them; ordinary
+        /// restore then records the missing folder on the row without
+        /// deleting it, the healthy session runs, the held default carries
+        /// its reason, and the one log line names both left repositories.
+        #[tokio::test]
+        async fn migration_shapes_left_repositories_are_named_and_the_healthy_one_works() {
+            let fixture = default_row_fixture("migration-shapes-left");
+            let healthy = fixture.clone_path();
+            let held = sibling_clone(&fixture, "held");
+            let missing = sibling_clone(&fixture, "missing");
+            let (_, healthy_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &healthy, None).await;
+            admit_removal_session(&fixture.shared, &fixture.app, &held, None).await;
+            let (missing_id, missing_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &missing, None).await;
+            {
+                let mut manager = crate::manager::lock(&fixture.shared);
+                manager.session_id_for_test(missing_id, "resume-missing");
+                manager.save();
+                manager.kill_all_and_reap_for_test();
+            }
+
+            git(
+                &healthy,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            git(&held, &["switch", "-q", "-c", "feature"]);
+            // `<managed root>/<active workspace>/probe`, so two levels up is
+            // the managed root another workspace's worktrees live under.
+            let ours = baude_core::testing::managed_worktree_dir("probe");
+            let holder = ours
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("other/repository-1/primary-1");
+            std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+            git(
+                &held,
+                &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+            );
+            let (state_file, _, source) = rewrite_like_v2(&fixture);
+            let moved_aside = fixture.root.join("missing-moved-aside");
+            std::fs::rename(&missing, &moved_aside).unwrap();
+            let source_row = source
+                .checkouts
+                .iter()
+                .find(|row| row.key == missing_key)
+                .cloned()
+                .expect("the missing checkout is in the source");
+            assert!(
+                matches!(
+                    source_row.lifecycle(),
+                    baude_core::repository::CheckoutLifecycle::Active
+                        | baude_core::repository::CheckoutLifecycle::Running(_)
+                ),
+                "the missing checkout is active, so reopen runs for it: {:?}",
+                source_row.lifecycle()
+            );
+            assert_eq!(
+                source_row.session.resume_id.as_deref(),
+                Some("resume-missing")
+            );
+            let missing_repository = source_row.repository_key;
+
+            let (restored, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let sessions = body_json(app.clone().oneshot(get("/sessions")).await.unwrap()).await;
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let saved = saved_checkout(&fixture, missing_key);
+
+            // At the migration boundary.
+            let (report, _) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(
+                rows_of(&report.state, missing_repository),
+                rows_of(&source, missing_repository),
+                "the migration left the missing repository's rows as the source held them"
+            );
+            let outcome = &report
+                .repositories
+                .iter()
+                .find(|migrated| migrated.repository == missing_repository)
+                .expect("the missing repository was looked at")
+                .outcome;
+            assert!(
+                matches!(
+                    outcome,
+                    baude_core::migration::RepositoryMigration::Left { row: None, .. }
+                ),
+                "{outcome:?}"
+            );
+
+            // After the whole restore.
+            assert!(restored >= 1, "restore brought back {restored}");
+            let healthy_path = healthy.display().to_string();
+            assert!(
+                sessions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|session| session["cwd"] == healthy_path.as_str()),
+                "the healthy session runs: {sessions}"
+            );
+            let healthy_entry = repository_named(&rows, "clone");
+            assert!(healthy_entry.get("migration").is_none(), "{healthy_entry}");
+            assert_eq!(
+                checkout_entry(&healthy_entry, healthy_key)["role"],
+                "main",
+                "{healthy_entry}"
+            );
+            let held_entry = repository_named(&rows, "held");
+            assert_eq!(held_entry["default"]["state"], "held", "{held_entry}");
+            assert_eq!(held_entry["default"]["branch"], "main", "{held_entry}");
+            let held_reason = held_entry["default"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(held_reason.contains("workspace other"), "{held_reason}");
+            assert!(held_entry.get("migration").is_none(), "{held_entry}");
+            let missing_entry = repository_named(&rows, "missing");
+            assert_eq!(
+                missing_entry["migration"]["state"], "left",
+                "{missing_entry}"
+            );
+            let left_reason = missing_entry["migration"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                left_reason.contains("cannot inspect the saved main worktree with Git"),
+                "{missing_entry}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            let missing_view = checkout_entry(&missing_entry, missing_key);
+            assert_eq!(
+                missing_view["session_id"],
+                serde_json::Value::Null,
+                "{missing_entry}"
+            );
+            assert_eq!(saved.key, source_row.key);
+            assert_eq!(saved.session.name, source_row.session.name);
+            assert_eq!(saved.session.branch, source_row.session.branch);
+            assert_eq!(saved.observed_path, source_row.observed_path);
+            assert_eq!(saved.session.resume_id, source_row.session.resume_id);
+            assert_ne!(
+                saved.health(),
+                &baude_core::repository::CheckoutHealth::Available,
+                "ordinary restore records the missing folder on the row: {saved:?}"
+            );
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            let line = &lines[0];
+            assert!(
+                line.starts_with(
+                    "state migration: moved 1 default row, left 2 as they were; backup at "
+                ),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!(
+                    "backup at {}",
+                    baude_core::persist::backup_path_for(&state_file).display()
+                )),
+                "{line}"
+            );
+            assert!(
+                line.contains("; left held: the default branch main is held: ")
+                    && line.contains(&held_reason),
+                "{line}"
+            );
+            assert!(
+                line.contains("; left missing: cannot inspect the saved main worktree with Git"),
+                "{line}"
+            );
+            assert!(!line.contains("fatal:"), "{line}");
+            assert!(moved_aside.exists() && !missing.exists());
+        }
+
+        /// MIGR-03, D-LEFT, review L106@fdd35d1: a repository the migration
+        /// left with no default row, whose checkout was stopped by the user
+        /// so it never enters reopen, carries its reason on the very first
+        /// `GET /rows`, and loses it once a default is published for it.
+        #[tokio::test]
+        async fn migration_rows_left_inactive_repository_shows_its_reason_until_a_default_is_published(
+        ) {
+            let fixture = default_row_fixture("migration-rows-left-inactive");
+            let clone = fixture.clone_path();
+            let (id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            close_session(&fixture.app, id).await;
+            assert_eq!(
+                saved_checkout(&fixture, key).lifecycle(),
+                &baude_core::repository::CheckoutLifecycle::Inactive,
+                "the stopped checkout never enters reopen"
+            );
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            rewrite_like_v2(&fixture);
+            let aside = fixture.root.join("clone-moved-aside");
+            std::fs::rename(&clone, &aside).unwrap();
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let first = only_repository(&app).await;
+            std::fs::rename(&aside, &clone).unwrap();
+            let mut published = 0;
+            for _ in 0..5 {
+                published += poll(&shared);
+                if published > 0 {
+                    break;
+                }
+            }
+            let after = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(first["default"], serde_json::Value::Null, "{first}");
+            assert_eq!(
+                first["migration"],
+                serde_json::json!({
+                    "state": "left",
+                    "reason": "cannot inspect the saved main worktree with Git",
+                }),
+                "{first}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            assert!(
+                published > 0,
+                "a default was published once the folder came back"
+            );
+            assert_ne!(after["default"], serde_json::Value::Null, "{after}");
+            assert!(after.get("migration").is_none(), "{after}");
+        }
+
+        /// D-SHARED: the daemon migrates only its own file. The TUI's
+        /// `state-<ws>.json` at schema 3 in the same directory stays
+        /// byte-equal and gets no backup.
+        #[tokio::test]
+        async fn migration_own_file_leaves_the_tui_state_alone() {
+            let fixture = default_row_fixture("migration-own-file-daemon");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, v2, _) = rewrite_like_v2(&fixture);
+            let tui_file = fixture.root.join(fixture.workspace.state_file("state"));
+            // A v2 TUI's own schema 3 file: the same v2.8.1 bytes shape.
+            std::fs::write(&tui_file, &v2).unwrap();
+
+            let (_, shared, _) = restored_daemon(&fixture, |_| {});
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&tui_file).ok(), Some(v2));
+            assert!(
+                !baude_core::persist::backup_path_for(&tui_file).exists(),
+                "no TUI backup"
+            );
         }
     }
 

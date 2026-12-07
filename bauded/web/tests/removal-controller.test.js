@@ -2137,3 +2137,56 @@ test("default_row_moved_while_a_rows_request_is_in_flight_fetches_again", async 
   assert.ok(textOf(pendingLine(html)).includes("not created"), html);
   assert.equal(h.count("GET", "/rows"), 2);
 });
+
+// The rendered migration line chunks: each starts after `<div class="rowwrap`.
+function migrationChunks(html) {
+  return html.split('<div class="rowwrap').slice(1).filter((part) => part.includes("migrationleft"));
+}
+
+test("migration_left_repository_shows_its_reason_line", () => {
+  const reason = "cannot inspect the saved main worktree with Git";
+  const left = repositoryRow({
+    repository_key: 1,
+    display_name: "missing",
+    default: null,
+    migration: { state: "left", reason },
+    checkouts: [mainCheckout({ role: "primary_default", session_id: null })],
+  });
+  const plain = repositoryRow({
+    repository_key: 2,
+    display_name: "healthy",
+    default: null,
+    checkouts: [mainCheckout({ checkout_key: 8, repository_key: 2, session_id: null })],
+  });
+  const empty = repositoryRow({
+    repository_key: 3,
+    display_name: "empty",
+    default: null,
+    migration: { state: "left", reason: "" },
+    checkouts: [mainCheckout({ checkout_key: 9, repository_key: 3, session_id: null })],
+  });
+  const html = renderList(rowsBody({ repositories: [left, plain, empty], standalone: [] }));
+
+  const lines = migrationChunks(html);
+  assert.equal(lines.length, 1, html);
+  const line = lines[0];
+  assert.ok(line.includes('<span class="role">migration</span>left as it was'), line);
+  assert.ok(line.includes(reason), line);
+  assert.ok(line.indexOf("left as it was") < line.indexOf(reason), line);
+  assert.ok(!line.includes('class="rm"'), line);
+  // Inside the left repository's block: after its heading, before the next.
+  const blocks = html.split('<div class="repo">').slice(1);
+  assert.equal(blocks.length, 3, html);
+  assert.ok(blocks[0].includes("migrationleft"), blocks[0]);
+  assert.ok(blocks[0].indexOf('class="repohead"') < blocks[0].indexOf("migrationleft"));
+  assert.ok(!blocks[1].includes("migrationleft"), blocks[1]);
+  assert.ok(!blocks[2].includes("migrationleft"), blocks[2]);
+
+  const hostile = renderList(rowsBody({
+    repositories: [repositoryRow({ default: null, migration: { state: "left", reason: "<b>x</b>" } })],
+    standalone: [],
+  }));
+  const hostileLine = migrationChunks(hostile)[0] || "";
+  assert.ok(hostileLine.includes("&lt;b&gt;x&lt;/b&gt;"), hostile);
+  assert.ok(!hostile.includes("<b>x</b>"), hostile);
+});
