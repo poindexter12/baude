@@ -4,18 +4,18 @@ milestone: v3.0
 milestone_name: Default Branch Fidelity
 current_phase: 25
 current_phase_name: v3 State Migration
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 25-04-PLAN.md
-last_updated: "2026-12-07T03:35:27.591Z"
+stopped_at: Completed 25-05-PLAN.md
+last_updated: "2026-12-07T04:17:07.496Z"
 last_activity: 2026-12-06
 last_activity_desc: Phase 24 complete, transitioned to Phase 25
-state_head: 010d8d1bae726d3fa6408c7a127c2f735d3e2542
+state_head: 11cfe144e474b2a3b05983422710f0967b8eee69
 progress:
   total_phases: 4
   completed_phases: 2
   total_plans: 22
-  completed_plans: 19
+  completed_plans: 20
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 25 — v3 State Migration
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 7
 Status: Ready to execute
 Last activity: 2026-12-06 — Completed 25-01, v3 state migration core
@@ -156,6 +156,7 @@ Progress: [█████░░░░░] 50%
 | Phase 25 P02 | 53 min | 3 tasks | 3 files |
 | Phase 25 P03 | 87 min | 2 tasks | 1 files |
 | Phase 25 P04 | 1h 49m | 3 tasks | 3 files |
+| Phase 25 P05 | 37m | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -411,6 +412,9 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 25]: 25-04: the TUI seeds its default cache from the migration report and draws the one announcement from a status-notice slot whose TTL starts at the first frame step_with reports drawn
 - [Phase 25]: 25-04: every restore error goes through note_restore_error and is queued ahead of the announcement
 - [Phase 25]: 25-04: a failed Phase B release is tracked by session id and skipped, because the killed PTY stays marked gated
+- [Phase 25]: 25-05: migration_left holds only repositories left with no default row; held and unresolved ones keep their reason in default.reason
+- [Phase 25]: 25-05: publish_default is the one published insert, so it alone clears the migration note
+- [Phase 25]: 25-05: migration_failure_for_test is consulted ahead of the scheduled save fault so an ordering test faults only the migration write
 
 ### Pending Todos
 
@@ -516,8 +520,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-07T03:35:26.756Z
-Stopped at: Completed 25-04-PLAN.md
+Last session: 2026-12-07T04:17:05.752Z
+Stopped at: Completed 25-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
