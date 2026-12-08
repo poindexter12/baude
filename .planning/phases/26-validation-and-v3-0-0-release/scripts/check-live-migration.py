@@ -511,7 +511,7 @@ def mode_archive(args):
     if checked is None:
         report.fail("archive-dir-missing")
         finish(report, "archive")
-    name = args.name or datetime.datetime.utcnow().strftime("baude-config-%Y%m%dT%H%M%SZ.tgz")
+    name = args.name or datetime.datetime.now(datetime.timezone.utc).strftime("baude-config-%Y%m%dT%H%M%SZ.tgz")
     if "/" in name or name in (".", "..") or not name:
         report.fail("archive-name")
         finish(report, "archive")
@@ -691,7 +691,7 @@ def mode_baseline(args):
                 "reason": reason,
             })
     doc = {
-        "created": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "checker": sha_file(SCRIPT),
         "config": real(config),
         "files": files,
@@ -886,7 +886,7 @@ def mode_before(args):
         sys.exit(1)
     doc = {
         "checker": sha_file(SCRIPT),
-        "created": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "rehearsal": bool(args.rehearsal),
         "config": real(config),
         "inputs": inputs,
