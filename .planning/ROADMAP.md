@@ -232,33 +232,33 @@ Plans:
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 26-02-PLAN.md — IN-01 on the wire and the phone: a demoted GET /rows note for held and removed defaults that survives an unchanged poll, a constant PWA label chosen by state, shell cache baude-v13
 - [ ] 26-03-PLAN.md — criterion 1 in the TUI: the pinning walk on a clone and a git init repository through tick_now and the production Enter, the remote's answer told apart from the fallback, a schema 3 migration with real controls and default reuse on the init shape
-- [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 in README's own online and offline terms, the checked squash message and PR body, and the notes, merged and release-tree checks
+- [ ] 26-05-PLAN.md — criterion 3: README Upgrading to 3.0 in README's own online and offline terms with the verified and invalid recorded HEAD cases, the checked squash message and PR body, and the notes, merged, raw-entry release-tree and same-body checks
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 26-04-PLAN.md — criterion 1 in the core and the daemon on the git init shape: schema 3 migration attributed at the migration boundary with current-schema and no-switch controls, and every pinning transition through GET /rows
-- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0 refuse a file the migration wrote, pairs bound to their sources and waited on their own frames, and the README downgrade restoring v2.9.0's saved session on both surfaces
-- [ ] 26-14-PLAN.md — criterion 1 completed: a route-by-shape matrix naming a TUI test for every resolution step, pinning transition and the migration on both shapes, with the eleven missing cells added
+- [ ] 26-06-PLAN.md — criterion 5: released v2.8.1 and v2.9.0 refuse a file the migration wrote, pairs bound to their sources and waited on their own frames and per-invocation runtime markers, and the README downgrade restoring v2.9.0's saved session on both surfaces
+- [ ] 26-14-PLAN.md — criterion 1 completed: a route-by-shape matrix naming a TUI test with its disk and Git evidence for every resolution step, pinning transition and the migration on both shapes, validated per cell and run as the exact set, with the eleven missing cells added and the inherited cells' saved-file assertions
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 26-07-PLAN.md — criterion 2 prepared: the read-only live check judging against a production preview on a private copy, stable ids, eight explicit dispositions, preflight and the backup destination check, rehearsed on scratch pairs
+- [ ] 26-07-PLAN.md — criterion 2 prepared, no preview: the read-only live check judging the owner's own launch from its default descriptions and saved rows, stable ids, eight explicit dispositions, preflight, the exclusive archive, the daemon capture, and a rejudge snapshot, rehearsed on scratch pairs
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 26-13-PLAN.md — no private audit name in anything the push carries: a history scan of every new object, the tip redacted, and the unpublished history scrubbed with git filter-branch behind a backup ref
+- [ ] 26-13-PLAN.md — no private audit name in anything the push carries: a frozen token inventory, a history scan of every new commit's NUL-delimited tree entries and new blobs over every published head with hits by opaque id, the tip redacted, and the unpublished history scrubbed with git filter-branch behind a backup ref without touching other recovery refs
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message, the release text and the history check guarded, the drills rerun on fresh pairs, scripts/gate.sh and scripts/gate.sh --linux between clean-tree checks on one recorded commit, then the owner's go
+- [ ] 26-08-PLAN.md — criterion 4 gates: current with main, every message, the release text and the history check guarded, the drills rerun on fresh pairs, the candidate recorded last, scripts/gate.sh and scripts/gate.sh --linux between clean-tree checks on one recorded commit, a changed live checker rejudging the kept evidence, then the owner's go
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 26-09-PLAN.md — re-entrant push: read-only readiness from the named resume state with write intents, the gated release text, the owner's choice on replacing merged PR #153's head, the force-with-lease push and the one v3.0 PR
+- [ ] 26-09-PLAN.md — re-entrant push: pending write intents reconciled first, read-only readiness from the named resume state, the gated release text byte for byte, the owner's choice on replacing merged PR #153's head, the force-with-lease push and the one v3.0 PR
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, an isolated build, a dry-run preview, the owner's dispositions, preflight, authoritative preview, checked destination before the tarball, before capture, every listed file launched, the read-only after check
+- [ ] 26-10-PLAN.md — criterion 2 on live state: green CI, an isolated build, no preview, the owner's dispositions, preflight, the exclusive archive in a checked destination, before capture, every listed file launched once with its notice, i modal rows and daemon capture recorded, the read-only after check
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 26-11-PLAN.md — the owner squash-merges with one command that checks main and pins the gated head; the merged tree and message are proven; release-please proposes 3.0.0
+- [ ] 26-11-PLAN.md — the owner squash-merges inside a writer freeze with one command that checks main and pins the gated head; the PR body is byte-compared; the merged tree and message are proven; release-please proposes 3.0.0
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 26-12-PLAN.md — the 3.0.0 release PR is proven metadata-only with the approved notes and four builds, the owner merges it with a guarded pinned command, and the tag tree, Release, notes and four checksummed archives are confirmed
+- [ ] 26-12-PLAN.md — the 3.0.0 release PR is proven metadata-only with the approved notes and four builds, a moved main held for the owner's approval, the owner merges it with a guarded pinned command, and the tag tree, Release, notes and four checksummed archives are confirmed
 
 ## Progress
 
