@@ -10535,11 +10535,9 @@ impl App {
     fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
         let checked_at_ms = now_unix_ms();
         for migrated in &report.repositories {
-            if let baude_core::migration::RepositoryMigration::Left { reason, .. } =
-                &migrated.outcome
-            {
+            if let Some((_, reason)) = migrated.outcome.note() {
                 self.migration_left
-                    .insert(migrated.repository, reason.clone());
+                    .insert(migrated.repository, reason.to_owned());
             }
             self.default_rows.insert(
                 migrated.repository,

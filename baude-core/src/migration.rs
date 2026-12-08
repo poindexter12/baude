@@ -61,7 +61,11 @@ pub enum RepositoryMigration {
     /// `PrimaryDefault` row became `Main`, and the default could not take
     /// the default branch, so the row carries why.
     Demoted { row: DefaultRow, reason: String },
-    /// The repository was left as it was.
+    /// The repository was left as it was, judged at the migration
+    /// boundary: the migration changed none of its rows, because its facts
+    /// could not be gathered, the apply or the record was refused, or its
+    /// default cannot be resolved. The containing file is still rewritten at
+    /// schema 4, and a later restore step may refresh a row's health.
     Left {
         row: Option<DefaultRow>,
         reason: String,
@@ -138,53 +142,75 @@ impl MigrationReport {
             .count()
     }
 
-    /// The one announcement, in one of four forms, with `n` moved and `k`
-    /// left:
+    /// The one announcement, with `n` moved, `d` demoted and `k` left.
     ///
-    /// - `moved {n} default row{s} to their default branch; backup at {path}`
-    ///   when nothing was left;
-    /// - `moved {n} default row{s}, left {k} as it was|as they were; backup at
-    ///   {path}` when rows were moved and left;
-    /// - `state upgraded to schema 4; no default rows moved; backup at {path}`
-    ///   when nothing moved and nothing was left;
-    /// - `state upgraded to schema 4; no default rows moved, left {k} as it
-    ///   was|as they were; backup at {path}` when rows were only left.
+    /// The head is a list of parts joined with `; `, a part whose count is
+    /// zero omitted:
     ///
-    /// Every form with `k > 0` then names each left repository as `; left
-    /// {name}: {reason}`, in the report's `(first_seen_order, key)` order, so
-    /// the text is the same on every run (D-ANNOUNCE, D-ZERO, D-LEFT).
+    /// - `moved {n} default row{s} to their default branch` when rows moved
+    ///   and none was demoted or left, the Phase 25 moved-only form;
+    /// - otherwise `moved {n} default row{s}` when rows moved, or
+    ///   `state upgraded to schema 4` and `no default rows moved` when none
+    ///   did, then `demoted {d}`, then `left {k} as it was|as they were`.
+    ///
+    /// So three moved, one demoted and one left read `moved 3 default rows;
+    /// demoted 1; left 1 as it was`, and nothing moved, demoted or left reads
+    /// `state upgraded to schema 4; no default rows moved`. Then comes
+    /// `; backup at {path}`, then one clause per demoted or left repository,
+    /// `; demoted {name}: {reason}` or `; left {name}: {reason}`, in the
+    /// report's `(first_seen_order, key)` order, so the text is the same on
+    /// every run (D-ANNOUNCE, D-ZERO, D-LEFT, D-IN01).
     ///
     /// Both binaries show exactly this text: the TUI as its one status
-    /// message and the daemon as its one log line. The left clauses are how
-    /// a gather failure's reason reaches a status line at all, because the
+    /// message and the daemon as its one log line. The clauses are how a
+    /// gather failure's reason reaches a status line at all, because the
     /// Phase 24 rule draws no default line for a repository whose facts
     /// could not be gathered. Reasons come only from public Display texts,
-    /// never Git's stderr, and the text has no parentheses, because it can
-    /// reach a commit or release note, where nested parentheses make
-    /// release-please skip the commit.
+    /// never Git's stderr.
+    ///
+    /// The wording this function adds has no parenthesis. Repository names,
+    /// the backup path and reasons are copied verbatim and never altered, so
+    /// they may carry one; release text that quotes the notice is checked
+    /// separately, by plan 26-05's checker and
+    /// `scripts/check-commit-message.sh`, because nested parentheses make
+    /// release-please skip a commit.
     pub fn message(&self) -> String {
         let moved = self.moved();
+        let demoted = self.demoted();
         let left = self.left();
         let rows = if moved == 1 { "row" } else { "rows" };
-        let as_they_were = if left == 1 {
-            "as it was"
+        let mut parts = Vec::new();
+        if moved > 0 && demoted == 0 && left == 0 {
+            parts.push(format!(
+                "moved {moved} default {rows} to their default branch"
+            ));
+        } else if moved > 0 {
+            parts.push(format!("moved {moved} default {rows}"));
         } else {
-            "as they were"
-        };
-        let head = match (moved, left) {
-            (0, 0) => "state upgraded to schema 4; no default rows moved".to_owned(),
-            (0, left) => {
-                format!(
-                    "state upgraded to schema 4; no default rows moved, left {left} {as_they_were}"
-                )
-            }
-            (moved, 0) => format!("moved {moved} default {rows} to their default branch"),
-            (moved, left) => format!("moved {moved} default {rows}, left {left} {as_they_were}"),
-        };
-        let mut message = format!("{head}; backup at {}", self.backup.display());
+            parts.push("state upgraded to schema 4".to_owned());
+            parts.push("no default rows moved".to_owned());
+        }
+        if demoted > 0 {
+            parts.push(format!("demoted {demoted}"));
+        }
+        if left > 0 {
+            let as_they_were = if left == 1 {
+                "as it was"
+            } else {
+                "as they were"
+            };
+            parts.push(format!("left {left} {as_they_were}"));
+        }
+        let mut message = format!("{}; backup at {}", parts.join("; "), self.backup.display());
         for repository in &self.repositories {
-            if let RepositoryMigration::Left { reason, .. } = &repository.outcome {
-                message.push_str(&format!("; left {}: {reason}", repository.name));
+            match &repository.outcome {
+                RepositoryMigration::Demoted { reason, .. } => {
+                    message.push_str(&format!("; demoted {}: {reason}", repository.name));
+                }
+                RepositoryMigration::Left { reason, .. } => {
+                    message.push_str(&format!("; left {}: {reason}", repository.name));
+                }
+                RepositoryMigration::Moved(_) | RepositoryMigration::Unchanged(_) => {}
             }
         }
         message
@@ -394,13 +420,16 @@ fn transition(
     classify(&outcome)
 }
 
-/// How an applied and recorded transition counts (D-HELD, D-LEFT).
+/// How an applied and recorded transition counts (D-HELD, D-LEFT, D-IN01).
 ///
 /// - `Moved`: a `PrimaryDefault` row was demoted and the default now sits on
 ///   the default branch, as `Checkout` or `NotCreated`.
-/// - `Left` with the row: the default cannot be resolved, or a demotion
-///   left it `Held` or `Removed`. The row is carried so `describe_default`
-///   shows its reason on the default line.
+/// - `Demoted`: a `PrimaryDefault` row was demoted and the default could not
+///   take the default branch, ending `Held` or `Removed`. The row is
+///   carried so `describe_default` shows its reason on the default line.
+/// - `Left` with the row: the default cannot be resolved, so no row
+///   changed. A gather failure or a refused apply or record is `Left` with
+///   no row, decided in `transition`.
 /// - `Unchanged`: everything else, a default already on its branch among
 ///   them.
 fn classify(outcome: &default_row::DefaultOutcome) -> RepositoryMigration {
@@ -417,9 +446,9 @@ fn classify(outcome: &default_row::DefaultOutcome) -> RepositoryMigration {
             reason: left_reason(&row),
             row: Some(row),
         },
-        DefaultRow::Held { .. } | DefaultRow::Removed if demoted => RepositoryMigration::Left {
+        DefaultRow::Held { .. } | DefaultRow::Removed if demoted => RepositoryMigration::Demoted {
             reason: left_reason(&row),
-            row: Some(row),
+            row,
         },
         row => RepositoryMigration::Unchanged(row),
     }
