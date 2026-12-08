@@ -10477,10 +10477,10 @@ mod tests {
     mod migration_api {
         use super::default_row_api::{
             baude_made_default, checkout_entry, close_session, default_row_fixture,
-            only_repository, poll, saved_checkout, DefaultRowFixture,
+            default_row_fixture_with, only_repository, poll, saved_checkout, DefaultRowFixture,
         };
         use super::*;
-        use baude_core::repository::{RepositoryKey, RepositoryState, SavedCheckout};
+        use baude_core::repository::{CheckoutRole, RepositoryKey, RepositoryState, SavedCheckout};
 
         /// MIGR-01 tracer, daemon: a `daemon-state` file v2.9.0 left behind,
         /// its default main checkout followed onto a feature branch by a
@@ -10528,6 +10528,107 @@ mod tests {
             assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
             assert_eq!(parent["default"]["state"], "not_created", "{parent}");
             assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// Criterion 1, daemon, on the `git init` shape: a repository pushed
+        /// with `push -u` and no `refs/remotes/origin/HEAD`, its default main
+        /// checkout followed onto a feature branch by a real `git switch` the
+        /// v2 way, is migrated by a fresh daemon's restore. The transition is
+        /// attributed to the migration itself through the report recorded at
+        /// the migration boundary, and the first `GET /rows`, read before any
+        /// poll, already serves it. Disk and Git agree, and a later poll
+        /// changes neither the response nor the saved row.
+        #[tokio::test]
+        async fn migration_tracer_daemon_restore_on_an_init_repository() {
+            let fixture = default_row_fixture_with(
+                "migration-tracer-daemon-init",
+                baude_core::testing::default_row_pushed,
+            );
+            let clone = fixture.clone_path();
+            let refs = baude_core::testing::branch_heads(&clone);
+            assert!(
+                !refs
+                    .lines()
+                    .any(|line| line.starts_with("refs/remotes/origin/HEAD ")),
+                "the pushed shape records no origin/HEAD: {refs}"
+            );
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, v2, _) = rewrite_like_v2(&fixture);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            let heads = baude_core::testing::branch_heads(&clone);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            let first = only_repository(&app).await;
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let backup = std::fs::read(baude_core::persist::backup_path_for(&state_file)).ok();
+            let saved_first = saved_checkout(&fixture, key);
+            let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+            let heads_after = baude_core::testing::branch_heads(&clone);
+            let polled = poll(&shared);
+            let second = only_repository(&app).await;
+            let saved_second = saved_checkout(&fixture, key);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            // At the migration boundary, before recovery, reopen and save.
+            let (report, status) = boundary.expect("the migration arm recorded its report");
+            assert!(!status.blocked && !status.dirty, "{status:?}");
+            assert_eq!(report.degraded, None, "{report:?}");
+            assert_eq!(report.repositories.len(), 1, "{report:?}");
+            assert_eq!(
+                report.repositories[0].outcome,
+                baude_core::migration::RepositoryMigration::Moved(
+                    baude_core::default_row::DefaultRow::NotCreated {
+                        branch: "main".into()
+                    }
+                ),
+                "{report:?}"
+            );
+            let migrated = report
+                .state
+                .checkouts
+                .iter()
+                .find(|row| row.key == key)
+                .expect("the migrated state keeps the admitted row");
+            assert_eq!(migrated.role, CheckoutRole::Main);
+            assert_eq!(
+                migrated.observed_branch.as_deref(),
+                Some("refs/heads/claude/deps-sweep-in-range")
+            );
+
+            // The first response, read before any poll.
+            let entry = checkout_entry(&first, key);
+            assert_eq!(entry["role"], "main", "{first}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{first}");
+            assert_eq!(first["default"]["state"], "not_created", "{first}");
+            assert_eq!(first["default"]["branch"], "main", "{first}");
+
+            // Disk and Git.
+            assert_eq!(raw, 4);
+            assert_eq!(backup, Some(v2), "the backup holds the v2 bytes");
+            assert_eq!(saved_first.role, CheckoutRole::Main);
+            assert_eq!(
+                saved_first.observed_branch.as_deref(),
+                Some("refs/heads/claude/deps-sweep-in-range")
+            );
+            assert_eq!(
+                porcelain_after, porcelain,
+                "the restore changed no worktree"
+            );
+            assert_eq!(heads_after, heads, "the restore created or moved no ref");
+
+            // Idempotence: a later poll changes nothing.
+            assert_eq!(polled, 0, "the migrated repository needed no poll change");
+            assert_eq!(checkout_entry(&second, key), entry, "{second}");
+            assert_eq!(second["default"], first["default"], "{second}");
+            assert_eq!(saved_second, saved_first);
         }
 
         /// The state the fixture's daemon last saved, rewritten the way a

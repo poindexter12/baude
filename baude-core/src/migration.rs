@@ -979,6 +979,102 @@ mod tests {
         persist::release_state_lock_for_test(&path);
     }
 
+    /// Criterion 1 on the `git init` shape: a repository pushed with
+    /// `push -u`, so no `refs/remotes/origin/HEAD`, whose v2-shaped main
+    /// checkout followed a real `git switch`, migrates to Main on its branch
+    /// with the default resolved offline through `origin/main` and not
+    /// created, the file at raw schema 4 with a byte-equal backup, and Git
+    /// left exactly as the switch left it.
+    #[test]
+    fn shape_init_repository_main_checkout_that_followed_moves() {
+        let f = Fixture::new("migration-init");
+        let repo = testing::default_row_pushed(&f.subdir("repo"));
+        let refs = testing::branch_heads(&repo.clone);
+        assert!(
+            refs.lines()
+                .any(|line| line.starts_with("refs/remotes/origin/main ")),
+            "the pushed shape has origin/main to fall back to: {refs}"
+        );
+        assert!(
+            !refs
+                .lines()
+                .any(|line| line.starts_with("refs/remotes/origin/HEAD ")),
+            "the pushed shape records no origin/HEAD: {refs}"
+        );
+        let (mut state, key) = admitted_state(&repo);
+        testing::git_in(
+            &repo.clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+        testing::drift_like_v2(&mut state);
+        assert_eq!(
+            state.checkouts[0].observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the fixture row followed the switch the way v2.9.0 recorded it"
+        );
+        let config = f.subdir("config");
+        let workspace = crate::workspace::active();
+        let path = config.join(workspace.state_file("state"));
+        let original = testing::write_schema3_state(&path, &state);
+
+        let loaded =
+            persist::load_for_workspace_strict_at(&config, "state", workspace, |_| unreachable!())
+                .expect("the schema 3 file loads");
+        let LoadOutcome::NeedsDefaultMigration(source) = loaded else {
+            panic!("a schema 3 file must load as NeedsDefaultMigration, got {loaded:?}");
+        };
+        assert_eq!(source.bytes(), original.as_slice());
+        let report = migrate_default_rows(&source).expect("the migration completes");
+
+        assert_eq!(report.moved(), 1, "{report:?}");
+        assert_eq!(report.demoted(), 0, "{report:?}");
+        assert_eq!(report.left(), 0, "{report:?}");
+        assert_eq!(report.repositories.len(), 1);
+        assert_eq!(
+            report.repositories[0].outcome,
+            RepositoryMigration::Moved(DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        assert!(report.backup_written);
+        assert_eq!(report.degraded, None);
+        let row = report
+            .state
+            .checkouts
+            .iter()
+            .find(|row| row.key == key)
+            .expect("the row is kept");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert_eq!(testing::raw_schema_version(&path), 4);
+        let staged = StateFile {
+            schema_version: 4,
+            state: report.state.clone(),
+        };
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap(),
+            "the file holds exactly the staged schema 4 state"
+        );
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&path)).unwrap(),
+            original
+        );
+        assert!(
+            entries(&config).iter().all(|name| !name.contains(".tmp-")),
+            "{:?}",
+            entries(&config)
+        );
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+        persist::release_state_lock_for_test(&path);
+    }
+
     /// A schema 3 state file under `<root>/<dir>`, written from `state` the
     /// way v2.x wrote it, and the config dir, the state path and the bytes.
     fn v2_file(f: &Fixture, dir: &str, state: &RepositoryState) -> (PathBuf, PathBuf, Vec<u8>) {
