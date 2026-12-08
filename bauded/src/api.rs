@@ -11747,6 +11747,194 @@ mod tests {
             assert_eq!(poll(&fixture.shared), 0, "nothing changed since the pass");
         }
 
+        /// Each `worktree` block of `git worktree list --porcelain` as its
+        /// path and its `branch` line, None when detached.
+        fn porcelain_worktrees(porcelain: &str) -> Vec<(String, Option<String>)> {
+            porcelain
+                .split("\n\n")
+                .filter_map(|block| {
+                    let mut path = None;
+                    let mut branch = None;
+                    for line in block.lines() {
+                        if let Some(rest) = line.strip_prefix("worktree ") {
+                            path = Some(rest.to_string());
+                        } else if let Some(rest) = line.strip_prefix("branch ") {
+                            branch = Some(rest.to_string());
+                        }
+                    }
+                    path.map(|path| (path, branch))
+                })
+                .collect()
+        }
+
+        /// Criterion 1, PIN-05 carried, on the `git init` shape: a repository
+        /// pushed with `push -u` and no `refs/remotes/origin/HEAD` walks every
+        /// pinning transition through the daemon's poll. After each step
+        /// `GET /rows`, the saved row's role and branch read from disk, the
+        /// worktree porcelain and every ref agree.
+        #[tokio::test]
+        async fn e2e_daemon_pinning_walk_on_an_init_repository() {
+            use baude_core::repository::CheckoutRole;
+            use baude_core::testing::{branch_heads, worktree_porcelain};
+
+            let fixture = default_row_fixture_with(
+                "e2e-daemon-walk-init",
+                baude_core::testing::default_row_pushed,
+            );
+            let main = fixture.clone_path();
+            let refs = branch_heads(&main);
+            assert!(
+                !refs
+                    .lines()
+                    .any(|line| line.starts_with("refs/remotes/origin/HEAD ")),
+                "the pushed shape records no origin/HEAD: {refs}"
+            );
+
+            // P1: the main checkout on main is the default.
+            let (_id, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &main, None).await;
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            let porcelain = worktree_porcelain(&main);
+            assert_eq!(porcelain_worktrees(&porcelain).len(), 1, "{porcelain}");
+
+            // P2: a switch off the default leaves the default not created.
+            git(&main, &["switch", "-q", "-c", "feature"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(poll(&fixture.shared), 1, "P2: one pass applies the switch");
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "feature", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::Main);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/feature"));
+            assert_eq!(worktree_porcelain(&main), porcelain, "P2: the poll");
+            assert_eq!(branch_heads(&main), heads, "P2: the poll");
+
+            // Back: switching to main makes it the default again.
+            git(&main, &["switch", "-q", "main"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(
+                poll(&fixture.shared),
+                1,
+                "Back: one pass applies the switch"
+            );
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            assert_eq!(worktree_porcelain(&main), porcelain, "Back: the poll");
+            assert_eq!(branch_heads(&main), heads, "Back: the poll");
+
+            // P2c: off the default again, a session on main makes a
+            // baude-made default worktree.
+            git(&main, &["switch", "-q", "feature"]);
+            assert_eq!(poll(&fixture.shared), 1, "P2c: one pass applies the switch");
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            let (_made_id, made_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &main, Some("main")).await;
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                made_key.get(),
+                "{parent}"
+            );
+            assert_eq!(
+                checkout_entry(&parent, main_key)["role"],
+                "main",
+                "{parent}"
+            );
+            let saved = saved_checkout(&fixture, made_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert!(saved.managed_by_baude);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            let before = porcelain_worktrees(&porcelain);
+            let after_porcelain = worktree_porcelain(&main);
+            let after = porcelain_worktrees(&after_porcelain);
+            assert_eq!(after.len(), before.len() + 1, "{after_porcelain}");
+            let added: Vec<_> = after
+                .iter()
+                .filter(|worktree| !before.contains(worktree))
+                .collect();
+            assert_eq!(
+                added,
+                vec![&(
+                    saved.observed_path.to_path_buf().display().to_string(),
+                    Some("refs/heads/main".to_string())
+                )],
+                "{after_porcelain}"
+            );
+            assert_eq!(
+                branch_heads(&main),
+                heads,
+                "P2c: the admission created or moved no ref"
+            );
+            let made_path = saved.observed_path.to_path_buf();
+
+            // P3: a switch inside the baude-made default makes it a managed
+            // branch row; the default is not created again.
+            git(&made_path, &["switch", "-q", "-c", "other"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(poll(&fixture.shared), 1, "P3: one pass applies the switch");
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made_key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["branch"], "other", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, made_key);
+            assert_eq!(saved.role, CheckoutRole::ManagedBranch);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/other"));
+            let saved_main = saved_checkout(&fixture, main_key);
+            assert_eq!(saved_main.role, CheckoutRole::Main);
+            assert_eq!(
+                saved_main.observed_branch.as_deref(),
+                Some("refs/heads/feature")
+            );
+            assert_eq!(worktree_porcelain(&main), porcelain, "P3: the poll");
+            assert_eq!(branch_heads(&main), heads, "P3: the poll");
+            assert_eq!(
+                poll(&fixture.shared),
+                0,
+                "P3: nothing changed since the pass"
+            );
+        }
+
         /// The repository key of a `GET /rows` parent entry.
         pub(super) fn repository_key(parent: &serde_json::Value) -> RepositoryKey {
             serde_json::from_value(parent["repository_key"].clone()).unwrap()
