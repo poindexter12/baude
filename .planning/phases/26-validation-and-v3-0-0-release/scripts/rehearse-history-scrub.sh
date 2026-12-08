@@ -352,15 +352,31 @@ else
   mkdir -p "$BAUDE_LIVE_PRIVATE"
   chmod 700 "$BAUDE_LIVE_PRIVATE"
   say "  range: $(git -C "$clone" rev-list --count "$main_id..HEAD") commits over origin/main ${main_id:0:7}"
-  run "real check before" 1 python3 -I "$leak" check --tokens "$real_tokens" --repo "$clone" --base "$main_id" --candidate HEAD --published-ns refs/26-published
+  # Before plan 26-13's scrub the branch leaked and the scrub had blobs to
+  # swap; after it, every later candidate is already clean and the same run
+  # must be a no-op. The check's own exit decides which is expected, so the
+  # rehearsal stays true on every candidate plan 26-08 gates.
+  run "real check before" any python3 -I "$leak" check --tokens "$real_tokens" --repo "$clone" --base "$main_id" --candidate HEAD --published-ns refs/26-published
+  real_before=$RC
+  case "$real_before" in
+    1) say "  real history leaks before the scrub" ;;
+    0) expect "real history already clean" "history-leak: PASS" ;;
+    *) rfail "real check before: exit $real_before, want 0 or 1" ;;
+  esac
   real_map="$BAUDE_LIVE_PRIVATE/blob-map.tsv"
   run "real blob-map" 0 python3 -I "$leak" blob-map --tokens "$real_tokens" --repo "$clone" --base "$main_id" --candidate HEAD --out "$real_map" --published-ns refs/26-published
+  if [ "$real_before" = 0 ]; then expect "real blob-map is empty on a clean history" "blob-map: PASS blobs=0 "; fi
   real_tree="$(git -C "$clone" rev-parse 'HEAD^{tree}')"
   run "real scrub" 0 bash -c 'cd "$1" && shift && bash "$@"' _ "$clone" "$scrub" --base "$main_id" --blob-map "$real_map" --tokens "$real_tokens" --published-ns refs/26-published
   for inv in tip-tree-unchanged count-unchanged metadata-unchanged only-mapped-blobs history-check; do
     expect "real invariant $inv" "PASS $inv"
   done
   expect "real scrub passes" "scrub: PASS backup=refs/backup/26-pre-scrub-"
+  if [ "$real_before" = 0 ]; then
+    expect "real scrub rewrites nothing on a clean history" "rewritten: 0 of "
+  else
+    expect_not "real scrub rewrites the leaking commits" "rewritten: 0 of "
+  fi
   check_eq "real refs/original is empty" "$(git -C "$clone" for-each-ref refs/original)" ""
   check_eq "real tip tree unchanged" "$(git -C "$clone" rev-parse 'HEAD^{tree}')" "$real_tree"
   run "real check after" 0 python3 -I "$leak" check --tokens "$real_tokens" --repo "$clone" --base "$main_id" --candidate HEAD --published-ns refs/26-published
