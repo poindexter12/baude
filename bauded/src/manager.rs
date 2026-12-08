@@ -999,7 +999,7 @@ pub struct Manager {
     /// `seed_migrated_defaults`; `publish_default` drops a repository's
     /// entry, because a newly decided default supersedes what the
     /// migration found.
-    migration_left: HashMap<RepositoryKey, String>,
+    migration_notes: HashMap<RepositoryKey, (baude_core::migration::MigrationNoteKind, String)>,
     /// Test-only: where the next poll passes park, and the gate they wait on.
     #[cfg(test)]
     default_poll_pause_for_test: Option<(DefaultPollPoint, RemovalPauseForTest)>,
@@ -1532,7 +1532,7 @@ impl Manager {
             remote_query_bound: git::REMOTE_QUERY_BOUND,
             default_refreshes: DefaultRefreshSlots::new(MAX_CONCURRENT_DEFAULT_REFRESHES),
             default_rows: HashMap::new(),
-            migration_left: HashMap::new(),
+            migration_notes: HashMap::new(),
             #[cfg(test)]
             default_poll_pause_for_test: None,
             #[cfg(test)]
@@ -6054,8 +6054,13 @@ impl Manager {
             if let baude_core::migration::RepositoryMigration::Left { row: None, reason } =
                 &migrated.outcome
             {
-                self.migration_left
-                    .insert(migrated.repository, reason.clone());
+                self.migration_notes.insert(
+                    migrated.repository,
+                    (
+                        baude_core::migration::MigrationNoteKind::Left,
+                        reason.clone(),
+                    ),
+                );
             }
             self.default_rows.insert(
                 migrated.repository,
@@ -6069,12 +6074,12 @@ impl Manager {
     }
 
     /// The `GET /rows` migration note for `repository`: read from
-    /// `migration_left` alone, so `rows` stays a pure read.
+    /// `migration_notes` alone, so `rows` stays a pure read.
     fn migration_note_view(&self, repository: RepositoryKey) -> Option<MigrationNoteView> {
-        self.migration_left
+        self.migration_notes
             .get(&repository)
-            .map(|reason| MigrationNoteView {
-                state: "left",
+            .map(|(kind, reason)| MigrationNoteView {
+                state: kind.state(),
                 reason: reason.clone(),
             })
     }
@@ -6092,7 +6097,7 @@ impl Manager {
         notices: &[DefaultNotice],
     ) {
         self.default_rows.insert(repository, entry);
-        self.migration_left.remove(&repository);
+        self.migration_notes.remove(&repository);
         let name = self.repository_display_name(repository);
         for notice in notices {
             self.publish(DaemonEvent::DefaultRowMoved(DefaultRowMovedEvent {

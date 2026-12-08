@@ -10863,7 +10863,15 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             assert!(held_reason.contains("workspace other"), "{held_reason}");
-            assert!(held_entry.get("migration").is_none(), "{held_entry}");
+            assert_eq!(held_entry["migration"]["state"], "demoted", "{held_entry}");
+            let held_note = held_entry["migration"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                held_note.starts_with("the default branch main is held: ")
+                    && held_note.contains("workspace other"),
+                "{held_entry}"
+            );
             let missing_entry = repository_named(&rows, "missing");
             assert_eq!(
                 missing_entry["migration"]["state"], "left",
@@ -10976,6 +10984,140 @@ mod tests {
                 "a default was published once the folder came back"
             );
             assert_ne!(after["default"], serde_json::Value::Null, "{after}");
+            assert!(after.get("migration").is_none(), "{after}");
+        }
+
+        /// IN-01, D-IN01, review 26-02 LOW: a removed default the v2 file
+        /// still followed onto a feature branch is demoted by the migration,
+        /// and the very first `GET /rows`, read before any poll, serves the
+        /// removed default, which names no branch, beside a `demoted` note
+        /// that says why.
+        #[tokio::test]
+        async fn migration_rows_removed_default_is_served_as_demoted() {
+            let fixture = default_row_fixture("migration-rows-removed");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            // The user removed a default checkout from baude earlier; the
+            // shared store records it as the repository's removed primary.
+            baude_core::suppression::suppress_primary(
+                &baude_core::persist::config_dir(),
+                &fixture.root.join("old-default"),
+                &fixture.topology.common_dir,
+                1,
+            )
+            .unwrap();
+            rewrite_like_v2_with(&fixture, |_| {});
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let parent = only_repository(&app).await;
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+            assert_eq!(
+                parent["default"]["branch"],
+                serde_json::Value::Null,
+                "{parent}"
+            );
+            assert_eq!(
+                parent["migration"],
+                serde_json::json!({
+                    "state": "demoted",
+                    "reason": "the default checkout was removed from baude",
+                }),
+                "{parent}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            let (report, _) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(report.repositories.len(), 1, "{:?}", report.repositories);
+            assert!(
+                matches!(
+                    &report.repositories[0].outcome,
+                    baude_core::migration::RepositoryMigration::Demoted {
+                        row: baude_core::default_row::DefaultRow::Removed,
+                        ..
+                    }
+                ),
+                "{:?}",
+                report.repositories[0].outcome
+            );
+        }
+
+        /// IN-01, review 26-02 MEDIUM: the daemon keeps a demoted note while
+        /// a poll republishes the same held default, so a phone opened after
+        /// the first 30 second recheck still sees it, and drops it once a
+        /// poll publishes a different default for the repository.
+        #[tokio::test]
+        async fn migration_rows_demoted_note_survives_an_unchanged_poll() {
+            let fixture = default_row_fixture("migration-rows-demoted-lifetime");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            // `<managed root>/<active workspace>/probe`, so two levels up is
+            // the managed root another workspace's worktrees live under.
+            let ours = baude_core::testing::managed_worktree_dir("probe");
+            let holder = ours
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("other/repository-1/primary-1");
+            std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+            git(
+                &clone,
+                &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+            );
+            rewrite_like_v2(&fixture);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let first = only_repository(&app).await;
+            let (report, _) = crate::manager::lock(&shared)
+                .last_migration_for_test()
+                .expect("the migration arm recorded its report");
+            let held = report.repositories[0].repository;
+            let seeded_at = crate::manager::lock(&shared)
+                .default_checked_at_for_test(held)
+                .expect("the migration seeded the cache");
+            crate::manager::lock(&shared).forget_default_row(held);
+            let republished = poll(&shared);
+            let rechecked_at = crate::manager::lock(&shared)
+                .default_checked_at_for_test(held)
+                .expect("the cache entry is kept");
+            let kept = only_repository(&app).await;
+
+            git(
+                &clone,
+                &["worktree", "remove", "--force", holder.to_str().unwrap()],
+            );
+            let mut published = 0;
+            for _ in 0..5 {
+                crate::manager::lock(&shared).forget_default_row(held);
+                published += poll(&shared);
+                if only_repository(&app).await["default"]["state"] != "held" {
+                    break;
+                }
+            }
+            let after = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(first["default"]["state"], "held", "{first}");
+            assert_eq!(first["migration"]["state"], "demoted", "{first}");
+            assert_eq!(republished, 1, "the poll republished the held default");
+            assert!(
+                rechecked_at > seeded_at,
+                "the poll republished the held default: {rechecked_at} > {seeded_at}"
+            );
+            assert_eq!(kept["default"], first["default"], "{kept}");
+            assert_eq!(
+                kept["migration"], first["migration"],
+                "an unchanged poll keeps the demoted note: {kept}"
+            );
+            assert!(published > 0, "a different default was published");
+            assert_ne!(after["default"]["state"], "held", "{after}");
             assert!(after.get("migration").is_none(), "{after}");
         }
 
