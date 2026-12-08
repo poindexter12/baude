@@ -214,7 +214,7 @@ run_tui() { # run_tui <base> <cmd> <bin> <launch> <out> [drive_tui args...]
 	local base=$1 cmd=$2 bin=$3 launch=$4 out=$5
 	shift 5
 	set_env "$base" "$cmd"
-	(cd "$launch" && env -i "${ENVA[@]}" "$PY" -I "$DRIVE" "$bin" "$launch" "$out" "$@")
+	(cd "$launch" && env -i "${ENVA[@]}" "$PY" -I -B "$DRIVE" "$bin" "$launch" "$out" "$@")
 	TUI_RC=$?
 	echo "tui ${out##*/}: drive_tui exit $TUI_RC"
 }
@@ -233,7 +233,7 @@ render() { # render <out prefix> <name>...: <out>.<name>.screen for each byte-of
 			off=$(mark "$out.marks" "$name")
 		fi
 		[ -n "$off" ] || off=0
-		"$PY" -I "$SCREEN" "$out.raw" 50 300 "$off" >"$out.$name.screen"
+		"$PY" -I -B "$SCREEN" "$out.raw" 50 300 "$off" >"$out.$name.screen"
 	done
 }
 

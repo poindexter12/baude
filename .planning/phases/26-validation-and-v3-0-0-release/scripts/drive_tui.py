@@ -56,6 +56,9 @@ SHOW_ALL_HINT = " more · f to show"
 SETTLE_QUIET = 0.5
 KEY_GAP = 0.4
 
+# The import must leave no __pycache__ beside the scripts: c5.sh refuses to
+# build HEAD from a working tree that is not clean.
+sys.dont_write_bytecode = True
 _here = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("c5_screen", os.path.join(_here, "screen.py"))
 _screen = importlib.util.module_from_spec(_spec)
