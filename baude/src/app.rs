@@ -11519,6 +11519,15 @@ mod tests {
     #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
                   to a named local that outlives the test body"]
     fn admission_repo(name: &str) -> AdmissionRepo {
+        admission_repo_on(name, "main")
+    }
+
+    /// [`admission_repo`] with the repository, its bare origin and the
+    /// pushed branch all on `branch`, so the `git init` shape can start on
+    /// `master` the way an older Git's default leaves it.
+    #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
+                  to a named local that outlives the test body"]
+    fn admission_repo_on(name: &str, branch: &str) -> AdmissionRepo {
         let (root, owned_root) = match std::env::var_os("BAUDE_TEST_FIXTURE_ROOT") {
             Some(root) => {
                 let root = PathBuf::from(root);
@@ -11564,7 +11573,7 @@ mod tests {
             &origin,
             &repo,
             &baude_core::testing::CommittedRepo {
-                branch: Some("main"),
+                branch: Some(branch),
                 file: "file",
                 contents: b"one",
                 name: "Test",
@@ -15028,7 +15037,7 @@ mod tests {
     fn online_add_records_the_remote_default_before_deriving_the_primary() {
         let fixture = admission_repo("online-add");
         let repo = fixture.path().to_path_buf();
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
         let common_dir = common_dir_of(&repo);
 
         app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
@@ -15062,6 +15071,12 @@ mod tests {
             recorded.as_deref(),
             Some("refs/remotes/origin/main"),
             "the remote's answer is recorded as origin/HEAD"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds the default row on main"
         );
     }
 
@@ -15143,6 +15158,49 @@ mod tests {
             .into_iter()
             .map(|repository| repository.observed_common_dir)
             .collect()
+    }
+
+    /// The repository at `common_dir` in `saved`, a state read back from
+    /// disk.
+    fn saved_repository_at<'a>(
+        saved: &'a RepositoryState,
+        common_dir: &Path,
+    ) -> Option<&'a SavedRepository> {
+        let common = PersistedPath::from_path(common_dir);
+        saved
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+    }
+
+    /// The observed branch of every `primary_default` row `saved` holds for
+    /// the repository at `common_dir`.
+    fn saved_primary_branches(saved: &RepositoryState, common_dir: &Path) -> Vec<Option<String>> {
+        let Some(repository) = saved_repository_at(saved, common_dir) else {
+            return Vec::new();
+        };
+        saved
+            .checkouts
+            .iter()
+            .filter(|checkout| {
+                checkout.repository_key == repository.key
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.observed_branch.clone())
+            .collect()
+    }
+
+    /// The row `saved` holds at `path`, with its role and observed branch.
+    fn saved_role_at(
+        saved: &RepositoryState,
+        path: &Path,
+    ) -> Option<(CheckoutRole, Option<String>)> {
+        let persisted = PersistedPath::from_path(&path.canonicalize().unwrap());
+        saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == persisted)
+            .map(|checkout| (checkout.role, checkout.observed_branch.clone()))
     }
 
     /// Scope the sidebar to `kept`'s default row, so `hidden`'s rows are
@@ -15656,7 +15714,7 @@ mod tests {
         let fixture = admission_repo("online-unreachable");
         let repo = fixture.path().to_path_buf();
         make_origin_unreachable(&fixture, &repo);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -15678,6 +15736,12 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("origin/main")),
             "message: {message:?}"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds the fallback default row on main"
         );
     }
 
@@ -15722,6 +15786,21 @@ mod tests {
         );
         assert!(!has_primary, "no default row");
         assert!(!trunk_default, "trunk is never adopted");
+        let saved = saved_state_at(&state_root);
+        let saved_repository =
+            saved_repository_at(&saved, &common_dir).expect("the refused repository is saved");
+        assert!(
+            matches!(saved_repository.health, RepositoryHealth::Unavailable(_)),
+            "the state file holds the repository unavailable: {:?}",
+            saved_repository.health
+        );
+        assert!(
+            !saved.checkouts.iter().any(|checkout| {
+                checkout.repository_key == saved_repository.key
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            }),
+            "the state file holds no default row of the refused repository"
+        );
         assert!(
             message
                 .as_deref()
@@ -15801,7 +15880,7 @@ mod tests {
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
         make_origin_unreachable(&fixture, &clone);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -15817,6 +15896,19 @@ mod tests {
         assert_eq!(
             recorded_origin_head(&clone).as_deref(),
             Some("refs/remotes/origin/main")
+        );
+        // The default on main is not created, so the file holds the feature
+        // checkout as the main row and no default row.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the main row on feature"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row"
         );
     }
 
@@ -15879,7 +15971,7 @@ mod tests {
                 "origin",
             ],
         );
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -15900,6 +15992,278 @@ mod tests {
             message.as_deref().is_some_and(|m| m.contains("corrected")),
             "message: {message:?}"
         );
+        // The corrected default on release is not created, so the file holds
+        // the clone as the main row on main and no default row.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/main".to_owned()))),
+            "the state file holds the main row on main"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row"
+        );
+    }
+
+    /// Review 26-03 HIGH: make the reachable remote answer `trunk`, a branch
+    /// the name fallback never picks. `repo` switches to a new `trunk` and
+    /// pushes it with `push -u`, and the bare origin's HEAD moves to it, so
+    /// `git ls-remote --symref origin HEAD` answers `trunk` while
+    /// `refs/remotes/origin/main` stays present in `repo`.
+    fn advertise_trunk(fixture: &AdmissionRepo, repo: &Path) {
+        git(repo, &["switch", "-q", "-c", "trunk"]);
+        git(repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(
+            &fixture.root().join("origin.git"),
+            &["symbolic-ref", "HEAD", "refs/heads/trunk"],
+        );
+    }
+
+    /// What an online add of `fixture`'s checkout left: the recorded remote
+    /// HEAD, the default branch in memory, the `primary_default` branches
+    /// in the state file read back from disk, and every ref.
+    struct OnlineAddResult {
+        recorded: Option<String>,
+        primary: Option<String>,
+        saved_primaries: Vec<Option<String>>,
+        heads: String,
+        message: Option<String>,
+    }
+
+    fn online_add_result(fixture: &AdmissionRepo) -> OnlineAddResult {
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&state_root);
+        OnlineAddResult {
+            recorded: recorded_origin_head(&repo),
+            primary,
+            saved_primaries: saved_primary_branches(&saved, &common_dir_of(&repo)),
+            heads: baude_core::testing::branch_heads(&repo),
+            message,
+        }
+    }
+
+    /// The remote's answer, proven apart from the `origin/main` fallback,
+    /// on `fixture`: a reachable remote advertising `trunk` is recorded and
+    /// the saved default is on trunk, while `origin/main` stays present.
+    fn assert_remote_answer_recorded(fixture: &AdmissionRepo) {
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/trunk"),
+            "the remote's answer is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/trunk"),
+            "the default is on trunk; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/trunk".to_owned())],
+            "the state file holds the default row on trunk"
+        );
+        assert!(
+            added
+                .heads
+                .lines()
+                .any(|line| line.starts_with("refs/remotes/origin/main ")),
+            "origin/main stays present, so the fallback could have chosen main:\n{}",
+            added.heads
+        );
+    }
+
+    /// The control of [`assert_remote_answer_recorded`]: the same shape with
+    /// the remote unreachable falls back to `origin/main` and saves no
+    /// default row on trunk, so only the remote's answer reaches trunk.
+    fn assert_unreachable_falls_back_to_main(fixture: &AdmissionRepo) {
+        make_origin_unreachable(fixture, fixture.path());
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "control: the fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert!(
+            !added
+                .saved_primaries
+                .contains(&Some("refs/heads/trunk".to_owned())),
+            "control: no saved default row on trunk: {:?}",
+            added.saved_primaries
+        );
+    }
+
+    /// Criterion 1, R1, on the `git init` shape: the remote's ls-remote
+    /// answer, not the name fallback, decides the default and is saved.
+    #[test]
+    fn e2e_online_add_records_the_remote_answer_on_an_init_repository() {
+        {
+            let fixture = admission_repo("e2e-r1-init");
+            let repo = fixture.path().to_path_buf();
+            advertise_trunk(&fixture, &repo);
+            assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+            assert_remote_answer_recorded(&fixture);
+        }
+        let control = admission_repo("e2e-r1-init-control");
+        let repo = control.path().to_path_buf();
+        advertise_trunk(&control, &repo);
+        assert_unreachable_falls_back_to_main(&control);
+    }
+
+    /// The clone shape with its recorded HEAD deleted and `trunk` fetched as
+    /// a commit, without the fetch recording the remote's HEAD again.
+    fn clone_without_origin_head_advertising_trunk(fixture: &AdmissionRepo) {
+        let clone = fixture.path().to_path_buf();
+        advertise_trunk(fixture, &clone);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        // Git 2.48 and later write a missing origin/HEAD on fetch unless
+        // followRemoteHEAD says otherwise.
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/trunk").is_some(),
+            "origin/trunk is a fetched commit"
+        );
+    }
+
+    /// Criterion 1, R1, on a real clone whose recorded HEAD is gone.
+    #[test]
+    fn e2e_online_add_records_the_remote_answer_on_a_clone_without_origin_head() {
+        {
+            let fixture = admission_repo_cloned("e2e-r1-clone");
+            clone_without_origin_head_advertising_trunk(&fixture);
+            assert_remote_answer_recorded(&fixture);
+        }
+        let control = admission_repo_cloned("e2e-r1-clone-control");
+        clone_without_origin_head_advertising_trunk(&control);
+        assert_unreachable_falls_back_to_main(&control);
+    }
+
+    /// Criterion 1, R4: a `git init` repository whose only branch is
+    /// `master`, its remote unreachable, falls back to `origin/master`,
+    /// records it, and saves the default row on master. Git changes only by
+    /// the recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_master_on_an_init_repository() {
+        let fixture = admission_repo_on("e2e-master", "master");
+        let repo = fixture.path().to_path_buf();
+        make_origin_unreachable(&fixture, &repo);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let (mut app, state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let common_dir = common_dir_of(&repo);
+        let described = repository_key_of(&app, &common_dir)
+            .and_then(|repository| app.default_description(repository))
+            .and_then(|description| description.branch);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/master"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/master"),
+            "message: {message:?}"
+        );
+        assert_eq!(described.as_deref(), Some("master"), "message: {message:?}");
+        assert_eq!(
+            saved_primary_branches(&saved_state_at(&state_root), &common_dir),
+            vec![Some("refs/heads/master".to_owned())],
+            "the state file holds the default row on master"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/master")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree changed"
+        );
+        let after: Vec<_> = baude_core::testing::branch_heads(&repo)
+            .lines()
+            .filter(|line| !line.starts_with("refs/remotes/origin/HEAD "))
+            .map(str::to_owned)
+            .collect();
+        let before: Vec<_> = heads.lines().map(str::to_owned).collect();
+        assert_eq!(after, before, "only refs/remotes/origin/HEAD was written");
+    }
+
+    /// Criterion 1, R7, on the `git init` shape: a main checkout tracking a
+    /// pushed feature branch is never made the default.
+    #[test]
+    fn e2e_online_add_of_an_init_repository_on_a_feature_branch_uses_the_default() {
+        let fixture = admission_repo("e2e-r7-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature"]);
+        git(&repo, &["push", "-q", "-u", "origin", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let common_dir = common_dir_of(&repo);
+        let repository = repository_key_of(&app, &common_dir);
+        let default = repository.and_then(|repository| app.default_row(repository).cloned());
+        let feature_default = app.repository_state.checkouts.iter().any(|checkout| {
+            checkout.role == CheckoutRole::PrimaryDefault
+                && checkout.observed_branch.as_deref() == Some("refs/heads/feature")
+        });
+        let main_row = row_at_path(&app, &repo).map(|row| (row.role, row.observed_branch));
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&state_root);
+
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "message: {message:?}"
+        );
+        assert!(!feature_default, "feature is never the default in memory");
+        assert!(
+            !saved_primary_branches(&saved, &common_dir)
+                .contains(&Some("refs/heads/feature".to_owned())),
+            "feature is never the default in the state file"
+        );
+        assert_eq!(
+            main_row,
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the main checkout is the Main row on feature; message: {message:?}"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the Main row on feature"
+        );
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
     }
 
     /// The remote moves its default to a pushed `release` branch, and the
