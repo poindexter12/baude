@@ -25110,11 +25110,14 @@ mod tests {
         assert_eq!(held_porcelain_after, held_porcelain);
         let message = rows
             .iter()
-            .find(|row| row.starts_with(" moved 1 default row, left 2 as they were; backup at "))
+            .find(|row| {
+                row.starts_with(" moved 1 default row; demoted 1; left 1 as it was; backup at ")
+            })
             .unwrap_or_else(|| panic!("the announcement is drawn: {rows:#?}"));
-        // Each left clause is the name, then the shared rule's reason.
+        // Each clause is the name, then the shared rule's reason: the held
+        // default was demoted, the missing folder left as it was.
         let held_clause = message
-            .split("; left held: ")
+            .split("; demoted held: ")
             .nth(1)
             .and_then(|rest| rest.split("; left missing: ").next())
             .unwrap_or_else(|| panic!("the held clause: {message}"));

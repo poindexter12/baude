@@ -10897,7 +10897,7 @@ mod tests {
             let line = &lines[0];
             assert!(
                 line.starts_with(
-                    "state migration: moved 1 default row, left 2 as they were; backup at "
+                    "state migration: moved 1 default row; demoted 1; left 1 as it was; backup at "
                 ),
                 "{line}"
             );
@@ -10909,7 +10909,7 @@ mod tests {
                 "{line}"
             );
             assert!(
-                line.contains("; left held: the default branch main is held: ")
+                line.contains("; demoted held: the default branch main is held: ")
                     && line.contains(&held_reason),
                 "{line}"
             );

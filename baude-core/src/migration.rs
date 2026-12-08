@@ -57,6 +57,10 @@ pub enum RepositoryMigration {
     Moved(DefaultRow),
     /// Nothing needed to move.
     Unchanged(DefaultRow),
+    /// A held or removed default the migration demoted: the drifted
+    /// `PrimaryDefault` row became `Main`, and the default could not take
+    /// the default branch, so the row carries why.
+    Demoted { row: DefaultRow, reason: String },
     /// The repository was left as it was.
     Left {
         row: Option<DefaultRow>,
@@ -64,11 +68,47 @@ pub enum RepositoryMigration {
     },
 }
 
+/// Which note a repository the migration did not move carries: the label
+/// the TUI `i` modal draws and the `state` value the daemon serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationNoteKind {
+    Left,
+    Demoted,
+}
+
+impl MigrationNoteKind {
+    /// The label drawn beside `migration`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left as it was",
+            Self::Demoted => "demoted",
+        }
+    }
+
+    /// The wire value of the note's `state`.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Demoted => "demoted",
+        }
+    }
+}
+
 impl RepositoryMigration {
     pub fn row(&self) -> Option<&DefaultRow> {
         match self {
-            Self::Moved(row) | Self::Unchanged(row) => Some(row),
+            Self::Moved(row) | Self::Unchanged(row) | Self::Demoted { row, .. } => Some(row),
             Self::Left { row, .. } => row.as_ref(),
+        }
+    }
+
+    /// The note a demoted or left repository carries, its kind and reason;
+    /// None for a moved or unchanged one.
+    pub fn note(&self) -> Option<(MigrationNoteKind, &str)> {
+        match self {
+            Self::Demoted { reason, .. } => Some((MigrationNoteKind::Demoted, reason)),
+            Self::Left { reason, .. } => Some((MigrationNoteKind::Left, reason)),
+            Self::Moved(_) | Self::Unchanged(_) => None,
         }
     }
 }
@@ -87,6 +127,14 @@ impl MigrationReport {
         self.repositories
             .iter()
             .filter(|repository| matches!(repository.outcome, RepositoryMigration::Left { .. }))
+            .count()
+    }
+
+    /// How many repositories had a held or removed default demoted.
+    pub fn demoted(&self) -> usize {
+        self.repositories
+            .iter()
+            .filter(|repository| matches!(repository.outcome, RepositoryMigration::Demoted { .. }))
             .count()
     }
 
@@ -1159,7 +1207,7 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "moved 1 default row, left 1 as it was; backup at {}; left clone: cannot \
+                "moved 1 default row; left 1 as it was; backup at {}; left clone: cannot \
                  inspect the saved main worktree with Git",
                 report.backup.display()
             )
@@ -1211,6 +1259,13 @@ mod tests {
         match outcome_of(report, repository) {
             RepositoryMigration::Left { reason, .. } => reason,
             other => panic!("expected a left repository, got {other:?}"),
+        }
+    }
+
+    fn demoted_reason_of(report: &MigrationReport, repository: RepositoryKey) -> &str {
+        match outcome_of(report, repository) {
+            RepositoryMigration::Demoted { reason, .. } => reason,
+            other => panic!("expected a demoted repository, got {other:?}"),
         }
     }
 
@@ -1487,11 +1542,12 @@ mod tests {
         assert_eq!(testing::branch_heads(&repo.clone), heads);
     }
 
-    /// Case (f), D-HELD: the default branch is checked out in another
-    /// workspace's managed worktree. The Phase 24 rule demotes the drifted
-    /// row, and the repository counts as left with the held reason.
+    /// Case (f), D-HELD, D-IN01: the default branch is checked out in
+    /// another workspace's managed worktree. The Phase 24 rule demotes the
+    /// drifted row, and the repository counts as demoted with the held
+    /// reason, never as left as it was.
     #[test]
-    fn shape_default_held_by_another_workspace_is_demoted_and_left() {
+    fn shape_default_held_by_another_workspace_is_demoted() {
         let f = Fixture::new("migration-shape-f");
         let repo = testing::default_row_clone(&f.subdir("repo"));
         let mut state = RepositoryState::default();
@@ -1517,13 +1573,15 @@ mod tests {
             reason: held @ HeldReason::OtherWorkspace(_),
             ..
         }) = (match outcome {
-            RepositoryMigration::Left { row, .. } => row.as_ref(),
+            RepositoryMigration::Demoted { row, .. } => Some(row),
             _ => None,
         })
         else {
-            panic!("expected a left repository held by another workspace, got {outcome:?}");
+            panic!("expected a demoted repository held by another workspace, got {outcome:?}");
         };
-        let reason = left_reason_of(&migrated.report, repository);
+        assert_eq!(migrated.report.demoted(), 1, "{:?}", migrated.report);
+        assert_eq!(migrated.report.left(), 0, "{:?}", migrated.report);
+        let reason = demoted_reason_of(&migrated.report, repository);
         assert!(
             reason.starts_with(
                 "the default branch main is held: branch main is checked out in workspace other"
@@ -1533,21 +1591,78 @@ mod tests {
         let message = migrated.report.message();
         assert!(
             message.contains(
-                "; left clone: the default branch main is held: branch main is checked out in \
-                 workspace other"
+                "; demoted clone: the default branch main is held: branch main is checked out \
+                 in workspace other"
             ),
             "{message}"
         );
         assert!(
-            message
-                .starts_with("state upgraded to schema 4; no default rows moved, left 1 as it was"),
+            message.starts_with(
+                "state upgraded to schema 4; no default rows moved; demoted 1; backup at"
+            ),
             "{message}"
         );
+        assert!(!message.contains("fatal:"), "{message}");
         let description =
             default_row::describe_default(&migrated.report.state, repository, outcome.row())
                 .expect("a held default is described");
         assert_eq!(description.state, DefaultState::Held);
         assert_eq!(description.reason, Some(held.to_string()));
+        assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
+        assert_eq!(testing::branch_heads(&repo.clone), heads);
+    }
+
+    /// D-IN01: a drifted default whose removed default checkout the
+    /// suppression store records. The Phase 24 rule demotes the row that
+    /// followed `git switch`, the default ends `Removed`, and the repository
+    /// counts as demoted with that reason; Git is untouched.
+    #[test]
+    fn shape_removed_default_that_followed_is_demoted() {
+        let f = Fixture::new("migration-shape-removed");
+        let repo = testing::default_row_clone(&f.subdir("repo"));
+        let mut state = RepositoryState::default();
+        let (repository, key) = admit(&mut state, &repo);
+        testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        testing::drift_like_v2(&mut state);
+        // The user removed a default checkout from baude earlier; the store
+        // records it as the repository's removed primary. The path never
+        // existed on disk, as for a folder deleted long ago.
+        crate::suppression::suppress_primary(
+            &crate::persist::config_dir(),
+            &f.root.join("removed-default"),
+            &repo.common_dir,
+            1,
+        )
+        .expect("record the removed default checkout");
+        let porcelain = testing::worktree_porcelain(&repo.clone);
+        let heads = testing::branch_heads(&repo.clone);
+
+        let migrated = migrate_v2(&f, "config", &state);
+
+        let saved = row(&migrated.report.state, key);
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(
+            outcome_of(&migrated.report, repository),
+            &RepositoryMigration::Demoted {
+                row: DefaultRow::Removed,
+                reason: "the default checkout was removed from baude".into(),
+            }
+        );
+        assert_eq!(
+            demoted_reason_of(&migrated.report, repository),
+            "the default checkout was removed from baude"
+        );
+        assert_eq!(migrated.report.demoted(), 1);
+        assert_eq!(migrated.report.left(), 0);
+        assert_eq!(migrated.report.moved(), 0);
+        let message = migrated.report.message();
+        assert!(
+            message.contains("; demoted clone: the default checkout was removed from baude"),
+            "{message}"
+        );
+        assert!(!message.contains("fatal:"), "{message}");
+        assert_eq!(testing::raw_schema_version(&migrated.path), 4);
         assert_eq!(testing::worktree_porcelain(&repo.clone), porcelain);
         assert_eq!(testing::branch_heads(&repo.clone), heads);
     }
@@ -1695,6 +1810,7 @@ mod tests {
         );
         assert_eq!(migrated.report.moved(), 0);
         assert_eq!(migrated.report.left(), 0);
+        assert_eq!(migrated.report.demoted(), 0);
         assert_eq!(
             migrated.report.message(),
             format!(
@@ -1768,7 +1884,7 @@ mod tests {
         let message = migrated.report.message();
         assert!(
             message.starts_with(
-                "state upgraded to schema 4; no default rows moved, left 2 as they were; backup at"
+                "state upgraded to schema 4; no default rows moved; left 2 as they were; backup at"
             ),
             "{message}"
         );
@@ -1900,6 +2016,172 @@ mod tests {
             ),
             "{:?}",
             outcome_of(&migrated.report, second_key)
+        );
+    }
+
+    /// A report built from `outcomes`, named in order, over backup `backup`,
+    /// each fingerprint read from a real fixture directory.
+    fn synthetic_report(
+        f: &Fixture,
+        backup: PathBuf,
+        outcomes: Vec<(&str, RepositoryMigration)>,
+    ) -> MigrationReport {
+        let mut state = RepositoryState::default();
+        let fingerprint = default_row::head_fingerprint(&f.subdir("fingerprint"));
+        let repositories = outcomes
+            .into_iter()
+            .map(|(name, outcome)| MigratedRepository {
+                repository: state.allocate_repository_key().unwrap(),
+                name: name.to_owned(),
+                fingerprint: fingerprint.clone(),
+                outcome,
+            })
+            .collect();
+        MigrationReport {
+            state,
+            backup,
+            backup_written: true,
+            repositories,
+            degraded: None,
+        }
+    }
+
+    fn moved_outcome() -> RepositoryMigration {
+        RepositoryMigration::Moved(DefaultRow::NotCreated {
+            branch: "main".into(),
+        })
+    }
+
+    fn demoted_outcome(reason: &str) -> RepositoryMigration {
+        RepositoryMigration::Demoted {
+            row: DefaultRow::Removed,
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn left_outcome(reason: &str) -> RepositoryMigration {
+        RepositoryMigration::Left {
+            row: None,
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// D-IN01, orchestrator decision 2: the head parts are joined with
+    /// semicolons and a zero count is omitted; the moved-only and zero-change
+    /// heads keep their Phase 25 wording; the clauses follow the report.
+    #[test]
+    fn message_heads_join_moved_demoted_and_left_with_semicolons() {
+        let f = Fixture::new("migration-message-heads");
+        let backup = f.root.join("config").join("state.json.schema3.bak");
+        let p = backup.display().to_string();
+        let cases: Vec<(Vec<(&str, RepositoryMigration)>, String)> = vec![
+            (
+                vec![],
+                format!("state upgraded to schema 4; no default rows moved; backup at {p}"),
+            ),
+            (
+                vec![("a", moved_outcome())],
+                format!("moved 1 default row to their default branch; backup at {p}"),
+            ),
+            (
+                vec![("a", moved_outcome()), ("b", moved_outcome())],
+                format!("moved 2 default rows to their default branch; backup at {p}"),
+            ),
+            (
+                vec![("a", demoted_outcome("R"))],
+                format!(
+                    "state upgraded to schema 4; no default rows moved; demoted 1; backup at {p}; \
+                     demoted a: R"
+                ),
+            ),
+            (
+                vec![("a", left_outcome("R")), ("b", left_outcome("R"))],
+                format!(
+                    "state upgraded to schema 4; no default rows moved; left 2 as they were; \
+                     backup at {p}; left a: R; left b: R"
+                ),
+            ),
+            (
+                vec![("a", moved_outcome()), ("b", demoted_outcome("R"))],
+                format!("moved 1 default row; demoted 1; backup at {p}; demoted b: R"),
+            ),
+            (
+                vec![("a", moved_outcome()), ("b", left_outcome("R"))],
+                format!("moved 1 default row; left 1 as it was; backup at {p}; left b: R"),
+            ),
+            (
+                vec![("a", demoted_outcome("R")), ("b", left_outcome("R"))],
+                format!(
+                    "state upgraded to schema 4; no default rows moved; demoted 1; left 1 as it \
+                     was; backup at {p}; demoted a: R; left b: R"
+                ),
+            ),
+            (
+                vec![
+                    ("a", left_outcome("R")),
+                    ("b", demoted_outcome("S")),
+                    ("c", left_outcome("T")),
+                ],
+                format!(
+                    "state upgraded to schema 4; no default rows moved; demoted 1; left 2 as \
+                     they were; backup at {p}; left a: R; demoted b: S; left c: T"
+                ),
+            ),
+        ];
+        for (outcomes, expected) in cases {
+            let report = synthetic_report(&f, backup.clone(), outcomes);
+            assert_eq!(report.message(), expected, "{report:?}");
+        }
+        let locked = synthetic_report(
+            &f,
+            backup.clone(),
+            vec![
+                ("a", moved_outcome()),
+                ("b", moved_outcome()),
+                ("c", demoted_outcome("R")),
+                ("d", moved_outcome()),
+                ("e", left_outcome("R")),
+            ],
+        );
+        let message = locked.message();
+        assert!(
+            message.starts_with(&format!(
+                "moved 3 default rows; demoted 1; left 1 as it was; backup at {p}"
+            )),
+            "{message}"
+        );
+        assert!(message.ends_with("; demoted c: R; left e: R"), "{message}");
+    }
+
+    /// Review 26-01 MEDIUM: the wording `message()` adds has no parenthesis,
+    /// and a repository name, the backup path and a reason are copied
+    /// verbatim, parentheses and all.
+    #[test]
+    fn message_keeps_user_names_and_paths_verbatim() {
+        let f = Fixture::new("migration-message-verbatim");
+        let backup = f.root.join("state (copy)").join("state.json.schema3.bak");
+        let reason = "the default checkout was removed from baude";
+        let report = synthetic_report(
+            &f,
+            backup.clone(),
+            vec![("a (old)", demoted_outcome(reason))],
+        );
+        let message = report.message();
+        assert_eq!(
+            message,
+            format!(
+                "state upgraded to schema 4; no default rows moved; demoted 1; backup at {}; \
+                 demoted a (old): {reason}",
+                backup.display()
+            )
+        );
+        let wording = message
+            .replace("a (old)", "")
+            .replace(&backup.display().to_string(), "")
+            .replace(reason, "");
+        assert!(
+            !wording.contains('(') && !wording.contains(')'),
+            "{wording}"
         );
     }
 
