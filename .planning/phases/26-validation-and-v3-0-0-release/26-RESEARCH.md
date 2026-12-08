@@ -567,18 +567,23 @@ kill -0 $DPID && echo running; kill -INT $DPID; wait $DPID; echo "exit=$?"
 | A6 | The owner's `baude-prerelease` lane can run the 3.0 build until release | Pattern 5 | The owner is stuck on refused state. Fallback: the backups |
 | A7 | The `fix:` trailing piece becomes a Bug Fixes entry without disturbing the feat!'s breaking note | Pattern 3 | Based on the `splitMessages` source read this session, MEDIUM; verify on the release PR |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **PWA scope for IN-01, Option A vs B.**
    - What we know: the daemon note covers only gather-failed repositories, so the PWA's "left as it was" is not wrong today. The locked decision names the PWA note.
    - Recommendation: Option B, a `state: "demoted"` note, the PWA label taken from `state`, and the cache bumped to `baude-v13`. Confirm at plan check.
+   - RESOLVED: Option B, implemented in 26-01 and 26-02.
 2. **The exact head separator.** Is it `moved 1 default row; demoted 1; left 1 as it was` or `moved 1 default row, demoted 1, left 1 as it was`?
    - Recommendation: semicolons, as in the locked example. Keep the moved-only and zero forms unchanged.
+   - RESOLVED: semicolons, 26-01 `message()`.
 3. **The v2.9.0 `n` refusal text** differs from criterion 5's words.
    - Recommendation: record it as v2.9.0's expected value, with the source line, and run the rest of the procedure unchanged. v2.8.1 satisfies the ROADMAP text exactly.
+   - RESOLVED: recorded as v2.9.0 expected value in 26-06.
 4. **Which workspaces the owner launches.**
    - Recommendation: iarx-com, marketplaces and poindexter12, which are required for the 8 rows, plus ado for row 9. Others migrate on their next launch and need no check now.
+   - RESOLVED: owner decides each candidate row at the 26-10 checkpoint; files to launch are printed by `before`.
 5. **Where the tarball goes.** It must be durable and outside the scratchpad. Ask the owner, for example `~/Backups/baude/`.
+   - RESOLVED: owner-chosen durable path, validated by the 26-07 `destination` and `archive` modes at 26-10.
 
 ## Environment Availability
 
