@@ -2190,3 +2190,52 @@ test("migration_left_repository_shows_its_reason_line", () => {
   assert.ok(hostileLine.includes("&lt;b&gt;x&lt;/b&gt;"), hostile);
   assert.ok(!hostile.includes("<b>x</b>"), hostile);
 });
+
+test("migration_demoted_repository_shows_its_reason_line", () => {
+  const heldReason = "branch main is checked out in workspace other's worktree "
+    + "/home/user/.local/share/baude/worktrees/other/repository-1/primary-1; "
+    + "Git checks a branch out in only one worktree, so remove that worktree in workspace other "
+    + "or check main out in this repository's main checkout first";
+  const reason = `the default branch main is held: ${heldReason}`;
+  const demoted = repositoryRow({
+    repository_key: 1,
+    display_name: "held",
+    default: { state: "held", branch: "main", checkout_key: null, path: null, reason: heldReason },
+    migration: { state: "demoted", reason },
+    checkouts: [mainCheckout({ role: "main", branch: "feature", session_id: null })],
+  });
+  const plain = repositoryRow({
+    repository_key: 2,
+    display_name: "healthy",
+    default: null,
+    checkouts: [mainCheckout({ checkout_key: 8, repository_key: 2, session_id: null })],
+  });
+  const html = renderList(rowsBody({ repositories: [demoted, plain], standalone: [] }));
+
+  const lines = migrationChunks(html);
+  assert.equal(lines.length, 1, html);
+  const line = lines[0];
+  assert.ok(line.includes('<span class="role">migration</span>demoted'), line);
+  assert.ok(!line.includes("left as it was"), line);
+  assert.ok(line.includes(BaudeRemoval.escapeHtml(reason)), line);
+  assert.ok(line.indexOf("demoted") < line.indexOf("the default branch main is held: "), line);
+  assert.ok(!line.includes('class="rm"'), line);
+  // Inside the demoted repository's block: after its heading, before the next.
+  const blocks = html.split('<div class="repo">').slice(1);
+  assert.equal(blocks.length, 2, html);
+  assert.ok(blocks[0].includes("migrationleft"), blocks[0]);
+  assert.ok(blocks[0].indexOf('class="repohead"') < blocks[0].indexOf("migrationleft"));
+  assert.ok(!blocks[1].includes("migrationleft"), blocks[1]);
+
+  // A state the PWA does not know draws the constant left label; the state
+  // itself never reaches the page, raw or escaped.
+  const hostile = renderList(rowsBody({
+    repositories: [repositoryRow({ default: null, migration: { state: "<b>x</b>", reason: "r" } })],
+    standalone: [],
+  }));
+  const hostileLine = migrationChunks(hostile)[0] || "";
+  assert.ok(hostileLine.includes('<span class="role">migration</span>left as it was'), hostile);
+  assert.ok(!hostileLine.includes("<b>"), hostileLine);
+  assert.ok(!hostileLine.includes("&lt;b&gt;x"), hostileLine);
+  assert.ok(!hostile.includes("<b>x</b>"), hostile);
+});
