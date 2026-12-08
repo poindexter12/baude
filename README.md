@@ -22,7 +22,7 @@ It supports the same coding-agent, shell, editor, resume, archive, close, info,
 activity, and GSD flows without inventing repository identity. Branch creation
 and managed-worktree removal with `X` stay unavailable. `D` removes the row and
 leaves the folder untouched (see [Removing projects](#removing-projects)).
-Canonical paths deduplicate aliases, and schema-v3 state retains standalone
+Canonical paths deduplicate aliases, and the state file retains standalone
 sessions across restarts.
 
 Each session surfaces live metadata — model, token counts, cost, GSD project
@@ -64,6 +64,110 @@ git config core.hooksPath .githooks
 
 The CI `check` job also validates every PR commit and its title, so squash
 merges cannot introduce the same parser trap.
+
+## Upgrading to 3.0
+
+baude 3.0 makes three breaking changes:
+
+- **State files move to schema 4.** Each workspace's state file is migrated
+  once, the schema 3 original is kept beside it as a backup, and baude 2.x
+  refuses the new file. The rest of this section covers each step.
+- **Default rows are pinned to the default branch.** A default row no longer
+  follows its checkout to another branch; it stays on the default branch, as
+  [Default row](#default-row) describes.
+- **The default branch comes from the remote.** baude considers the remotes in
+  a fixed order, which [Where the answer comes from](#where-the-answer-comes-from)
+  describes. When baude asks the remote, which it does when you add a
+  repository with `n` or `c`, press `r`, or a client calls the daemon's
+  refresh, the remote's answer decides; see [Online](#online-asking-the-remote).
+  Otherwise, the first 3.0 launch included, baude uses local evidence only:
+  the remote's recorded HEAD, then `<remote>/main`, then `<remote>/master`,
+  and it asks no remote; see [Offline](#offline-local-evidence-only).
+
+When baude asks the remote:
+
+- A remote that does not answer leaves a verified recorded HEAD in place;
+  without one, `<remote>/main`, then `<remote>/master` is used.
+- A remote default this repository has not fetched keeps a verified recorded
+  HEAD, with a warning naming `git fetch <remote>`. The repository is refused
+  with that hint when there is no verified recorded HEAD.
+
+Online or offline:
+
+- The `<remote>/main` and `<remote>/master` names are tried only when no remote
+  has usable evidence and no invalid recorded HEAD blocks them. When no remote
+  decides, a recorded HEAD whose target is missing is refused with a message
+  to refresh the remote metadata, and a recorded HEAD that points outside
+  `refs/remotes/<remote>/` is refused with its own message.
+- A repository with none of these is refused with a message naming
+  `git remote set-head <remote> -a`, which asks the remote and records its
+  answer.
+
+### What the first launch does
+
+Each workspace's state file is migrated once, on that workspace's first 3.0
+load: the TUI migrates `state-<workspace>.json` and the daemon
+`daemon-state-<workspace>.json`. Default rows that followed a checkout to
+another branch move by the [Default row](#default-row) rules, resolved from
+local evidence. Nothing in Git is switched, created or deleted, and no
+worktree is created.
+
+The migration reports itself in one notice, on the TUI status line and in the
+daemon's log, for example:
+
+```
+moved 1 default row; demoted 1; left 1 as it was; backup at ~/.config/baude/state-work.json.schema3.bak; demoted api: the default branch main is held: branch main is checked out in workspace other; left notes: cannot inspect the saved main worktree with Git
+```
+
+- **Demoted** means the row stopped being the default, and the default line
+  says why.
+- **Left** means the migration changed none of that repository's rows. baude
+  keeps checking it as usual afterwards.
+
+`i` on the repository row shows a `migration` row, `demoted` or
+`left as it was`, with the reason under it. The PWA shows a `migration` line
+for a demoted repository and for one left with no default row; when a
+repository's default could not be resolved, its reason is on its default line
+instead. Each note stays until that repository's default changes.
+
+### The schema 3 backup
+
+Before anything changes, the migration writes the schema 3 file beside the
+state file as `<state file>.schema3.bak`, for example
+`~/.config/baude/state-<workspace>.json.schema3.bak`. It is never
+overwritten, so a later re-upgrade keeps the first backup. It is named after
+the suffixed state file even when the source was the legacy un-suffixed file;
+see [Legacy state files](#legacy-state-files).
+
+### Older binaries refuse schema 4
+
+baude 2.x refuses a schema 4 file and never rewrites it. The TUI shows
+`persistence is blocked: unsupported state schema version 4 in <path>` and
+restores no session. The daemon logs
+`daemon persistence blocked: unsupported state schema version 4 in <path>`
+and restores none.
+
+### Downgrading to 2.x
+
+1. Quit every `baude` and `bauded` for that workspace.
+2. Copy the backup over the state file:
+
+   ```sh
+   cp ~/.config/baude/state-<workspace>.json.schema3.bak ~/.config/baude/state-<workspace>.json
+   ```
+
+   When the daemon ran under 3.0, do the same for
+   `daemon-state-<workspace>.json`.
+3. Start 2.x.
+
+Changes made under 3.0 are lost. Quitting releases the workspace lock, and
+lock files are never deleted; see
+[When a workspace is already open](#when-a-workspace-is-already-open).
+
+### Remote TUI and daemon versions
+
+A remote TUI older than 3.0 cannot remove a default row from a 3.0 daemon, so
+upgrade both.
 
 ## Usage
 
@@ -423,7 +527,10 @@ slow, or gives no usable answer, a verified recorded HEAD is kept and is
 never replaced by a name guess.
 
 Only when no remote has evidence does baude try `<remote>/main`, then
-`<remote>/master`, again remote by remote. When none of those exists either,
+`<remote>/master`, again remote by remote. The names are tried only when there
+is no invalid recorded HEAD: a recorded HEAD whose target is missing stops the
+search with a message to refresh the remote metadata, and one that points
+outside `refs/remotes/<remote>/` is refused. When none of those exists either,
 baude refuses the repository with a message naming
 `git remote set-head <remote> -a`, which asks the remote and records its
 answer.
@@ -497,9 +604,9 @@ What the result does:
   `r` is the retry for an unavailable repository row, where `enter` is
   refused. Repair the checkout, press `r` on the repository row, then `enter`.
 - A remote default that is not fetched is refused with `git fetch <remote>`
-  when nothing is recorded. When a HEAD is recorded, it is kept and the
-  message warns that the remote moved, naming `git fetch <remote>`; fetch,
-  then refresh.
+  when there is no verified recorded HEAD. A verified recorded HEAD is kept,
+  and the message warns that the remote moved, naming `git fetch <remote>`;
+  fetch, then refresh.
 - A refused add stays as an unavailable repository row, and its message ends
   `fix it, then press r on the repository row`. Fix the cause, then press `r`
   on that row: the refresh saves the repository's rows without starting a
