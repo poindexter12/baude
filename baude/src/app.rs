@@ -24990,6 +24990,93 @@ mod tests {
         );
     }
 
+    /// Criterion 1, schema 3 migration on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a TUI state file v2.x left behind, its
+    /// default main checkout followed onto a feature branch by a real
+    /// `git switch`, is migrated by `restore()`: raw schema 4 on disk, the
+    /// backup byte-equal to the schema 3 bytes, the row Main on the feature
+    /// branch in memory and in the state file, the default not created, and
+    /// Git unchanged by the restore.
+    #[test]
+    fn e2e_migration_restore_on_an_init_repository_moves_the_default() {
+        let fixture = admission_repo("e2e-migrate-init");
+        let repo = fixture.path().canonicalize().unwrap();
+        let root = fixture.root().to_path_buf();
+        let state_root = root.join("state");
+        for dir in [
+            &state_root,
+            &root.join("outside-first"),
+            &root.join("outside"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let app_at = |launch: PathBuf| {
+            let mut app = App::new(launch);
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.clone());
+            app
+        };
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let mut first = app_at(root.join("outside-first"));
+        first.admit_repository(&repo).expect("admission");
+        let key = row_at_path(&first, &repo).expect("main row").key;
+        assert_eq!(
+            checkout_row_by_key(&first, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(&repo, &["switch", "-q", "-c", "claude/deps-sweep-in-range"]);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let mut app = app_at(root.join("outside"));
+        app.restore();
+        let row = checkout_row_by_key(&app, key).clone();
+        let repository = row.repository_key;
+        let default = app.default_row(repository).cloned();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "{message:?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(rewritten),
+            "the backup holds the schema 3 bytes"
+        );
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "the saved row is Main");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the saved row is on the feature branch"
+        );
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the restore changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
     /// A relaunch fixture whose first App ran the PrimaryDefault main
     /// checkout and, when `linked` is set, the linked worktree too, both
     /// left active in the state file. Returns the main row's key, the
@@ -27250,6 +27337,80 @@ mod tests {
         assert_eq!(main_row.role, CheckoutRole::Main);
         assert!(runtime.is_some());
         assert_eq!(main_runtime, runtime, "the admitted main path's row opens");
+    }
+
+    /// Criterion 1, P2b, on the `git init` shape: the user's own worktree on
+    /// the default branch becomes the default row at admission, in memory
+    /// and in the state file, and admission creates no worktree and moves no
+    /// ref.
+    #[test]
+    fn e2e_admission_reuses_a_worktree_on_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-reuse-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &repo,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.admit_repository(&repo).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&repo)).expect("repository");
+        // Looked up only when the folder exists, so a missing worktree fails
+        // on the assertion below rather than inside the lookup.
+        let reused = wt_main
+            .exists()
+            .then(|| row_at_path(&app, &wt_main))
+            .flatten();
+        let main_row = row_at_path(&app, &repo);
+        let default = app.default_row(repository).cloned();
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let reused =
+            reused.unwrap_or_else(|| panic!("the wt-main row exists; message: {message:?}"));
+        assert_eq!(
+            reused.role,
+            CheckoutRole::PrimaryDefault,
+            "wt-main is the default row"
+        );
+        assert!(!reused.managed_by_baude, "the user's own worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(reused.key))
+        );
+        let saved = saved_row(&state_root, reused.key);
+        assert_eq!(
+            saved.role,
+            CheckoutRole::PrimaryDefault,
+            "the saved wt-main row is the default"
+        );
+        assert!(!saved.managed_by_baude, "saved as the user's own worktree");
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+        let main_row = main_row.expect("the main row");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        let saved_main = saved_row(&state_root, main_row.key);
+        assert_eq!(saved_main.role, CheckoutRole::Main, "the saved main row");
+        assert_eq!(
+            saved_main.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "admission moved no ref"
+        );
     }
 
     /// CONTEXT Creation: repairing a failed add with `r` while the main
