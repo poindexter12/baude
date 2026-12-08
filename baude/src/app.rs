@@ -27199,6 +27199,310 @@ mod tests {
         );
     }
 
+    // ---- Phase 26 plan 03: criterion 1 end to end on both fixture shapes ----
+
+    /// The worktrees `git worktree list --porcelain` printed, each as its
+    /// path and the branch it is on, `None` when detached.
+    fn porcelain_worktrees(porcelain: &str) -> Vec<(String, Option<String>)> {
+        porcelain
+            .split("\n\n")
+            .filter_map(|block| {
+                let path = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("worktree "))?
+                    .to_owned();
+                let branch = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("branch "))
+                    .map(str::to_owned);
+                Some((path, branch))
+            })
+            .collect()
+    }
+
+    /// Whether the state file under `state_root` holds any `primary_default`
+    /// row of `repository`.
+    fn saved_has_primary(
+        state_root: &Path,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> bool {
+        saved_state_at(state_root).checkouts.iter().any(|checkout| {
+            checkout.repository_key == repository && checkout.role == CheckoutRole::PrimaryDefault
+        })
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk P1, P2, back, P2c and P3 on
+    /// `fixture`, each transition a real Git command followed by one forced
+    /// default check, and each step asserted in the App, in the state file
+    /// read back from disk, and in Git's worktree inventory and refs.
+    fn pinning_walk(fixture: AdmissionRepo) {
+        let main_path = fixture.path().to_path_buf();
+        let display = main_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let not_created_main = Some(not_created("main"));
+
+        // P1: the main checkout on the default is the default row.
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.admit_repository(&main_path)
+            .expect("P1: admission")
+            .expect("P1: the default row opens");
+        let common_dir = common_dir_of(&main_path);
+        let repository = repository_key_of(&app, &common_dir).expect("P1: repository row");
+        let key = primary_key_of(&app, &common_dir).expect("P1: the main checkout is the default");
+        let row = checkout_row_by_key(&app, key).clone();
+        assert_eq!(
+            row.observed_path,
+            PersistedPath::from_path(&main_path.canonicalize().unwrap()),
+            "P1: the default row is the main checkout"
+        );
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P1"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "P1: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P1: saved branch"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key)),
+            "P1: the default is the main checkout"
+        );
+        let after = baude_core::testing::worktree_porcelain(&main_path);
+        assert_eq!(
+            porcelain_worktrees(&after).len(),
+            1,
+            "P1: one worktree:\n{after}"
+        );
+        assert_eq!(after, porcelain, "P1: admission created no worktree");
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P1: admission moved no ref"
+        );
+
+        // P2: the main checkout switches away; the same row is Main.
+        git(&main_path, &["switch", "-q", "-c", "feature"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        assert_eq!(row.role, CheckoutRole::Main, "P2: the same row is Main");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/feature"),
+            "P2: on feature"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "P2: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/feature"),
+            "P2: saved branch"
+        );
+        assert!(
+            !saved_has_primary(&state_root, repository),
+            "P2: the saved file has no primary_default row"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P2: the default is not created"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "P2: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P2: the tick moved no ref"
+        );
+        assert!(
+            !is_default_notice(last_message(&app)),
+            "P2: a main-checkout switch shows no notice: {:?}",
+            last_message(&app)
+        );
+
+        // Back: the main checkout returns to main; the same row is the default.
+        git(&main_path, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        tick_now(&mut app);
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault,
+            "Back: the same row is the default again"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "Back: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "Back: saved branch"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key)),
+            "Back: the default is the main checkout"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "Back: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "Back: the tick moved no ref"
+        );
+
+        // P2c: off the default again, Enter on the pending default creates it.
+        git(&main_path, &["switch", "-q", "feature"]);
+        tick_now(&mut app);
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P2c: the default is not created before Enter"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        let outcome = enter_on_default_slot(&mut app, &main_path, repository, None);
+        let made = outcome
+            .default_key
+            .unwrap_or_else(|| panic!("P2c: Enter creates the default: {}", outcome.message));
+        assert_ne!(made, key, "P2c: a new row, not the main checkout");
+        let saved = saved_row(&state_root, made);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "P2c: saved role");
+        assert!(saved.managed_by_baude, "P2c: saved baude-made");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P2c: saved branch"
+        );
+        let made_path = saved.observed_path.to_path_buf();
+        let managed = managed_root().canonicalize().unwrap();
+        assert!(
+            made_path.canonicalize().unwrap().starts_with(&managed)
+                && managed.starts_with(fixture.root().canonicalize().unwrap()),
+            "P2c: the default is under the fixture's managed root: {}",
+            made_path.display()
+        );
+        let before = porcelain_worktrees(&porcelain);
+        let now = baude_core::testing::worktree_porcelain(&main_path);
+        let after = porcelain_worktrees(&now);
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "P2c: one more worktree:\n{now}"
+        );
+        let added: Vec<_> = after
+            .iter()
+            .filter(|entry| !before.contains(entry))
+            .collect();
+        assert_eq!(added.len(), 1, "P2c: exactly one new worktree:\n{now}");
+        assert_eq!(
+            added[0].1.as_deref(),
+            Some("refs/heads/main"),
+            "P2c: the new worktree is on main"
+        );
+        assert_eq!(
+            PathBuf::from(&added[0].0).canonicalize().unwrap(),
+            made_path.canonicalize().unwrap(),
+            "P2c: the new worktree is the saved default"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P2c: Enter moved no ref"
+        );
+
+        // P3: the baude-made default switches away; it is a managed branch row.
+        git(&made_path, &["switch", "-q", "-c", "other"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, made).clone();
+        assert_eq!(row.role, CheckoutRole::ManagedBranch, "P3: role");
+        assert!(row.managed_by_baude, "P3: still baude-made");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/other"),
+            "P3: on other"
+        );
+        let saved = saved_row(&state_root, made);
+        assert_eq!(saved.role, CheckoutRole::ManagedBranch, "P3: saved role");
+        assert!(saved.managed_by_baude, "P3: saved baude-made");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/other"),
+            "P3: saved branch"
+        );
+        let expected = baude_core::default_row::DefaultNotice {
+            repository,
+            checkout: made,
+            branch: Some("other".into()),
+            default_branch: "main".into(),
+            resulting: baude_core::default_row::DefaultState::NotCreated,
+            resulting_detail: None,
+        }
+        .message(&display);
+        assert_eq!(
+            last_message(&app),
+            Some(expected.as_str()),
+            "P3: the switched-away notice"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P3: the default is not created"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "P3: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P3: the tick moved no ref"
+        );
+
+        kill_all_and_reap(&mut app);
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk on a real `git clone`.
+    #[test]
+    fn e2e_pinning_walk_on_a_clone() {
+        pinning_walk(admission_repo_cloned("e2e-walk-clone"));
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk on a `git init` repository
+    /// pushed with `push -u`, which has no `refs/remotes/origin/HEAD`.
+    #[test]
+    fn e2e_pinning_walk_on_an_init_repository() {
+        let fixture = admission_repo("e2e-walk-init");
+        assert_eq!(
+            recorded_origin_head(fixture.path()),
+            None,
+            "the init shape records no origin/HEAD"
+        );
+        pinning_walk(fixture);
+    }
+
     /// Review 24-04 HIGH: a repository whose gather fails every time cannot
     /// starve the next one, and is not gathered again until its fingerprint
     /// changes or its entry is older than DEFAULT_RECHECK_MS.
