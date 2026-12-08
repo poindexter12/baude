@@ -10500,11 +10500,14 @@ impl App {
         messages: Vec<String>,
     ) {
         let previous = self.default_rows.get(&repository).map(|entry| &entry.row);
-        if previous != Some(&entry.row) {
+        let changed = previous != Some(&entry.row);
+        if changed {
             self.dirty = true;
         }
-        // A newly decided default supersedes what the migration found.
-        if self.migration_notes.remove(&repository).is_some() {
+        // A newly decided default supersedes what the migration found. An
+        // unchanged recheck decided nothing new, so the note stays until
+        // the row really changes (review 26-02 MEDIUM).
+        if changed && self.migration_notes.remove(&repository).is_some() {
             self.dirty = true;
         }
         self.default_rows.insert(repository, entry);
@@ -10541,14 +10544,9 @@ impl App {
     fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
         let checked_at_ms = now_unix_ms();
         for migrated in &report.repositories {
-            if let Some((_, reason)) = migrated.outcome.note() {
-                self.migration_notes.insert(
-                    migrated.repository,
-                    (
-                        baude_core::migration::MigrationNoteKind::Left,
-                        reason.to_owned(),
-                    ),
-                );
+            if let Some((kind, reason)) = migrated.outcome.note() {
+                self.migration_notes
+                    .insert(migrated.repository, (kind, reason.to_owned()));
             }
             self.default_rows.insert(
                 migrated.repository,

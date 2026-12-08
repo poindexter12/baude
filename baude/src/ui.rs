@@ -2259,12 +2259,14 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                         }
                     }
                 }
-                // Why the v3 migration left this repository as it was, on
-                // its own row whether or not a default line exists: a
+                // Whether the v3 migration demoted this repository or left
+                // it as it was, and why, until its default changes. It sits
+                // on its own row whether or not a default line exists: a
                 // repository whose facts could not be gathered has none, and
-                // the one-row status bar cannot hold every reason (MIGR-03).
-                if let Some((_kind, reason)) = app.migration_note(repository.key) {
-                    lines.push(row("migration", "left as it was".to_string()));
+                // the one-row status bar cannot hold every reason (MIGR-03,
+                // D-IN01).
+                if let Some((kind, reason)) = app.migration_note(repository.key) {
+                    lines.push(row("migration", kind.label().to_string()));
                     for (index, text) in wrap_text(reason, 56, 6).into_iter().enumerate() {
                         lines.push(row(if index == 0 { "why" } else { "" }, text));
                     }
