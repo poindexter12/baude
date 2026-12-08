@@ -16390,6 +16390,133 @@ mod tests {
         assert_eq!(default, Some(not_created("main")), "message: {message:?}");
     }
 
+    /// Every line of `heads` except `refs/remotes/origin/HEAD`, the one ref
+    /// a resolution may write.
+    fn heads_without_origin_head(heads: &str) -> Vec<String> {
+        heads
+            .lines()
+            .filter(|line| !line.starts_with("refs/remotes/origin/HEAD "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Criterion 1, R2, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as `origin/trunk`, a branch the name fallback never
+    /// picks, and the main checkout stays on `trunk`. With the remote
+    /// unreachable, the verified recorded HEAD is kept, so the main checkout
+    /// is the default row on trunk in memory and in the state file, and Git
+    /// is unchanged by the add.
+    #[test]
+    fn e2e_online_add_keeps_the_recorded_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r2-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "trunk"]);
+        git(&repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(&repo, &["remote", "set-head", "origin", "trunk"]);
+        make_origin_unreachable(&fixture, &repo);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        assert!(
+            rev_parse(&repo, "refs/remotes/origin/main").is_some(),
+            "origin/main is present, so the name fallback could pick main"
+        );
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/trunk"),
+            "the recorded HEAD is kept; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/trunk"),
+            "the default is on trunk; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/trunk".to_owned())],
+            "the state file holds one default row, on trunk"
+        );
+        let saved = saved_state_at(&fixture.root().join("state"));
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/trunk".to_owned())
+            )),
+            "the saved default row is the main checkout on trunk"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(added.heads, heads, "the add moved no ref");
+    }
+
+    /// Criterion 1, R6, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as a pushed `old` branch while the remote's own HEAD is
+    /// still `main`. An add with the remote reachable corrects the recorded
+    /// HEAD to `origin/main`, says so, and saves the main checkout, still on
+    /// main, as the default row.
+    #[test]
+    fn e2e_online_add_corrects_a_stale_recorded_head_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r6-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["push", "-q", "origin", "main:old"]);
+        git(&repo, &["remote", "set-head", "origin", "old"]);
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/old"),
+            "the stale recorded HEAD"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the recorded HEAD is corrected; message: {:?}",
+            added.message
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.primary.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        let saved = saved_state_at(&fixture.root().join("state"));
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the main checkout on main"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD changed"
+        );
+    }
+
     /// The remote moves its default to a pushed `release` branch, and the
     /// clone fetches it without following the remote's HEAD, so the clone
     /// still records `origin/main` while `origin/release` exists: the stale
@@ -16989,6 +17116,83 @@ mod tests {
             "message: {message:?}"
         );
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+    }
+
+    /// Move the bare origin's HEAD to a new `moved` branch the checkout has
+    /// never fetched, the way the core tests build an unfetched remote
+    /// default.
+    fn move_origin_to_unfetched(fixture: &AdmissionRepo) {
+        let origin = fixture.root().join("origin.git");
+        git(&origin, &["branch", "moved", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+    }
+
+    /// Criterion 1, R8b, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as `origin/main`, then the remote moved its HEAD to a
+    /// branch this repository has never fetched. `r` keeps the recorded HEAD,
+    /// names `git fetch origin`, and the state file still holds the main
+    /// checkout as the default row on main. Git is unchanged by the refresh.
+    #[test]
+    fn e2e_refresh_keeps_the_recorded_head_when_unfetched_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r8b-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["remote", "set-head", "origin", "main"]);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        move_origin_to_unfetched(&fixture);
+        assert_eq!(
+            rev_parse(&repo, "refs/remotes/origin/moved"),
+            None,
+            "origin/moved is not fetched"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let primary = primary_default_branch(&app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "the default stays on main; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the recorded HEAD is kept"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the main checkout"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the refresh created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the refresh moved no ref"
+        );
     }
 
     /// T-23-36 (review 23-06 HIGH): a refresh never reports a missing
@@ -27366,6 +27570,7 @@ mod tests {
         let state_root = root.join("state");
         std::fs::create_dir_all(&state_root).unwrap();
         let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
         let mut app = App::new(kept.clone());
         app.remote = None;
         app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
@@ -27390,6 +27595,112 @@ mod tests {
         );
         assert_eq!(after, porcelain, "no worktree is created");
         assert!(still_removed.is_some(), "no suppression is lifted");
+
+        // Criterion 1, P5, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        assert_removed_default_saved(&root.join("state"), &clone, &kept);
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
+    /// The saved state after a launch-directory admission of `kept` with the
+    /// default removed: the sibling's row on `feature/kept`, and no
+    /// `primary_default` row of the repository.
+    fn assert_removed_default_saved(state_root: &Path, main: &Path, kept: &Path) {
+        let saved = saved_state_at(state_root);
+        assert_eq!(
+            saved_role_at(&saved, kept).map(|(_, branch)| branch),
+            Some(Some("refs/heads/feature/kept".to_owned())),
+            "the state file holds the admitted sibling on feature/kept"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(main)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+    }
+
+    /// Criterion 1, P5, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: with the default removed, a
+    /// launch-directory admission of a sibling worktree opens that row, names
+    /// the removal, lifts no suppression, saves no default row, and leaves
+    /// Git unchanged.
+    #[test]
+    fn e2e_removed_default_stays_removed_on_an_init_repository() {
+        let fixture = admission_repo("e2e-removed-init");
+        let repo = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let kept = root.join("wt-kept");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/kept",
+                kept.to_str().unwrap(),
+            ],
+        );
+        git(&repo, &["switch", "-q", "-c", "other"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let removed = root.join("old-default");
+        std::fs::create_dir_all(&removed).unwrap();
+        let common_dir = common_dir_of(&repo);
+        baude_core::suppression::suppress_primary(
+            &baude_core::persist::config_dir(),
+            &removed,
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let mut app = App::new(kept.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.clone());
+        app.restore();
+        let row = row_at_path(&app, &kept).expect("the sibling's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let repository = repository_key_of(&app, &common_dir);
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        let message = last_message(&app).map(str::to_owned);
+        let still_removed = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("was removed; open that folder to bring it back")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "the default stays removed; message: {message:?}"
+        );
+        assert!(
+            runtime.is_some(),
+            "the admitted path's row is opened; message: {message:?}"
+        );
+        assert!(still_removed.is_some(), "no suppression is lifted");
+        assert_removed_default_saved(&state_root, &repo, &kept);
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree is created"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the restore moved no ref"
+        );
     }
 
     /// CONTEXT FU-1: launch-directory admission with the main checkout off
@@ -27611,7 +27922,9 @@ mod tests {
         let fixture = admission_repo_cloned("default-admit-detached");
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "--detach"]);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let (mut app, state_root) = online_add_app(&fixture);
         let result = app.admit_repository(&clone);
         let message = last_message(&app).map(str::to_owned);
         let repository = repository_key_of(&app, &common_dir_of(&clone));
@@ -27630,6 +27943,84 @@ mod tests {
         assert!(runtime.is_some(), "the main row is opened");
         assert_eq!(runtime, runtime_result);
         assert_eq!(default, Some(not_created("main")));
+
+        // Criterion 1, P6, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        assert_detached_main_saved_and_git_unchanged(&state_root, &clone, &porcelain, &heads);
+    }
+
+    /// After admitting a detached main checkout at `main`: the state file
+    /// holds it as `Main` with no observed branch and no `primary_default`
+    /// row of the repository, HEAD is still detached, and the admission left
+    /// `porcelain` and `heads` as they were.
+    fn assert_detached_main_saved_and_git_unchanged(
+        state_root: &Path,
+        main: &Path,
+        porcelain: &str,
+        heads: &str,
+    ) {
+        let saved = saved_state_at(state_root);
+        assert_eq!(
+            saved_role_at(&saved, main),
+            Some((CheckoutRole::Main, None)),
+            "the state file holds the main checkout as Main with no branch"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(main)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        let symbolic = Command::new("git")
+            .arg("-C")
+            .arg(main)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(!symbolic.success(), "HEAD is detached");
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(main),
+            porcelain,
+            "the admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(main),
+            heads,
+            "the admission moved no ref"
+        );
+    }
+
+    /// Criterion 1, P6, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a main checkout detached at first
+    /// admission is admitted as its `Main` row with no branch and opened, the
+    /// default is not created, and the state file and Git agree.
+    #[test]
+    fn e2e_detached_main_on_an_init_repository() {
+        let fixture = admission_repo("e2e-detached-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "--detach"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let result = app.admit_repository(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        let repository = repository_key_of(&app, &common_dir_of(&repo));
+        let row = row_at_path(&app, &repo);
+        let runtime = row
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        kill_all_and_reap(&mut app);
+
+        let runtime_result = result.unwrap_or_else(|error| panic!("admission: {error}"));
+        let row = row.unwrap_or_else(|| panic!("a Main row; message: {message:?}"));
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(row.observed_branch, None, "the detached row has no branch");
+        assert_eq!(row.session.branch, None);
+        assert!(runtime.is_some(), "the main row is opened");
+        assert_eq!(runtime, runtime_result);
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        assert_detached_main_saved_and_git_unchanged(&state_root, &repo, &porcelain, &heads);
     }
 
     // ---- plan 24-04 Task 3: notices, removal, retries and protections ----
