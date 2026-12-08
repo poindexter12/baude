@@ -914,9 +914,8 @@ def mode_before(args):
     os.chmod(observed_dir, 0o700)
     write_private(os.path.join(observed_dir, "observed.template.txt"),
                   "".join("%s default=? branch=? migration=? why=?\n" % i for i in observe), private)
-    say("launch: " + ",".join(launch))
-    say("observe: " + ",".join(observe))
-    say("capture: " + ",".join(capture))
+    for label, items in (("launch", launch), ("observe", observe), ("capture", capture)):
+        say(label + ":" + (" " + ",".join(items) if items else ""))
     say("before: PASS")
     sys.exit(0)
 
@@ -1273,7 +1272,7 @@ def mode_after(args):
 
 # --- verdict self-test ------------------------------------------------------------
 
-def mode_verdict_self_test(args):
+def verdict_self_test(args):
     report = Report()
     pair = os.path.abspath(args.pair)
     before_rows = parse_state(read_bytes(os.path.join(pair, "v2-bytes", "state-c5.json")))[2]
@@ -1438,7 +1437,7 @@ def main(argv):
         "archive": mode_archive,
         "before": mode_before,
         "after": mode_after,
-        "verdict-self-test": mode_verdict_self_test,
+        "verdict-self-test": verdict_self_test,
     }[args.mode]
     handler(args)
     return 0

@@ -293,4 +293,277 @@ ck moved-baseline-again "$MOVED" baseline --config "$MOVED/v2-bytes" --private "
 	--md "$LOGS/moved-again.md" --rehearsal
 expect_fail moved-baseline-again baseline-exists
 
+
+# --- helpers for the damage sections -------------------------------------------------
+
+# Scratch Git for the clones: never the owner's configuration or hooks.
+sgit() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+
+flip_byte() { # flip_byte <file>: replace the middle byte with a different one
+	"$PY" -I -B -c 'import sys
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    data = bytearray(handle.read())
+i = len(data) // 2
+data[i] = ord("a") if data[i] != ord("a") else ord("b")
+with open(path, "wb") as handle:
+    handle.write(bytes(data))' "$1" || bad "cannot change a byte of $1"
+}
+
+# --- section self-test ----------------------------------------------------------------
+
+say "section self-test"
+penv "$MOVED" "$PY" -I -B "$CHECK" verdict-self-test --pair "$MOVED" >"$LOGS/self-test.log" 2>&1
+rc=$?
+echo "--- self-test: exit $rc"
+sed 's/^/    /' "$LOGS/self-test.log"
+[ $rc -eq 0 ] && grep -qxF "verdict-self-test: PASS kinds=8 refusals=10" "$LOGS/self-test.log" ||
+	bad "verdict-self-test did not pass with kinds=8 refusals=10"
+
+# --- section unresolved ---------------------------------------------------------------
+
+say "section unresolved"
+new_pair rehearsal-unresolved
+UNRES=$PAIR
+UT=$TUI_KEY
+UD=$DAEMON_KEY
+UP="$PRIVATE/unresolved"
+# The build finds no default: no recorded origin/HEAD and no origin/main.
+sgit -C "$CLONE" remote set-head origin -d || bad "set-head -d failed"
+sgit -C "$CLONE" update-ref -d refs/remotes/origin/main || bad "update-ref -d failed"
+prepare "$UNRES" "$UP" 2 "daemon-state-$WS.json:$UD audit" "state-$WS.json:$UT audit"
+expect_pass rehearsal-unresolved-before "before: PASS" "launch: daemon-state-$WS.json,state-$WS.json"
+launch_tui "$UNRES" "$UP/observed"
+launch_daemon "$UNRES" "$UP/observed"
+UNRES_ROWS=$(rows_line "$UP/observed/daemon-$WS.rows.json") || bad "cannot read the clone's GET /rows entry"
+echo "GET /rows, the clone: $UNRES_ROWS"
+case "$UNRES_ROWS" in
+"default=unresolved branch=- "*" why=yes") ;;
+*) bad "the clone's GET /rows entry is not unresolved with a reason" ;;
+esac
+echo "state-$WS.json:$UT default=unresolved branch=- migration=left why=yes" >"$UP/observed/observed.txt"
+chmod 600 "$UP/observed/observed.txt"
+judge unresolved-after "$UNRES" "$UP" "daemon-state-$WS.json,state-$WS.json"
+expect_pass unresolved-after "live check: PASS" "PASS verdict state-$WS.json:$UT unresolved" \
+	"PASS verdict daemon-state-$WS.json:$UD unresolved" "PASS clause daemon-state-$WS.json:$UD"
+
+# --- section read-only ----------------------------------------------------------------
+
+say "section read-only"
+RO="$ROOT/rehearsal-readonly"
+[ -e "$RO" ] && chmod -R u+w "$RO"
+rm -rf "$RO"
+mkdir -p "$RO" && cp -Rp "$MOVED/xdg/baude" "$RO/baude" || bad "cannot copy the migrated config"
+chmod -R a-w "$RO"
+ck readonly-after "$MOVED" after --config "$RO/baude" --before "$MP/before.json" \
+	--files "daemon-state-$WS.json,state-$WS.json" --observed "$MP/observed/observed.txt" \
+	--captures "$MP/observed" --private-log "$MP/readonly-private.log" --private "$MP" --rehearsal
+expect_pass readonly-after "live check: PASS"
+chmod -R u+w "$RO" && rm -rf "$RO"
+
+# --- section rejudge ------------------------------------------------------------------
+
+say "section rejudge"
+MFILES="daemon-state-$WS.json,state-$WS.json"
+judge rejudge-snapshot "$MOVED" "$MP" "$MFILES" --snapshot "$MP/after-snapshot"
+expect_pass rejudge-snapshot "live check: PASS" "PASS snapshot"
+sgit -C "$MOVED_CLONE" branch rehearsal-after-snapshot || bad "cannot create the branch"
+judge rejudge-pass "$MOVED" "$MP" "$MFILES" --rejudge "$MP/after-snapshot"
+sgit -C "$MOVED_CLONE" branch -D -q rehearsal-after-snapshot || bad "cannot delete the branch"
+expect_pass rejudge-pass "live check: PASS" "rejudge"
+flip_byte "$MP/after-snapshot/state/state-$WS.json.schema3.bak"
+judge rejudge-damaged "$MOVED" "$MP" "$MFILES" --rejudge "$MP/after-snapshot"
+expect_fail rejudge-damaged "backup-equals-tarball state-$WS.json"
+
+# --- section damage -------------------------------------------------------------------
+
+say "section damage"
+DC=""
+DP=""
+dcase() { # dcase <case>: fresh copies of the migrated config and the private records
+	DC="$ROOT/rehearsal-damage/$1/baude"
+	DP="$PRIVATE/damage-$1"
+	rm -rf "$ROOT/rehearsal-damage/$1" "$DP"
+	mkdir -p "$ROOT/rehearsal-damage/$1" && cp -Rp "$MOVED/xdg/baude" "$DC" || bad "cannot copy the config"
+	mkdir -m 700 -p "$DP" && cp -p "$MP/before.json" "$DP/" && cp -Rp "$MP/observed" "$DP/observed" ||
+		bad "cannot copy the private records"
+	rm -f "$DP/observed/observed.template.txt"
+}
+djudge() { # djudge <case> <files>
+	ck "damage-$1" "$MOVED" after --config "$DC" --before "$DP/before.json" --files "$2" \
+		--observed "$DP/observed/observed.txt" --captures "$DP/observed" \
+		--private-log "$DP/after-private.log" --private "$DP" --rehearsal
+}
+
+dcase backup-bytes
+flip_byte "$DC/state-$WS.json.schema3.bak"
+djudge backup-bytes "$MFILES"
+expect_fail damage-backup-bytes "backup-equals-tarball state-$WS.json"
+
+dcase backup-deleted
+rm -f "$DC/state-$WS.json.schema3.bak"
+djudge backup-deleted "$MFILES"
+expect_fail damage-backup-deleted "backup-present state-$WS.json"
+
+dcase temp
+: >"$DC/.state-$WS.json.schema4.tmp-rehearsal"
+djudge temp "$MFILES"
+expect_fail damage-temp "no-temp state-$WS.json"
+
+dcase stray-branch
+sgit -C "$MOVED_CLONE" branch rehearsal-stray || bad "cannot create the branch"
+djudge stray-branch "$MFILES"
+sgit -C "$MOVED_CLONE" branch -D -q rehearsal-stray || bad "cannot delete the branch"
+expect_fail damage-stray-branch git-unchanged
+
+dcase head
+MOVED_BRANCH=$(sgit -C "$MOVED_CLONE" symbolic-ref --short HEAD) || bad "the clone is detached"
+sgit -C "$MOVED_CLONE" switch -q -c rehearsal-head || bad "cannot switch"
+djudge head "$MFILES"
+sgit -C "$MOVED_CLONE" switch -q "$MOVED_BRANCH" && sgit -C "$MOVED_CLONE" branch -D -q rehearsal-head ||
+	bad "cannot restore the clone's branch"
+expect_fail damage-head "head-unchanged state-$WS.json:$MT"
+
+dcase files-short
+djudge files-short "state-$WS.json"
+expect_fail damage-files-short covered
+
+dcase files-extra
+djudge files-extra "$MFILES,state-other.json"
+expect_fail damage-files-extra covered
+
+dcase tarball
+TB=$("$PY" -I -B -c 'import json, sys
+with open(sys.argv[1], "rb") as handle:
+    print(json.loads(handle.read())["tarball"])' "$DP/before.json")
+[ -f "$TB" ] || bad "no tarball path in before.json"
+mkdir -p "$ROOT/rehearsal-damage/tarball/src" "$ROOT/rehearsal-damage/tarball/recorded"
+cp -Rp "$MOVED/v2-bytes" "$ROOT/rehearsal-damage/tarball/src/baude"
+flip_byte "$ROOT/rehearsal-damage/tarball/src/baude/state-$WS.json"
+NEWTB="$ROOT/rehearsal-damage/tarball/recorded/${TB##*/}"
+/usr/bin/tar -czf "$NEWTB" -C "$ROOT/rehearsal-damage/tarball/src" baude || bad "cannot rebuild the tarball"
+chmod 600 "$NEWTB"
+"$PY" -I -B -c 'import json, sys
+path, tarball = sys.argv[1], sys.argv[2]
+with open(path, "rb") as handle:
+    doc = json.loads(handle.read())
+doc["tarball"] = tarball
+with open(path, "w") as handle:
+    json.dump(doc, handle, indent=2, sort_keys=True)' "$DP/before.json" "$NEWTB" || bad "cannot point before.json at the rebuilt tarball"
+djudge tarball "$MFILES"
+expect_fail damage-tarball "tarball-equals-before state-$WS.json"
+
+dcase row-role
+"$PY" -I -B -c 'import json, sys
+path, key = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as handle:
+    doc = json.loads(handle.read())
+hits = [r for r in doc["state"]["checkouts"] if r.get("key") == key]
+assert len(hits) == 1
+hits[0]["role"] = "primary_default"
+with open(path, "w") as handle:
+    json.dump(doc, handle)' "$DC/state-$WS.json" "$MT" || bad "cannot edit the row role"
+djudge row-role "$MFILES"
+expect_fail damage-row-role "verdict state-$WS.json:$MT"
+
+dcase observed-line
+: >"$DP/observed/observed.txt"
+djudge observed-line "$MFILES"
+expect_fail damage-observed-line "observed state-$WS.json:$MT"
+
+dcase rows-deleted
+rm -f "$DP/observed/daemon-$WS.rows.json"
+djudge rows-deleted "$MFILES"
+expect_fail damage-rows-deleted "observed daemon-state-$WS.json:$MD"
+
+dcase notice-deleted
+rm -f "$DP/observed/notice-state-$WS.json.txt"
+djudge notice-deleted "$MFILES"
+expect_fail damage-notice-deleted "notice state-$WS.json"
+
+dcase log-line
+grep -v '^state migration: ' "$MP/observed/daemon-$WS.err" >"$DP/observed/daemon-$WS.err"
+djudge log-line "$MFILES"
+expect_fail damage-log-line "notice daemon-state-$WS.json"
+
+dcase notice-head
+sed 's/^.*; backup at /state upgraded to schema 4; no default rows moved; backup at /' \
+	"$MP/observed/notice-state-$WS.json.txt" >"$DP/observed/notice-state-$WS.json.txt"
+grep -q '^state upgraded to schema 4; no default rows moved; backup at ' "$DP/observed/notice-state-$WS.json.txt" ||
+	bad "the notice head was not rewritten"
+djudge notice-head "$MFILES"
+expect_fail damage-notice-head "notice state-$WS.json"
+
+# --- section unlaunched ---------------------------------------------------------------
+
+say "section unlaunched"
+new_pair rehearsal-unlaunched
+UL=$PAIR
+LT=$TUI_KEY
+LD=$DAEMON_KEY
+LP="$PRIVATE/unlaunched"
+prepare "$UL" "$LP" 1 "daemon-state-$WS.json:$LD exclude rehearsal-unlaunched" "state-$WS.json:$LT audit"
+expect_pass rehearsal-unlaunched-before "before: PASS" "launch: state-$WS.json" "capture:"
+launch_tui "$UL" "$LP/observed"
+# The same release-written clone shape as the moved pair, whose GET /rows
+# showed not_created on main for this repository.
+echo "state-$WS.json:$LT default=not_created branch=main migration=none why=no" >"$LP/observed/observed.txt"
+chmod 600 "$LP/observed/observed.txt"
+printf ' ' >>"$UL/xdg/baude/daemon-state-$WS.json"
+judge unlaunched-after "$UL" "$LP" "state-$WS.json"
+expect_fail unlaunched-after "unlaunched-unchanged daemon-state-$WS.json" "PASS covered" \
+	"PASS verdict state-$WS.json:$LT not-created"
+
+# --- section stale --------------------------------------------------------------------
+
+say "section stale"
+new_pair rehearsal-stale
+ST=$PAIR
+SP="$PRIVATE/stale"
+prepare "$ST" "$SP" 2 "daemon-state-$WS.json:$DAEMON_KEY audit" "state-$WS.json:$TUI_KEY audit"
+expect_pass rehearsal-stale-before "before: PASS"
+# A byte lands after `before` and before the launch.
+printf ' ' >>"$ST/xdg/baude/state-$WS.json"
+launch_tui "$ST" "$SP/observed"
+launch_daemon "$ST" "$SP/observed"
+STALE_ROWS=$(rows_line "$SP/observed/daemon-$WS.rows.json") || bad "cannot read the clone's GET /rows entry"
+echo "state-$WS.json:$TUI_KEY $STALE_ROWS" >"$SP/observed/observed.txt"
+chmod 600 "$SP/observed/observed.txt"
+judge stale-after "$ST" "$SP" "daemon-state-$WS.json,state-$WS.json"
+expect_fail stale-after "backup-equals-tarball state-$WS.json"
+
+# --- section dispositions -------------------------------------------------------------
+
+say "section dispositions"
+DQ="$ROOT/rehearsal-dispositions"
+rm -rf "$DQ"
+mkdir -p "$DQ/home" "$DQ/data" "$DQ/xdg" && cp -Rp "$MOVED/v2-bytes" "$DQ/xdg/baude" || bad "cannot build the copy"
+DQP="$PRIVATE/dispositions"
+mkdir -m 700 -p "$DQP"
+TBM=$(cat "$MP/tarball.txt")
+dq() { # dq <case> <expect> <dispositions lines...>
+	local name=$1 expect=$2
+	shift 2
+	printf '%s\n' "$@" >"$DQP/$name.txt"
+	ck "dispositions-$name" "$DQ" before --config "$DQ/xdg/baude" --audit "$MP/audit-baseline.json" \
+		--dispositions "$DQP/$name.txt" --tui-binary "$HEAD_DIR/bin/baude" \
+		--daemon-binary "$HEAD_DIR/bin/bauded" --workspaces $WS --out "$DQP/before-$name.json" \
+		--tarball "$TBM" --expect-audit "$expect" --private "$DQP" --rehearsal
+}
+dq missing-line 2 "state-$WS.json:$MT audit"
+expect_fail dispositions-missing-line "dispositions daemon-state-$WS.json:$MD"
+dq question 2 "daemon-state-$WS.json:$MD ?" "state-$WS.json:$MT audit"
+expect_fail dispositions-question "dispositions daemon-state-$WS.json:$MD"
+dq count 3 "daemon-state-$WS.json:$MD audit" "state-$WS.json:$MT audit"
+expect_fail dispositions-count "dispositions audit-count"
+"$PY" -I -B -c 'import json, sys
+path, key = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as handle:
+    doc = json.loads(handle.read())
+doc["state"]["checkouts"] = [r for r in doc["state"]["checkouts"] if r.get("key") != key]
+with open(path, "w") as handle:
+    json.dump(doc, handle)' "$DQ/xdg/baude/state-$WS.json" "$MT" || bad "cannot delete the audited row"
+dq row-gone 2 "daemon-state-$WS.json:$MD audit" "state-$WS.json:$MT audit"
+expect_fail dispositions-row-gone "missing state-$WS.json:$MT"
+
 echo "rehearsal: PASS"
