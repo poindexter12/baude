@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Phase 26 criterion 5: released baude refuses a state file the 3.0 migration
-# wrote.
+# wrote, and the README downgrade step gives 2.x back its saved session.
 #
 # usage: bash c5.sh build <tag> | head | pair <tag> | pair-v2 <tag> | pair-v3 <tag>
-#                  | refuse <tag>
+#                  | refuse <tag> | downgrade <tag>
 #
 # Root:  ${C5_ROOT:-${TMPDIR:-/tmp}/baude-c5}; refused inside this repository
 #        or under $HOME/.config. Pair: <root>/${C5_PAIR:-pair-<tag>}.
@@ -19,7 +19,7 @@
 # CLAUDE_CONFIG_DIR in scratch and BAUDE_WORKSPACE=c5, so BAUDE_DAEMON_URL and
 # BAUDE_AUTO_DAEMON are unset and no config file exists: nothing reads or
 # writes ~/.config/baude. Daemons bind a free 127.0.0.1 port; 8642 and 8643,
-# the owner's daemon ports, are refused. Each refuse run uses a
+# the owner's daemon ports, are refused. Each refuse and downgrade run uses a
 # fresh run directory, and no lock file is ever deleted to make a run work.
 #
 # Runtime markers: each binary invocation that claims a runtime gets its own
@@ -604,6 +604,163 @@ refuse() {
 	return 1
 }
 
+# --- downgrade ----------------------------------------------------------------
+
+DG_TUI_RC=""
+DG_D_RC=""
+DG_COUNT=""
+downgrade_run() { # downgrade_run <name> <bin dir> <clone> <setup fn> <tui mode args...>
+	local name=$1 bin=$2 clone=$3 setup=$4 R
+	shift 4
+	R=$(new_run "d-$name")
+	eval "RUN_$name=\$R"
+	mkdir -p "$R/neutral"
+	if git -C "$R/neutral" rev-parse --git-dir >/dev/null 2>&1; then die "$R/neutral is inside a Git repository"; fi
+	write_marker "$R" tui
+	write_marker "$R" daemon
+	set_env "$R" true
+	"$setup" "$R" || die "setup $setup failed"
+	echo "downgrade $name: run $R"
+
+	# @RUN@ in the driver arguments names this run's directory.
+	run_tui "$R" "$R/bin/agent-mark-tui" "$bin/baude" "$R/neutral" "$R/tui" quit "${@//@RUN@/$R}"
+	DG_TUI_RC=$TUI_RC
+	render "$R/tui" first_frame before_quit end
+	reap_marks "$R/marks/tui.log"
+
+	start_daemon "$R" "$R/bin/agent-mark-daemon" "$bin/bauded" "$R/neutral" "$R/daemon"
+	local ready=1
+	wait_sessions "$R/sessions.json" || ready=0
+	if [ "$name" = negative ]; then
+		sleep "$SETTLE"
+	else
+		wait_marker "$R/marks/daemon.log" "$clone" 30
+	fi
+	stop_daemon
+	DG_D_RC="$ready/$DRC"
+	reap_marks "$R/marks/daemon.log"
+	DG_COUNT=$(restored_count "$R/daemon.out")
+	echo "$DG_TUI_RC" >"$R/tui.rc"
+	echo "$DG_D_RC" >"$R/daemon.rc"
+	echo "$DG_COUNT" >"$R/restored"
+}
+
+PAIR_P=""
+setup_control() { cp "$PAIR_P/v2-bytes/state-$WS.json" "$PAIR_P/v2-bytes/daemon-state-$WS.json" "$1/xdg/baude/"; }
+setup_negative() { :; }
+setup_downgrade() {
+	local b="$1/xdg/baude"
+	cp "$PAIR_P/xdg/baude/state-$WS.json" "$PAIR_P/xdg/baude/daemon-state-$WS.json" \
+		"$PAIR_P/xdg/baude/state-$WS.json.schema3.bak" "$PAIR_P/xdg/baude/daemon-state-$WS.json.schema3.bak" "$b/" || return 1
+	# The copies start as the migration left them, raw schema 4.
+	echo "$(state_field "$b/state-$WS.json" - - schema)/$(state_field "$b/daemon-state-$WS.json" - - schema)" \
+		>"$1/schema-before-step"
+	# The README step, exactly: copy each backup over its state file.
+	cp "$b/state-$WS.json.schema3.bak" "$b/state-$WS.json" &&
+		cp "$b/daemon-state-$WS.json.schema3.bak" "$b/daemon-state-$WS.json"
+}
+
+downgrade() {
+	local tag=$1 bin CLONE
+	build_tag "$tag"
+	build_head
+	ensure_pair "$tag"
+	bin="$TAGDIR/target/release"
+	PAIR_P=$(pair_dir "$tag")
+	CLONE="$PAIR_P/$CLONE_NAME"
+	# D2 proves the row came from the restored file only because no launch path
+	# or other row can draw this name.
+	case "$CLONE" in */c5-saved-clone) ;; *) die "the downgrade looks for c5-saved-clone, not $CLONE" ;; esac
+	SETTLE=10
+
+	# Launched from a neutral folder, 2.x scopes its sidebar to that folder and
+	# hides other rows behind `· N more · f to show`; --show-all presses f, as a
+	# user would, so every run's screen shows every row it restored.
+	downgrade_run control "$bin" "$CLONE" setup_control --show-all \
+		--wait-first "$CLONE_NAME" --wait-marker "@RUN@/marks/tui.log" "$CLONE"
+	local C=$RUN_control latency
+	latency=$(mark "$C/tui.marks" marker_after)
+	SETTLE=$("$PY" -I -c 'import math, sys
+value = float(sys.argv[1]) if sys.argv[1] else 0.0
+print(max(10, math.ceil(2 * value)))' "$latency")
+	echo "control marker_after=${latency:-none}; negative control settle ${SETTLE} s"
+
+	downgrade_run negative "$bin" "$CLONE" setup_negative --show-all \
+		--no-marker "@RUN@/marks/tui.log" "$CLONE" --settle "$SETTLE"
+	local N=$RUN_negative
+	downgrade_run downgrade "$bin" "$CLONE" setup_downgrade --show-all \
+		--wait-first "$CLONE_NAME" --wait-marker "@RUN@/marks/tui.log" "$CLONE"
+	local G=$RUN_downgrade
+
+	check "D0 the downgrade run's state-$WS.json/daemon-state-$WS.json were raw schema $(cat "$G/schema-before-step") before the README step" \
+		test "$(cat "$G/schema-before-step")" = 4/4
+	local screens_g screens_c screens_n
+	screens_g=$(cat "$G"/tui.*.screen)
+	screens_c=$(cat "$C"/tui.*.screen)
+	screens_n=$(cat "$N"/tui.*.screen)
+	check "D1 no rendered downgrade screen contains 'persistence is blocked'" \
+		eval '! grep -qF "persistence is blocked" <<<"$screens_g"'
+	check "D2 the downgrade TUI drew $CLONE_NAME" grep -qF "$CLONE_NAME" "$G/tui.before_quit.screen"
+	check "D2 the control TUI drew $CLONE_NAME" grep -qF "$CLONE_NAME" "$C/tui.before_quit.screen"
+	check "D2 the negative control TUI drew no $CLONE_NAME" eval '! grep -qF "$CLONE_NAME" <<<"$screens_n"'
+	check "D3 downgrade daemon stderr has no 'persistence blocked'" eval "! grep -qF 'persistence blocked' '$G/daemon.err'"
+	local cc gc nc
+	cc=$(cat "$C/restored")
+	gc=$(cat "$G/restored")
+	nc=$(cat "$N/restored")
+	echo "restored sessions: control=${cc:-none} downgrade=${gc:-none} negative=${nc:-none}"
+	check "D4 the downgrade daemon restored $gc session(s), equal to the control's $cc and at least 1" \
+		test -n "$gc" -a "$gc" = "$cc" -a "${gc:-0}" -ge 1
+	check "D4 the downgrade GET /sessions lists the clone" sessions_list_cwd "$G/sessions.json" "$CLONE"
+	check "D4 the control GET /sessions lists the clone" sessions_list_cwd "$C/sessions.json" "$CLONE"
+	local r
+	for r in "$C" "$N" "$G"; do
+		check "D5 ${r##*/}: TUI drive exit $(cat "$r/tui.rc"), TUI exit $(mark "$r/tui.marks" exit_status), daemon ready/exit $(cat "$r/daemon.rc"), no timeout mark" \
+			test "$(cat "$r/tui.rc")/$(mark "$r/tui.marks" exit_status)/$(cat "$r/daemon.rc")/$(grep -c '^timeout_' "$r/tui.marks")" = "0/0/1/0/0"
+	done
+	local S="$G/xdg/baude/state-$WS.json" D="$G/xdg/baude/daemon-state-$WS.json"
+	local VS="$PAIR_P/v2-bytes/state-$WS.json" VD="$PAIR_P/v2-bytes/daemon-state-$WS.json"
+	local f
+	for f in schema key branch path; do
+		eval "gs_$f=\$(state_field \"\$S\" \"\$CLONE\" \"\$TUI_ROLE\" $f)"
+		eval "gd_$f=\$(state_field \"\$D\" \"\$CLONE\" \"\$DAEMON_ROLE\" $f)"
+		eval "vs_$f=\$(state_field \"\$VS\" \"\$CLONE\" \"\$TUI_ROLE\" $f)"
+		eval "vd_$f=\$(state_field \"\$VD\" \"\$CLONE\" \"\$DAEMON_ROLE\" $f)"
+	done
+	echo "tui_key=$gs_key (pair-v2 tui_key=$vs_key) daemon_key=$gd_key (pair-v2 daemon_key=$vd_key)"
+	check "D6 state-$WS.json is raw schema 3 after the run" test "$gs_schema" = 3
+	check "D6 daemon-state-$WS.json is raw schema 3 after the run" test "$gd_schema" = 3
+	check "D6 state-$WS.json keeps the $TUI_ROLE row: key $gs_key, branch $gs_branch, as the v2 bytes" \
+		test -n "$gs_key" -a "$gs_key/$gs_path/$gs_branch" = "$vs_key/$vs_path/refs/heads/$SWITCH_BRANCH" -a "$vs_branch" = "refs/heads/$SWITCH_BRANCH"
+	check "D6 daemon-state-$WS.json keeps the $DAEMON_ROLE row: key $gd_key, branch $gd_branch, as the v2 bytes" \
+		test -n "$gd_key" -a "$gd_key/$gd_path/$gd_branch" = "$vd_key/$vd_path/refs/heads/$SWITCH_BRANCH" -a "$vd_branch" = "refs/heads/$SWITCH_BRANCH"
+	check "D7 control marks/tui.log holds the clone's line, marker_after=$(mark "$C/tui.marks" marker_after)" \
+		eval "marker_has '$C/marks/tui.log' '$CLONE' && [ -n \"\$(mark '$C/tui.marks' marker_after)\" ] && ! grep -q '^timeout_marker' '$C/tui.marks'"
+	check "D7 downgrade marks/tui.log holds the clone's line, marker_after=$(mark "$G/tui.marks" marker_after)" \
+		eval "marker_has '$G/marks/tui.log' '$CLONE' && [ -n \"\$(mark '$G/tui.marks' marker_after)\" ] && ! grep -q '^timeout_marker' '$G/tui.marks'"
+	check "D7 negative control marks/tui.log holds no clone line, marker_absent=$(mark "$N/tui.marks" marker_absent)" \
+		eval "! marker_has '$N/marks/tui.log' '$CLONE' && [ \"\$(mark '$N/tui.marks' marker_absent)\" = true ]"
+
+	echo "--- observed, pair root shown as <pair>"
+	{
+		for r in "$C" "$N" "$G"; do
+			echo "${r##*/} tui marks: $(tr '\n' ' ' <"$r/tui.marks")"
+			echo "${r##*/} marks/tui.log cwds: $(cut -f3 "$r/marks/tui.log" 2>/dev/null | tr '\n' ' ')"
+			echo "${r##*/} marks/daemon.log cwds: $(cut -f3 "$r/marks/daemon.log" 2>/dev/null | tr '\n' ' ')"
+			echo "${r##*/} daemon stdout: $(head -n 1 "$r/daemon.out")"
+			echo "${r##*/} GET /sessions cwds: $("$PY" -I -c "$SESSIONS_PY" "$r/sessions.json" 2>/dev/null | tr '\n' ' ')"
+			echo "${r##*/} rows naming $CLONE_NAME: $(grep -cF "$CLONE_NAME" "$r/tui.before_quit.screen")"
+		done
+	} | sed "s#$PAIR_P#<pair>#g"
+
+	if [ "$FAILS" -eq 0 ]; then
+		echo "C5 downgrade $tag: PASS"
+		return 0
+	fi
+	echo "C5 downgrade $tag: FAIL, $FAILS observation(s) failed"
+	return 1
+}
+
 # --- main ---------------------------------------------------------------------
 
 cmd=${1:-}
@@ -635,7 +792,11 @@ refuse)
 	[ $# -eq 2 ] || die "usage: c5.sh refuse <tag>"
 	refuse "$2"
 	;;
+downgrade)
+	[ $# -eq 2 ] || die "usage: c5.sh downgrade <tag>"
+	downgrade "$2"
+	;;
 *)
-	die "usage: c5.sh build <tag> | head | pair <tag> | pair-v2 <tag> | pair-v3 <tag> | refuse <tag>"
+	die "usage: c5.sh build <tag> | head | pair <tag> | pair-v2 <tag> | pair-v3 <tag> | refuse <tag> | downgrade <tag>"
 	;;
 esac
