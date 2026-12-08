@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Phase 26 plan 26-07: rehearse check-live-migration.py end to end on scratch
+# pairs before the owner's one-way live run.
+#
+# usage: bash rehearse-live-check.sh
+#
+# Every pair is built by c5.sh pair-v2, which has released v2.9.0 write the
+# schema 3 files on a scratch clone, and every binary runs under `env -i` with
+# HOME, XDG_CONFIG_HOME and XDG_DATA_HOME inside the pair, so nothing reads or
+# writes ~/.config/baude and no live checkout is touched. The build under test
+# is `c5.sh head`. Daemon files are launched through live-daemon-capture.sh,
+# the same script the owner runs in plan 26-10.
+#
+# Every check-live-migration.py call passes --rehearsal and its own private
+# directory under <c5 root>/rehearsal-private. Each call's output is written
+# to <c5 root>/rehearsal-logs/<step>.log and echoed indented, so a refusal the
+# rehearsal expects never starts a line with `REHEARSAL FAIL`; only an
+# expectation that does not hold does, and it stops the script with exit 1.
+# The last line is `rehearsal: PASS`.
+set -u
+
+die() { echo "rehearse: $*" >&2; exit 2; }
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || die "cannot resolve the script directory"
+C5="$SCRIPT_DIR/c5.sh"
+CHECK="$SCRIPT_DIR/check-live-migration.py"
+CAPTURE="$SCRIPT_DIR/live-daemon-capture.sh"
+DRIVE="$SCRIPT_DIR/drive_tui.py"
+SCREEN="$SCRIPT_DIR/screen.py"
+for f in "$C5" "$CHECK" "$CAPTURE" "$DRIVE" "$SCREEN"; do [ -f "$f" ] || die "missing $f"; done
+PY=/usr/bin/python3
+WS=c5
+
+ROOT_IN=${C5_ROOT:-${TMPDIR:-/tmp}/baude-c5}
+case "$ROOT_IN" in /*) ;; *) die "C5_ROOT must be an absolute path" ;; esac
+mkdir -p "$ROOT_IN" || die "cannot create $ROOT_IN"
+ROOT=$(cd "$ROOT_IN" && pwd -P) || die "cannot resolve $ROOT_IN"
+case "$ROOT/" in "$HOME/.config"/*) die "root is under \$HOME/.config" ;; esac
+
+LOGS="$ROOT/rehearsal-logs"
+PRIVATE="$ROOT/rehearsal-private"
+rm -rf "$LOGS" "$PRIVATE"
+mkdir -p "$LOGS" || die "cannot create $LOGS"
+mkdir -m 700 -p "$PRIVATE" || die "cannot create $PRIVATE"
+
+# --- process hygiene ------------------------------------------------------------
+
+cleanup() {
+	local pid
+	for pid in $(pgrep -f -- "$ROOT/rehearsal-" 2>/dev/null); do
+		[ "$pid" = "$$" ] && continue
+		kill -TERM "$pid" 2>/dev/null && echo "cleanup: stopped leftover pid $pid"
+	done
+}
+trap cleanup EXIT
+
+bad() {
+	echo "REHEARSAL FAIL $*"
+	exit 1
+}
+
+say() { echo "rehearsal: $*"; }
+
+# --- environment and checker calls ------------------------------------------------
+
+# The pair's environment, the shell `before` runs in.
+penv() { # penv <pair> <command...>
+	local P=$1
+	shift
+	env -i PATH=/usr/bin:/bin HOME="$P/home" XDG_CONFIG_HOME="$P/xdg" XDG_DATA_HOME="$P/data" "$@"
+}
+
+# The launch environment: the pair's plus only what a launch adds.
+lenv() { # lenv <pair> <command...>
+	local P=$1
+	shift
+	env -i PATH=/usr/bin:/bin TERM=xterm-256color HOME="$P/home" XDG_CONFIG_HOME="$P/xdg" \
+		XDG_DATA_HOME="$P/data" CLAUDE_CONFIG_DIR="$P/home/.claude" BAUDE_WORKSPACE=$WS \
+		BAUDE_CLAUDE_CMD=true "$@"
+}
+
+CK_RC=0
+ck() { # ck <step> <pair> <checker args...>: run the checker in the pair's environment
+	local step=$1 P=$2
+	shift 2
+	penv "$P" "$PY" -I -B "$CHECK" "$@" >"$LOGS/$step.log" 2>&1
+	CK_RC=$?
+	echo "--- $step: exit $CK_RC"
+	sed 's/^/    /' "$LOGS/$step.log"
+}
+
+has() { grep -qxF -- "$2" "$LOGS/$1.log"; }
+
+expect_pass() { # expect_pass <step> <final line> [<line>...]
+	local step=$1 line
+	shift
+	[ "$CK_RC" -eq 0 ] || bad "$step exited $CK_RC, expected 0"
+	for line in "$@"; do has "$step" "REHEARSAL $line" || bad "$step lacks the line: $line"; done
+	say "$step passed as expected"
+}
+
+expect_fail() { # expect_fail <step> <check> [<line>...]: exit 1 and `FAIL <check>`
+	local step=$1 check=$2 line
+	shift 2
+	[ "$CK_RC" -eq 1 ] || bad "$step exited $CK_RC, expected 1"
+	has "$step" "REHEARSAL FAIL $check" || bad "$step did not fail $check"
+	for line in "$@"; do has "$step" "REHEARSAL $line" || bad "$step lacks the line: $line"; done
+	say "$step refused as expected: FAIL $check"
+}
+
+ids_of() { # ids_of <step>: the sorted candidate ids a baseline printed
+	sed -n 's/^REHEARSAL candidate \([^ ]*\) .*/\1/p' "$LOGS/$1.log" | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+c5() { # c5 <step> <args...>: c5.sh with its output logged
+	local step=$1
+	shift
+	bash "$C5" "$@" >"$LOGS/$step.log" 2>&1
+	local rc=$?
+	echo "--- c5 $step: exit $rc"
+	sed 's/^/    /' "$LOGS/$step.log"
+	return $rc
+}
+
+# --- pairs ------------------------------------------------------------------------
+
+TUI_KEY=""
+DAEMON_KEY=""
+PAIR=""
+CLONE=""
+new_pair() { # new_pair <name>: a fresh schema 3 pair written by v2.9.0
+	local name=$1
+	case "$name" in rehearsal-?*) ;; *) die "pair names start rehearsal-" ;; esac
+	PAIR="$ROOT/$name"
+	rm -rf "$PAIR"
+	C5_PAIR=$name c5 "pair-v2-$name" pair-v2 v2.9.0 || bad "c5.sh pair-v2 for $name failed"
+	TUI_KEY=$(sed -n 's/^tui_key=\([0-9]*\) .*/\1/p' "$LOGS/pair-v2-$name.log" | head -n 1)
+	DAEMON_KEY=$(sed -n 's/^daemon_key=\([0-9]*\) .*/\1/p' "$LOGS/pair-v2-$name.log" | head -n 1)
+	[ -n "$TUI_KEY" ] && [ -n "$DAEMON_KEY" ] || bad "pair-v2 printed no keys for $name"
+	CLONE="$PAIR/c5-saved-clone"
+	[ -d "$CLONE" ] || bad "no clone in $PAIR"
+	# No v2 daemon writes primary_default: admitted_checkout_role in
+	# bauded/src/manager.rs of v2.8.1 and v2.9.0 gives an admitted main
+	# checkout `main` (plan 26-06). Keep those release bytes, then give the
+	# daemon row the role the TUI row has, so the daemon store holds an audit
+	# id and the daemon launch route, GET /rows included, is exercised end to
+	# end. v2-bytes is updated with it, so every backup comparison holds.
+	mkdir -p "$PAIR/v2-release-bytes"
+	cp "$PAIR/xdg/baude/state-$WS.json" "$PAIR/xdg/baude/daemon-state-$WS.json" "$PAIR/v2-release-bytes/" ||
+		bad "cannot keep the release bytes"
+	"$PY" -I -B -c 'import json, sys
+path, key = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as handle:
+    doc = json.loads(handle.read())
+hits = [r for r in doc["state"]["checkouts"] if r.get("key") == key and r.get("role") == "main"]
+assert len(hits) == 1, "the daemon row is not a single main row"
+hits[0]["role"] = "primary_default"
+with open(path, "w") as handle:
+    json.dump(doc, handle)' "$PAIR/xdg/baude/daemon-state-$WS.json" "$DAEMON_KEY" || bad "cannot set the daemon row role"
+	cp "$PAIR/xdg/baude/daemon-state-$WS.json" "$PAIR/v2-bytes/" || bad "cannot update v2-bytes"
+	say "pair $name: tui_key=$TUI_KEY daemon_key=$DAEMON_KEY"
+}
+
+# launch_tui <pair> <obs dir>: the HEAD TUI from the clone, quit once the
+# migration notice is drawn; its notice line is saved as the owner copies it.
+launch_tui() {
+	local P=$1 obs=$2 rc off
+	(cd "$CLONE" && lenv "$P" "$PY" -I -B "$DRIVE" "$HEAD_DIR/bin/baude" "$CLONE" "$obs/tui" \
+		quit --wait-first 'backup at' --deadline 60) >"$LOGS/${P##*/}-tui.log" 2>&1
+	rc=$?
+	echo "--- tui ${P##*/}: drive_tui exit $rc, marks: $(tr '\n' ' ' <"$obs/tui.marks")"
+	[ $rc -eq 0 ] || bad "the HEAD TUI run failed for ${P##*/}"
+	off=$(sed -n 's/^before_quit=//p' "$obs/tui.marks" | head -n 1)
+	"$PY" -I -B "$SCREEN" "$obs/tui.raw" 50 300 "${off:-0}" >"$obs/tui.screen" || bad "screen replay failed"
+	grep -F 'backup at' "$obs/tui.screen" | head -n 1 | sed 's/^ *//; s/ *$//' >"$obs/notice-state-$WS.json.txt"
+	chmod 600 "$obs/notice-state-$WS.json.txt" "$obs"/tui.*
+	[ -s "$obs/notice-state-$WS.json.txt" ] || bad "no notice line on the HEAD TUI screen"
+}
+
+launch_daemon() { # launch_daemon <pair> <obs dir>
+	local P=$1 obs=$2 rc
+	(cd "$CLONE" && lenv "$P" bash "$CAPTURE" "$HEAD_DIR/bin/bauded" "$obs" "daemon-$WS") \
+		>"$LOGS/${P##*/}-capture.log" 2>&1
+	rc=$?
+	echo "--- capture ${P##*/}: exit $rc"
+	sed 's/^/    /' "$LOGS/${P##*/}-capture.log"
+	[ $rc -eq 0 ] && grep -qxF "capture: PASS daemon-$WS" "$LOGS/${P##*/}-capture.log" ||
+		bad "live-daemon-capture.sh failed for ${P##*/}"
+}
+
+# rows_line <rows.json>: the clone's GET /rows entry in observed.txt grammar,
+# without the id.
+ROWS_PY='import json, sys
+with open(sys.argv[1], "rb") as handle:
+    body = json.loads(handle.read())
+hits = [e for e in body.get("repositories", []) if e.get("display_name") == "c5-saved-clone"]
+assert len(hits) == 1, "no single c5-saved-clone entry"
+e = hits[0]
+d = e.get("default") or {}
+m = e.get("migration") or {}
+why = "yes" if (d.get("reason") or m.get("reason")) else "no"
+print("default=%s branch=%s migration=%s why=%s" % (
+    d.get("state") if e.get("default") else "none", d.get("branch") or "-",
+    m.get("state") if e.get("migration") else "none", why))'
+
+rows_line() { "$PY" -I -B -c "$ROWS_PY" "$1"; }
+
+# prepare <pair> <priv> <expect> <dispositions...>: baseline, dispositions,
+# archive and before for one pair, before in the pair's environment.
+prepare() {
+	local P=$1 priv=$2 expect=$3 name=${1##*/}
+	shift 3
+	mkdir -m 700 -p "$priv"
+	ck "$name-baseline" "$P" baseline --config "$P/xdg/baude" --private "$priv" \
+		--md "$LOGS/$name-baseline.md" --rehearsal
+	expect_pass "$name-baseline" "baseline: PASS"
+	printf '%s\n' "$@" >"$priv/dispositions.txt"
+	chmod 600 "$priv/dispositions.txt"
+	ck "$name-archive" "$P" archive --config "$P/xdg/baude" --dir "$P/backup" --create \
+		--private "$priv" --rehearsal
+	expect_pass "$name-archive" "archive: PASS"
+	ck "$name-before" "$P" before --config "$P/xdg/baude" --audit "$priv/audit-baseline.json" \
+		--dispositions "$priv/dispositions.txt" --tui-binary "$HEAD_DIR/bin/baude" \
+		--daemon-binary "$HEAD_DIR/bin/bauded" --workspaces $WS --out "$priv/before.json" \
+		--expect-audit "$expect" --private "$priv" --rehearsal
+}
+
+# judge <step> <pair> <priv> <files> [after args...]
+judge() {
+	local step=$1 P=$2 priv=$3 files=$4
+	shift 4
+	ck "$step" "$P" after --config "$P/xdg/baude" --before "$priv/before.json" --files "$files" \
+		--observed "$priv/observed/observed.txt" --captures "$priv/observed" \
+		--private-log "$priv/after-private.log" --private "$priv" --rehearsal "$@"
+}
+
+# --- builds ---------------------------------------------------------------------
+
+c5 build-v2.9.0 build v2.9.0 || bad "c5.sh build v2.9.0 failed"
+c5 head head || bad "c5.sh head failed"
+HEAD_DIR=$(tail -n 1 "$LOGS/head.log")
+[ -x "$HEAD_DIR/bin/baude" ] && [ -x "$HEAD_DIR/bin/bauded" ] || bad "no HEAD build at $HEAD_DIR"
+
+# --- section moved ----------------------------------------------------------------
+
+say "section moved"
+new_pair rehearsal-moved
+MOVED=$PAIR
+MOVED_CLONE=$CLONE
+MT=$TUI_KEY
+MD=$DAEMON_KEY
+MP="$PRIVATE/moved"
+
+# The release-written pair alone: its daemon file holds a main row, so only the
+# TUI file holds a candidate.
+mkdir -m 700 -p "$PRIVATE/moved-release"
+ck moved-baseline-release "$MOVED" baseline --config "$MOVED/v2-release-bytes" \
+	--private "$PRIVATE/moved-release" --md "$LOGS/moved-release.md" --rehearsal
+expect_pass moved-baseline-release "baseline: PASS"
+[ "$(ids_of moved-baseline-release)" = "state-$WS.json:$MT" ] ||
+	bad "the release-written pair lists $(ids_of moved-baseline-release), expected only the TUI id"
+
+prepare "$MOVED" "$MP" 2 "daemon-state-$WS.json:$MD audit" "state-$WS.json:$MT audit"
+[ "$(ids_of rehearsal-moved-baseline)" = "daemon-state-$WS.json:$MD state-$WS.json:$MT" ] ||
+	bad "baseline listed $(ids_of rehearsal-moved-baseline), expected both ids"
+expect_pass rehearsal-moved-before "before: PASS" "launch: daemon-state-$WS.json,state-$WS.json" \
+	"observe: state-$WS.json:$MT" "capture: daemon-state-$WS.json"
+
+launch_tui "$MOVED" "$MP/observed"
+launch_daemon "$MOVED" "$MP/observed"
+MOVED_ROWS=$(rows_line "$MP/observed/daemon-$WS.rows.json") || bad "cannot read the clone's GET /rows entry"
+echo "GET /rows, the clone: $MOVED_ROWS"
+[ "$MOVED_ROWS" = "default=not_created branch=main migration=none why=no" ] ||
+	bad "the clone's GET /rows entry is not not_created on main"
+# The TUI's i modal draws the same describe_default value for the same
+# repository and facts, so its observation line is the daemon's.
+echo "state-$WS.json:$MT $MOVED_ROWS" >"$MP/observed/observed.txt"
+chmod 600 "$MP/observed/observed.txt"
+
+judge moved-after "$MOVED" "$MP" "daemon-state-$WS.json,state-$WS.json"
+expect_pass moved-after "live check: PASS" "PASS verdict state-$WS.json:$MT not-created" \
+	"PASS verdict daemon-state-$WS.json:$MD not-created"
+
+# A rerun of baseline on the same schema 3 bytes reassigns nothing.
+mkdir -m 700 -p "$PRIVATE/moved-rerun"
+ck moved-baseline-rerun "$MOVED" baseline --config "$MOVED/v2-bytes" --private "$PRIVATE/moved-rerun" \
+	--md "$LOGS/moved-rerun.md" --rehearsal
+expect_pass moved-baseline-rerun "baseline: PASS"
+[ "$(ids_of moved-baseline-rerun)" = "$(ids_of rehearsal-moved-baseline)" ] ||
+	bad "the rerun listed $(ids_of moved-baseline-rerun), not $(ids_of rehearsal-moved-baseline)"
+say "the rerun lists the same ids: $(ids_of moved-baseline-rerun)"
+ck moved-baseline-again "$MOVED" baseline --config "$MOVED/v2-bytes" --private "$MP" \
+	--md "$LOGS/moved-again.md" --rehearsal
+expect_fail moved-baseline-again baseline-exists
+
+echo "rehearsal: PASS"
