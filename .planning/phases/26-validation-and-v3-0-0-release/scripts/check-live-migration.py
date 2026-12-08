@@ -500,7 +500,7 @@ def mode_destination(args):
     finish(report, "destination")
 
 
-def mode_archive(args):
+def archive_mode(args):
     report = Report()
     config = os.path.abspath(args.config)
     private = private_dir(args.private, config, args.rehearsal)
@@ -1434,7 +1434,7 @@ def main(argv):
         "baseline": mode_baseline,
         "preflight": mode_preflight,
         "destination": mode_destination,
-        "archive": mode_archive,
+        "archive": archive_mode,
         "before": mode_before,
         "after": mode_after,
         "verdict-self-test": verdict_self_test,
