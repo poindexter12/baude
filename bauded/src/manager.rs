@@ -991,14 +991,15 @@ pub struct Manager {
     /// `publish_default` and the failure memo, made due by
     /// `forget_default_row`; `rows()` reads it and nothing else.
     default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
-    /// The reason of every repository the migration left with no default
-    /// row, the case a gather failure produces, served as the `GET /rows`
-    /// `migration` note. A held or unresolved repository is not recorded
-    /// here: it already carries its reason in `default.reason`, as Phase 24
-    /// serves it, and a second copy would only repeat it. Filled only by
+    /// The reason of every repository the v3 state migration demoted or
+    /// left with no default row, with its kind, served as the `GET /rows`
+    /// `migration` note. A held or removed default the migration demoted is
+    /// recorded as demoted; a gather failure that left no default row is
+    /// recorded as left. An unresolved repository is not recorded: its
+    /// `default.reason` already says why. Filled only by
     /// `seed_migrated_defaults`; `publish_default` drops a repository's
-    /// entry, because a newly decided default supersedes what the
-    /// migration found.
+    /// entry only when the published default differs from the cached one,
+    /// so a recheck that republishes the same row keeps the note.
     migration_notes: HashMap<RepositoryKey, (baude_core::migration::MigrationNoteKind, String)>,
     /// Test-only: where the next poll passes park, and the gate they wait on.
     #[cfg(test)]
@@ -1093,22 +1094,23 @@ pub struct RepositoryRowView {
     pub checkouts: Vec<CheckoutRowView>,
     /// The repository's default row; see [`DefaultRowView`].
     pub default: Option<DefaultRowView>,
-    /// Why the v3 state migration left this repository with no default
-    /// row; see [`MigrationNoteView`]. A client draws `migration · left as
-    /// it was` and the reason under the repository heading. The key is
-    /// present only for a repository the migration left with no default
-    /// row, and gone once a default is published for it.
+    /// Why the v3 state migration demoted this repository's default or
+    /// left it with no default row; see [`MigrationNoteView`]. A client
+    /// draws `migration · demoted` or `migration · left as it was`, chosen
+    /// by `state`, and the reason under the repository heading. The key is
+    /// present only for such a repository, and gone once a published
+    /// default differs from the one the migration found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<MigrationNoteView>,
 }
 
 /// The `migration` object of a `GET /rows` repository entry.
 ///
-/// - `state`: always `left`.
+/// - `state`: `left` or `demoted`, from `MigrationNoteKind::state`.
 /// - `reason`: the public text the migration recorded, never Git's stderr.
 ///
-/// A held or unresolved repository carries no note: its `default` already
-/// carries the reason.
+/// An unresolved repository carries no note: its `default.reason` already
+/// says why.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct MigrationNoteView {
     pub state: &'static str,
@@ -6051,16 +6053,20 @@ impl Manager {
     /// was not written. Publishes no event.
     fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
         for migrated in &report.repositories {
-            if let baude_core::migration::RepositoryMigration::Left { row: None, reason } =
-                &migrated.outcome
-            {
-                self.migration_notes.insert(
-                    migrated.repository,
-                    (
-                        baude_core::migration::MigrationNoteKind::Left,
-                        reason.clone(),
-                    ),
-                );
+            // A demoted default always gets a note; a left one only when
+            // the migration left it with no default row, because an
+            // unresolved row already carries its reason.
+            if let Some((kind, reason)) = migrated.outcome.note() {
+                let noted = match kind {
+                    baude_core::migration::MigrationNoteKind::Demoted => true,
+                    baude_core::migration::MigrationNoteKind::Left => {
+                        migrated.outcome.row().is_none()
+                    }
+                };
+                if noted {
+                    self.migration_notes
+                        .insert(migrated.repository, (kind, reason.to_owned()));
+                }
             }
             self.default_rows.insert(
                 migrated.repository,
@@ -6096,8 +6102,17 @@ impl Manager {
         entry: DefaultCacheEntry,
         notices: &[DefaultNotice],
     ) {
+        // A migration note lasts until the published default differs from
+        // the cached one; an unchanged recheck republishes the same row and
+        // keeps it, as the TUI does.
+        let changed = self
+            .default_rows
+            .get(&repository)
+            .is_none_or(|previous| previous.row != entry.row);
+        if changed {
+            self.migration_notes.remove(&repository);
+        }
         self.default_rows.insert(repository, entry);
-        self.migration_notes.remove(&repository);
         let name = self.repository_display_name(repository);
         for notice in notices {
             self.publish(DaemonEvent::DefaultRowMoved(DefaultRowMovedEvent {
