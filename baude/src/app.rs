@@ -11595,9 +11595,22 @@ mod tests {
     #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
                   to a named local that outlives the test body"]
     fn admission_repo_cloned(name: &str) -> AdmissionRepo {
-        let pushed = admission_repo(name);
+        admission_repo_cloned_on(name, "main")
+    }
+
+    /// [`admission_repo_cloned`] with the pushed repository on `branch` and
+    /// the bare origin's HEAD pointed at it first, so the clone checks
+    /// `branch` out and records `origin/HEAD` as `origin/<branch>`.
+    #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
+                  to a named local that outlives the test body"]
+    fn admission_repo_cloned_on(name: &str, branch: &str) -> AdmissionRepo {
+        let pushed = admission_repo_on(name, branch);
         let root = pushed.root().to_path_buf();
         let origin = root.join("origin.git");
+        git(
+            &origin,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        );
         let clone = root.join("clone");
         let _ = std::fs::remove_dir_all(&clone);
         git(
@@ -15978,7 +15991,10 @@ mod tests {
         let fixture = admission_repo_cloned("online-feature");
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        // Criterion 1, R7: the feature branch is pushed, so the remote has a
+        // `feature` branch the resolution could wrongly adopt.
+        git(&clone, &["push", "-q", "-u", "origin", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -15986,6 +16002,29 @@ mod tests {
         let feature_row = row_at_path(&app, &clone).map(|row| row.role);
         let message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
+
+        // Criterion 1, R7, on the clone shape: the state file read back from
+        // disk and the recorded HEAD, as the matrix cell claims.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the clone as Main on feature; message: {message:?}"
+        );
+        assert!(
+            !saved_primary_branches(&saved, &common_dir_of(&clone))
+                .contains(&Some("refs/heads/feature".to_owned())),
+            "feature is never the default in the state file"
+        );
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/feature").is_some(),
+            "origin/feature exists"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "message: {message:?}"
+        );
 
         // Phase 24: the default on main is not created yet, and the feature
         // checkout is the main row, never the default.
@@ -16515,6 +16554,224 @@ mod tests {
             heads_without_origin_head(&heads),
             "only refs/remotes/origin/HEAD changed"
         );
+    }
+
+    /// Criterion 1, R3, on a real clone whose recorded HEAD is deleted: with
+    /// the remote unreachable, the add falls back to `origin/main`, records
+    /// it, and saves the default row on main. Git changes only by the
+    /// recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_main_on_a_clone_without_origin_head() {
+        let fixture = admission_repo_cloned("e2e-r3-clone");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        make_origin_unreachable(&fixture, &clone);
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/main")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD was written"
+        );
+    }
+
+    /// Criterion 1, R4, on a real clone of an origin whose only branch is
+    /// `master`, its recorded HEAD deleted and the remote unreachable: the
+    /// add falls back to `origin/master`, records it, and saves the default
+    /// row on master. Git changes only by the recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_master_on_a_clone() {
+        let fixture = admission_repo_cloned_on("e2e-r4-clone", "master");
+        let clone = fixture.path().to_path_buf();
+        assert_eq!(
+            baude_core::testing::head_ref(&clone).as_deref(),
+            Some("refs/heads/master"),
+            "the clone is on master"
+        );
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        make_origin_unreachable(&fixture, &clone);
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/master"),
+            "the master fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/master"),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/master".to_owned())],
+            "the state file holds one default row, on master"
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/master")),
+            "message: {:?}",
+            added.message
+        );
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/master").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/main").is_none(),
+            "origin/master exists and origin/main does not:\n{}",
+            added.heads
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD was written"
+        );
+    }
+
+    /// Criterion 1, R5, on a real clone: the only remote-tracking branch is
+    /// `trunk`, the recorded HEAD is deleted and the remote is unreachable,
+    /// so nothing resolves. The add is refused naming
+    /// `git remote set-head origin -a`, the repository is saved unavailable
+    /// with no default row, nothing is recorded, and no ref moves.
+    #[test]
+    fn e2e_online_add_refuses_a_clone_with_no_resolvable_default() {
+        let fixture = admission_repo_cloned("e2e-r5-clone");
+        let clone = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &clone);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let common_dir = common_dir_of(&clone);
+
+        let added = online_add_result(&fixture);
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.recorded, None, "nothing is recorded");
+        assert_eq!(added.primary, None, "no default in memory");
+        let saved = saved_state_at(&fixture.root().join("state"));
+        let saved_repository =
+            saved_repository_at(&saved, &common_dir).expect("the refused repository is saved");
+        assert!(
+            matches!(saved_repository.health, RepositoryHealth::Unavailable(_)),
+            "the state file holds the repository unavailable: {:?}",
+            saved_repository.health
+        );
+        assert_eq!(
+            added.saved_primaries,
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the refused repository"
+        );
+        assert!(
+            rev_parse(&clone, "refs/heads/trunk").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/trunk").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/main").is_none(),
+            "only trunk is there to adopt:\n{}",
+            added.heads
+        );
+        assert_eq!(added.heads, heads, "the refusal moved no ref");
+    }
+
+    /// An online add of `fixture`'s checkout while the bare origin's HEAD
+    /// names `moved`, a branch the checkout has never fetched, and nothing is
+    /// recorded: the add is refused naming `git fetch origin`, nothing is
+    /// recorded, no default row is saved and no ref moves.
+    fn assert_unfetched_remote_default_refused(fixture: &AdmissionRepo) {
+        let repo = fixture.path().to_path_buf();
+        move_origin_to_unfetched(fixture);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        assert_eq!(
+            rev_parse(&repo, "refs/remotes/origin/moved"),
+            None,
+            "origin/moved is not fetched"
+        );
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.primary, None,
+            "no default resolves; message: {:?}",
+            added.message
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.recorded, None, "nothing is recorded");
+        assert_eq!(
+            added.saved_primaries,
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(added.heads, heads, "the refusal moved no ref");
+    }
+
+    /// Criterion 1, R8a, on the `git init` shape: an unfetched remote default
+    /// with nothing recorded is refused naming `git fetch origin`.
+    #[test]
+    fn e2e_online_add_refuses_an_unfetched_remote_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r8a-init");
+        assert_unfetched_remote_default_refused(&fixture);
+    }
+
+    /// Criterion 1, R8a, on a real clone whose recorded HEAD is deleted.
+    #[test]
+    fn e2e_online_add_refuses_an_unfetched_remote_default_on_a_clone_without_origin_head() {
+        let fixture = admission_repo_cloned("e2e-r8a-clone");
+        git(fixture.path(), &["remote", "set-head", "origin", "-d"]);
+        assert_unfetched_remote_default_refused(&fixture);
     }
 
     /// The remote moves its default to a pushed `release` branch, and the
@@ -17099,7 +17356,7 @@ mod tests {
         let fixture = admission_repo_cloned("refresh-unfetched");
         let clone = fixture.path().to_path_buf();
         let origin = fixture.root().join("origin.git");
-        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let (mut app, state_root, key) = refresh_app(&fixture);
         git(&origin, &["branch", "moved", "main"]);
         git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
 
@@ -17108,6 +17365,23 @@ mod tests {
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&clone);
         kill_all_and_reap(&mut app);
+
+        // Criterion 1, R8b, on the clone shape: the state file read back from
+        // disk still holds the default row on main at the clone's path.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main; message: {message:?}"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the clone"
+        );
 
         assert!(
             message
@@ -25296,6 +25570,8 @@ mod tests {
         let mut state = saved_state_at(&state_root);
         baude_core::testing::drift_like_v2(&mut state);
         let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
 
         let mut app = app_at(root.join("outside"));
         app.restore();
@@ -25315,6 +25591,26 @@ mod tests {
         assert_eq!(
             row.observed_branch.as_deref(),
             Some("refs/heads/claude/deps-sweep-in-range")
+        );
+
+        // Criterion 1, M1, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "the saved row is Main");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the saved row is on the feature branch"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the restore changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "the restore moved no ref"
         );
     }
 
@@ -27754,7 +28050,9 @@ mod tests {
             &clone,
             &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
         );
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let (mut app, state_root) = online_add_app(&fixture);
         let runtime = app.admit_repository(&clone).expect("admission");
         let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
         let reused = row_at_path(&app, &wt_main).expect("the reused row");
@@ -27772,6 +28070,29 @@ mod tests {
         assert_eq!(main_row.role, CheckoutRole::Main);
         assert!(runtime.is_some());
         assert_eq!(main_runtime, runtime, "the admitted main path's row opens");
+
+        // Criterion 1, P2b, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_row(&state_root, reused.key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "saved wt-main");
+        assert!(!saved.managed_by_baude, "saved as the user's own worktree");
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+        let saved_main = saved_row(&state_root, main_row.key);
+        assert_eq!(saved_main.role, CheckoutRole::Main, "the saved main row");
+        assert_eq!(
+            saved_main.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "admission moved no ref"
+        );
     }
 
     /// Criterion 1, P2b, on the `git init` shape: the user's own worktree on
