@@ -1222,11 +1222,12 @@ pub struct App {
     default_check_cursor: usize,
     /// Transitions restore Phase A staged, published after its write.
     deferred_default_publications: Vec<DeferredDefault>,
-    /// Why the v3 migration left each repository as it was, from its
-    /// report, so `i` can show the reason on the repository's own row even
-    /// when no default line exists (MIGR-03, review L93@82942f6). Cleared
-    /// for a repository by its next published default.
-    migration_left: HashMap<RepositoryKey, String>,
+    /// Why the v3 migration demoted or left each repository, the kind the
+    /// core reported and its reason, so `i` can show them on the
+    /// repository's own row even when no default line exists (MIGR-03,
+    /// review L93@82942f6, D-IN01). Cleared for a repository when a
+    /// published default differs from the cached one.
+    migration_notes: HashMap<RepositoryKey, (baude_core::migration::MigrationNoteKind, String)>,
 }
 
 /// Outer (bordered) rects for the claude pane and optional shell pane.
@@ -1538,7 +1539,7 @@ impl App {
             default_rows: HashMap::new(),
             default_check_cursor: 0,
             deferred_default_publications: Vec::new(),
-            migration_left: HashMap::new(),
+            migration_notes: HashMap::new(),
         }
     }
 
@@ -5982,10 +5983,15 @@ impl App {
         }
     }
 
-    /// Why the v3 migration left `repository` as it was, until a default
-    /// is next published for it.
-    pub(crate) fn migration_left_reason(&self, repository: RepositoryKey) -> Option<&str> {
-        self.migration_left.get(&repository).map(String::as_str)
+    /// Whether the v3 migration demoted `repository` or left it as it was,
+    /// and why, until a published default differs from the cached one.
+    pub(crate) fn migration_note(
+        &self,
+        repository: RepositoryKey,
+    ) -> Option<(baude_core::migration::MigrationNoteKind, &str)> {
+        self.migration_notes
+            .get(&repository)
+            .map(|(kind, reason)| (*kind, reason.as_str()))
     }
 
     /// What the status row shows: the front notice, else the message.
@@ -10498,7 +10504,7 @@ impl App {
             self.dirty = true;
         }
         // A newly decided default supersedes what the migration found.
-        if self.migration_left.remove(&repository).is_some() {
+        if self.migration_notes.remove(&repository).is_some() {
             self.dirty = true;
         }
         self.default_rows.insert(repository, entry);
@@ -10536,8 +10542,13 @@ impl App {
         let checked_at_ms = now_unix_ms();
         for migrated in &report.repositories {
             if let Some((_, reason)) = migrated.outcome.note() {
-                self.migration_left
-                    .insert(migrated.repository, reason.to_owned());
+                self.migration_notes.insert(
+                    migrated.repository,
+                    (
+                        baude_core::migration::MigrationNoteKind::Left,
+                        reason.to_owned(),
+                    ),
+                );
             }
             self.default_rows.insert(
                 migrated.repository,
@@ -10932,6 +10943,7 @@ mod tests {
         canonical_lifecycle_contract_vectors, canonical_lifecycle_trace, normalize_lifecycle_trace,
         LifecycleOutcome, RepositoryReservations,
     };
+    use baude_core::migration::MigrationNoteKind;
     use baude_core::persist;
     use baude_core::repository::{
         CheckoutHealth, CheckoutKey, CheckoutLifecycle, CheckoutRole, PersistedPath,
@@ -25179,7 +25191,12 @@ mod tests {
             .default_description(three.held)
             .and_then(|description| description.reason)
             .unwrap_or_default();
-        let missing_reason = app.migration_left_reason(three.missing).map(str::to_owned);
+        let note = |app: &App, repository| {
+            app.migration_note(repository)
+                .map(|(kind, reason)| (kind, reason.to_owned()))
+        };
+        let missing_note = note(&app, three.missing);
+        let held_note = note(&app, three.held);
 
         // The user puts the folder back; the next decided default for that
         // repository supersedes what the migration found.
@@ -25189,7 +25206,7 @@ mod tests {
             tick_now(&mut app);
         }
         let published = app.default_row(three.missing).cloned();
-        let cleared = app.migration_left_reason(three.missing).map(str::to_owned);
+        let cleared = note(&app, three.missing);
         kill_all_and_reap(&mut app);
 
         let frame = |lines: &[String]| lines.join("\n");
@@ -25208,13 +25225,24 @@ mod tests {
             frame(&missing)
         );
         assert_eq!(
-            missing_reason.as_deref(),
-            Some("cannot inspect the saved main worktree with Git")
+            missing_note,
+            Some((
+                MigrationNoteKind::Left,
+                "cannot inspect the saved main worktree with Git".to_owned()
+            ))
         );
         assert!(held_reason.contains("workspace other"), "{held_reason}");
+        let (held_kind, held_why) = held_note.expect("the held repository carries a note");
+        assert_eq!(held_kind, MigrationNoteKind::Demoted, "{held_why}");
+        assert!(
+            held_why.starts_with("the default branch main is held: "),
+            "{held_why}"
+        );
         assert_eq!(
             info_rows(&held, "migration"),
-            vec!["left as it was".to_owned()]
+            vec!["demoted".to_owned()],
+            "{}",
+            frame(&held)
         );
         assert!(
             info_rows(&held, "default")
@@ -25245,6 +25273,96 @@ mod tests {
         );
         assert!(published.is_some(), "a default was published");
         assert_eq!(cleared, None, "the published default clears the reason");
+    }
+
+    /// Review 26-02 MEDIUM, note lifetime: a recheck that publishes the same
+    /// held default keeps `migration · demoted`; once the other workspace
+    /// frees the branch, the changed default clears it.
+    #[test]
+    fn migration_shapes_a_demoted_note_survives_an_unchanged_recheck() {
+        let three = three_repositories("migration-shapes-note-lifetime");
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(120, 40);
+        drive_restore(&mut lp, &mut app);
+        let checked_at = |app: &App| {
+            app.default_rows
+                .get(&three.held)
+                .map(|entry| entry.checked_at_ms)
+                .expect("the held repository has a cache entry")
+        };
+        let row_before = app.default_row(three.held).cloned();
+        let before = checked_at(&app);
+
+        // The 30-second recheck comes due with nothing changed.
+        app.forget_default_row(three.held);
+        let mut rechecked = false;
+        for _ in 0..20 {
+            tick_now(&mut app);
+            if checked_at(&app) > before {
+                rechecked = true;
+                break;
+            }
+        }
+        let after = checked_at(&app);
+        let row_after = app.default_row(three.held).cloned();
+        let kept = app
+            .migration_note(three.held)
+            .map(|(kind, reason)| (kind, reason.to_owned()));
+        let frame = info_frame(&mut app, three.held);
+
+        // The other workspace removes its worktree, freeing `main`.
+        let holder = managed_root().join("other/repository-1/primary-1");
+        git(
+            &three.held_repo,
+            &["worktree", "remove", "--force", holder.to_str().unwrap()],
+        );
+        app.forget_default_row(three.held);
+        let mut freed = false;
+        for _ in 0..20 {
+            tick_now(&mut app);
+            if !matches!(
+                app.default_row(three.held),
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ) {
+                freed = true;
+                break;
+            }
+        }
+        let freed_row = app.default_row(three.held).cloned();
+        let cleared = app
+            .migration_note(three.held)
+            .map(|(kind, reason)| (kind, reason.to_owned()));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            rechecked,
+            "the held default was never rechecked in 20 ticks: checked_at_ms stayed {before}"
+        );
+        assert!(
+            after > before,
+            "the recheck republished the held default: {after} > {before}"
+        );
+        assert!(
+            matches!(
+                row_before,
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ),
+            "{row_before:?}"
+        );
+        assert_eq!(row_after, row_before, "the recheck decided the same row");
+        let (kind, reason) = kept.expect("an unchanged recheck keeps the migration note");
+        assert_eq!(kind, MigrationNoteKind::Demoted, "{reason}");
+        assert_eq!(
+            info_rows(&frame, "migration"),
+            vec!["demoted".to_owned()],
+            "{}",
+            frame.join("\n")
+        );
+        assert!(freed, "the freed branch changed the default: {freed_row:?}");
+        assert_eq!(
+            cleared, None,
+            "the changed default clears the migration note"
+        );
     }
 
     /// D-SHARED: the TUI migrates only its own file; the daemon's schema 3
@@ -25382,7 +25500,8 @@ mod tests {
         let left: Vec<_> = memory
             .repositories
             .iter()
-            .filter_map(|repository| app.migration_left_reason(repository.key))
+            .filter_map(|repository| app.migration_note(repository.key))
+            .map(|(_, reason)| reason)
             .map(str::to_owned)
             .collect();
         let message = last_message(&app).map(str::to_owned).unwrap_or_default();

@@ -2263,7 +2263,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 // its own row whether or not a default line exists: a
                 // repository whose facts could not be gathered has none, and
                 // the one-row status bar cannot hold every reason (MIGR-03).
-                if let Some(reason) = app.migration_left_reason(repository.key) {
+                if let Some((_kind, reason)) = app.migration_note(repository.key) {
                     lines.push(row("migration", "left as it was".to_string()));
                     for (index, text) in wrap_text(reason, 56, 6).into_iter().enumerate() {
                         lines.push(row(if index == 0 { "why" } else { "" }, text));
