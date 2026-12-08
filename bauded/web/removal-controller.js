@@ -600,17 +600,21 @@
       + `${status !== "" ? `<div class="line2">${status}</div>` : ""}</div></div>`;
   }
 
-  // Why the v3 state migration left the repository with no default row, as a
-  // line of its own, or nothing. GET /rows carries `migration` only for such a
-  // repository and drops it once a default is published, so a phone-only user
-  // reads the reason under the heading whether or not the checkout is active.
-  // The same markup shape as defaultLine, so the stylesheet needs no change.
+  // Why the v3 state migration demoted the repository's default or left it
+  // with no default row, as a line of its own, or nothing. GET /rows carries
+  // `migration` for such a repository until its published default changes, so
+  // a phone-only user reads the reason under the heading whether or not the
+  // checkout is active. The label is one of two constants chosen by `state`,
+  // never copied from it: `demoted` for a demoted note, `left as it was` for
+  // any other. The same markup shape as defaultLine, so the stylesheet needs
+  // no change.
   function migrationLine(removal, repository) {
     const note = repository.migration;
     if (!isRecord(note) || !nonEmptyString(note.reason)) return "";
     const esc = removal.escapeHtml;
+    const label = note.state === "demoted" ? "demoted" : "left as it was";
     return `<div class="rowwrap pendingdefault migrationleft"><div class="rowline">`
-      + `<div class="line1"><span class="role">migration</span>left as it was</div>`
+      + `<div class="line1"><span class="role">migration</span>${label}</div>`
       + `<div class="line2">${esc(note.reason)}</div></div></div>`;
   }
 
