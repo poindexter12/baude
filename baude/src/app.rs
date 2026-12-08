@@ -13070,6 +13070,8 @@ mod tests {
         let held = smoke_dir.join("repository-1/primary-1");
         std::fs::create_dir_all(held.parent().unwrap()).unwrap();
         git(&repo, &["worktree", "add", held.to_str().unwrap(), "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
 
         let state_root = root.join("state");
         std::fs::create_dir_all(&state_root).unwrap();
@@ -13104,6 +13106,128 @@ mod tests {
             app.repository_state.checkouts
         );
         kill_all_and_reap(&mut app);
+
+        // Criterion 1, P4, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_state_at(&root.join("state"));
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::Main,
+                Some("refs/heads/feature/work".to_owned())
+            )),
+            "the state file holds the main checkout as Main on its branch"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the admission created and removed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the admission moved no ref"
+        );
+    }
+
+    /// Criterion 1, P4, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a default branch held by another
+    /// workspace's managed worktree is never this workspace's default. The
+    /// admission opens the main row and names the holder, the state file read
+    /// back from disk holds the main checkout as `Main` on its branch and no
+    /// `primary_default` row of the repository, and Git is unchanged by the
+    /// admission.
+    #[test]
+    fn e2e_default_held_by_another_workspace_on_an_init_repository() {
+        let fixture = admission_repo("e2e-held-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature/work"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+
+        let smoke_dir = managed_root().join("smoke");
+        let held = smoke_dir.join("repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let (mut app, state_root) = online_add_app(&fixture);
+        let runtime = app
+            .admit_repository(&repo)
+            .expect("admission opens the main row")
+            .expect("a runtime");
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let main_row = row_at_path(&app, &repo).expect("the main row");
+        let opened = app.runtime_checkouts.get(&main_row.key).copied();
+        let common_dir = common_dir_of(&repo);
+        let repository = repository_key_of(&app, &common_dir).expect("repository");
+        let default = app.default_row(repository).cloned();
+        let rows = app.repository_state.checkouts.clone();
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(
+                default,
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ),
+            "the default is held by another workspace: {default:?}; message: {message}"
+        );
+        assert!(message.contains("workspace smoke"), "{message}");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/feature/work")
+        );
+        assert_eq!(opened, Some(runtime), "the main row is opened");
+        let smoke_canonical = smoke_dir.canonicalize().unwrap();
+        assert!(
+            rows.iter().all(|checkout| !checkout
+                .observed_path
+                .to_path_buf()
+                .starts_with(&smoke_canonical)),
+            "no row may point into another workspace: {rows:?}"
+        );
+
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::Main,
+                Some("refs/heads/feature/work".to_owned())
+            )),
+            "the state file holds the main checkout as Main on its branch"
+        );
+        assert!(
+            saved.checkouts.iter().all(|checkout| !checkout
+                .observed_path
+                .to_path_buf()
+                .starts_with(&smoke_canonical)),
+            "no saved row points into another workspace: {:?}",
+            saved.checkouts
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the admission created and removed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the admission moved no ref"
+        );
     }
 
     /// The admission sweep skips another workspace's managed worktrees, so a
