@@ -80,10 +80,12 @@ lenv() { # lenv <pair> <command...>
 }
 
 CK_RC=0
+CK_ENV=()
 ck() { # ck <step> <pair> <checker args...>: run the checker in the pair's environment
+	# plus any NAME=VALUE in CK_ENV
 	local step=$1 P=$2
 	shift 2
-	penv "$P" "$PY" -I -B "$CHECK" "$@" >"$LOGS/$step.log" 2>&1
+	penv "$P" ${CK_ENV[@]+"${CK_ENV[@]}"} "$PY" -I -B "$CHECK" "$@" >"$LOGS/$step.log" 2>&1
 	CK_RC=$?
 	echo "--- $step: exit $CK_RC"
 	sed 's/^/    /' "$LOGS/$step.log"
@@ -565,5 +567,138 @@ with open(path, "w") as handle:
     json.dump(doc, handle)' "$DQ/xdg/baude/state-$WS.json" "$MT" || bad "cannot delete the audited row"
 dq row-gone 2 "daemon-state-$WS.json:$MD audit" "state-$WS.json:$MT audit"
 expect_fail dispositions-row-gone "missing state-$WS.json:$MT"
+
+# --- section preflight ----------------------------------------------------------------
+
+say "section preflight"
+PF="$ROOT/rehearsal-preflight"
+rm -rf "$PF"
+mkdir -p "$PF/home" "$PF/data" "$PF/xdg/baude" "$PF/bin" || bad "cannot build the preflight scratch"
+printf 'scratch binary\n' >"$PF/bin/baude"
+PFSHA=$(shasum -a 256 "$PF/bin/baude" | cut -d' ' -f1)
+pf() { # pf <step> <args...>: preflight on the scratch config
+	local step=$1
+	shift
+	ck "$step" "$PF" preflight --config "$PF/xdg/baude" --workspaces $WS --binary "$PF/bin/baude" "$@"
+}
+pf preflight-clean --sha256 "$PFSHA" --rehearsal
+expect_pass preflight-clean "preflight: PASS" "PASS xdg" "PASS daemon-url-env" "PASS auto-daemon-env" \
+	"PASS config-daemon-url" "PASS config-auto-daemon" "PASS workspace-daemon-url $WS" "PASS binary"
+CK_ENV=(BAUDE_DAEMON_URL=http://secret-url-probe)
+pf preflight-daemon-url-env --sha256 "$PFSHA" --rehearsal
+CK_ENV=()
+expect_fail preflight-daemon-url-env daemon-url-env
+CK_ENV=(BAUDE_AUTO_DAEMON=1)
+pf preflight-auto-daemon-env --sha256 "$PFSHA" --rehearsal
+CK_ENV=()
+expect_fail preflight-auto-daemon-env auto-daemon-env
+printf '{"daemon_url": "http://secret-url-probe"}\n' >"$PF/xdg/baude/config.json"
+pf preflight-config-daemon-url --sha256 "$PFSHA" --rehearsal
+expect_fail preflight-config-daemon-url config-daemon-url
+printf '{"auto_daemon": true, "editor_cmd": "secret-url-probe-editor"}\n' >"$PF/xdg/baude/config.json"
+pf preflight-config-auto-daemon --sha256 "$PFSHA" --rehearsal
+expect_fail preflight-config-auto-daemon config-auto-daemon
+printf '{"workspaces": {"%s": {"daemon_url": "http://secret-url-probe-ws"}}}\n' "$WS" >"$PF/xdg/baude/config.json"
+pf preflight-workspace-daemon-url --sha256 "$PFSHA" --rehearsal
+expect_fail preflight-workspace-daemon-url "workspace-daemon-url $WS"
+rm -f "$PF/xdg/baude/config.json"
+pf preflight-binary --sha256 0000000000000000000000000000000000000000000000000000000000000000 --rehearsal
+expect_fail preflight-binary binary
+# Without --rehearsal, a scratch XDG_CONFIG_HOME is not the owner's.
+pf preflight-xdg --sha256 "$PFSHA"
+grep -qxF "FAIL xdg" "$LOGS/preflight-xdg.log" && [ "$CK_RC" -eq 1 ] || bad "preflight-xdg did not fail xdg"
+say "preflight-xdg refused as expected: FAIL xdg"
+# before repeats the preflight checks: on a schema 3 copy of the moved pair it
+# passes, and under BAUDE_DAEMON_URL it fails the same check.
+PB="$ROOT/rehearsal-preflight-before"
+rm -rf "$PB"
+mkdir -p "$PB/home" "$PB/data" "$PB/xdg" && cp -Rp "$MOVED/v2-bytes" "$PB/xdg/baude" || bad "cannot build the copy"
+PBP="$PRIVATE/preflight-before"
+mkdir -m 700 -p "$PBP"
+printf '%s\n' "daemon-state-$WS.json:$MD audit" "state-$WS.json:$MT audit" >"$PBP/dispositions.txt"
+pb() { # pb <step>
+	ck "$1" "$PB" before --config "$PB/xdg/baude" --audit "$MP/audit-baseline.json" \
+		--dispositions "$PBP/dispositions.txt" --tui-binary "$HEAD_DIR/bin/baude" \
+		--daemon-binary "$HEAD_DIR/bin/bauded" --workspaces $WS --out "$PBP/before-$1.json" \
+		--tarball "$TBM" --expect-audit 2 --private "$PBP" --rehearsal
+}
+pb before-clean-env
+expect_pass before-clean-env "before: PASS"
+CK_ENV=(BAUDE_DAEMON_URL=http://secret-url-probe)
+pb before-daemon-url-env
+CK_ENV=()
+expect_fail before-daemon-url-env daemon-url-env
+if grep -l 'secret-url-probe' "$LOGS"/preflight-*.log "$LOGS"/before-*.log; then
+	bad "a planted environment or config value was printed"
+fi
+say "no preflight or before output holds a planted value"
+
+# --- section destination --------------------------------------------------------------
+
+say "section destination"
+DS="$ROOT/rehearsal-destination"
+rm -rf "$DS"
+mkdir -p "$DS/home" "$DS/data" "$DS/xdg" "$DS/denied" || bad "cannot build the destination scratch"
+ck destination-fresh "$DS" destination --dir "$DS/fresh" --create --rehearsal
+expect_pass destination-fresh "destination: PASS"
+[ "$(stat -f '%Lp' "$DS/fresh")" = 700 ] || bad "the created directory is not mode 0700"
+say "destination-fresh created mode $(stat -f '%Lp' "$DS/fresh")"
+ck destination-denied "$DS" destination --dir "$DS/denied/inner" --create --deny-extra "$DS/denied" --rehearsal
+expect_fail destination-denied destination-denied
+[ ! -e "$DS/denied/inner" ] || bad "destination-denied created its target"
+ln -s "$DS/denied" "$DS/link"
+ck destination-link "$DS" destination --dir "$DS/link" --deny-extra "$DS/denied" --rehearsal
+expect_fail destination-link destination-denied
+ck destination-link-create "$DS" destination --dir "$DS/link/sub" --create --deny-extra "$DS/denied" --rehearsal
+expect_fail destination-link-create destination-denied
+[ ! -e "$DS/denied/sub" ] || bad "destination-link-create created its target"
+printf 'a regular file\n' >"$DS/file"
+DFSHA=$(shasum -a 256 "$DS/file" | cut -d' ' -f1)
+ck destination-file "$DS" destination --dir "$DS/file" --create --rehearsal
+expect_fail destination-file destination-not-dir
+[ -f "$DS/file" ] && [ "$(shasum -a 256 "$DS/file" | cut -d' ' -f1)" = "$DFSHA" ] || bad "destination-file changed the file"
+[ "$(ls -A "$DS/denied")" = "" ] || bad "a failing destination case created a file"
+say "no failing destination case created anything"
+
+# --- section archive ------------------------------------------------------------------
+
+say "section archive"
+AR="$ROOT/rehearsal-archive"
+rm -rf "$AR"
+mkdir -p "$AR/home" "$AR/data" "$AR/xdg" "$AR/denied" && cp -Rp "$MOVED/v2-bytes" "$AR/xdg/baude" ||
+	bad "cannot build the archive scratch"
+mkdir -m 700 "$AR/dest"
+ARP="$PRIVATE/archive"
+mkdir -m 700 -p "$ARP"
+ar() { # ar <step> <args...>
+	local step=$1
+	shift
+	ck "$step" "$AR" archive --private "$ARP" --rehearsal "$@"
+}
+printf 'planted target\n' >"$AR/target"
+TSHA=$(shasum -a 256 "$AR/target" | cut -d' ' -f1)
+ln -s "$AR/target" "$AR/dest/planted.tgz"
+ar archive-planted --config "$AR/xdg/baude" --dir "$AR/dest" --name planted.tgz
+expect_fail archive-planted archive-exists
+[ -L "$AR/dest/planted.tgz" ] && [ "$(readlink "$AR/dest/planted.tgz")" = "$AR/target" ] &&
+	[ "$(shasum -a 256 "$AR/target" | cut -d' ' -f1)" = "$TSHA" ] || bad "the planted link or its target changed"
+printf 'taken\n' >"$AR/dest/taken.tgz"
+KSHA=$(shasum -a 256 "$AR/dest/taken.tgz" | cut -d' ' -f1)
+ar archive-taken --config "$AR/xdg/baude" --dir "$AR/dest" --name taken.tgz
+expect_fail archive-taken archive-exists
+[ "$(shasum -a 256 "$AR/dest/taken.tgz" | cut -d' ' -f1)" = "$KSHA" ] || bad "taken.tgz changed"
+ar archive-tar --config "$AR/no-such-dir/baude" --dir "$AR/dest" --name broken.tgz
+expect_fail archive-tar archive-tar
+[ ! -e "$AR/dest/broken.tgz" ] && [ ! -L "$AR/dest/broken.tgz" ] || bad "archive-tar left a partial file"
+ar archive-denied --config "$AR/xdg/baude" --dir "$AR/denied/dest" --create --deny-extra "$AR/denied"
+expect_fail archive-denied destination-denied
+[ "$(ls -A "$AR/denied")" = "" ] || bad "archive-denied created something"
+[ ! -e "$ARP/tarball.txt" ] || bad "a failing archive wrote tarball.txt"
+ar archive-clean --config "$AR/xdg/baude" --dir "$AR/dest" --name clean.tgz
+expect_pass archive-clean "archive: PASS" "PASS archive-exclusive" "PASS archive-member state-$WS.json"
+[ "$(stat -f '%Lp' "$AR/dest/clean.tgz")" = 600 ] || bad "clean.tgz is not mode 0600"
+/usr/bin/tar -tzf "$AR/dest/clean.tgz" | grep -qxF "baude/state-$WS.json" || bad "clean.tgz lacks baude/state-$WS.json"
+[ "$(cat "$ARP/tarball.txt")" = "$(cd "$AR/dest" && pwd -P)/clean.tgz" ] || bad "tarball.txt does not hold the path"
+say "archive-clean: mode 600, lists baude/state-$WS.json, tarball.txt holds its path"
 
 echo "rehearsal: PASS"
