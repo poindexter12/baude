@@ -14,7 +14,17 @@ use crate::repository::{
     ValidationRow,
 };
 
-pub const SCHEMA_VERSION: u32 = 3;
+/// The schema baude 3.0 writes. Every v2.x loader refuses it before writing
+/// anything, because each accepts only versions 1 to
+/// [`LAST_V2_SCHEMA_VERSION`]. That refusal is how v2.8.1 "stops" on a
+/// migrated file: it refuses the load, names the file and the version,
+/// restores no session and refuses every save, and the process keeps running
+/// (MIGR-04, D-OLDBIN).
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The schema every v2.x release writes and the newest one a v2.x loader
+/// reads. A file at this version still has to run the default-row migration.
+pub const LAST_V2_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +139,10 @@ impl SchemaV1StateFile {
         state
             .validate_lifecycle_views()
             .map_err(|error| error.to_string())?;
-        Ok(StateFile::new(state))
+        Ok(StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state,
+        })
     }
 }
 
@@ -151,15 +164,173 @@ impl SchemaV2StateFile {
         state
             .validate_lifecycle_views()
             .map_err(|error| error.to_string())?;
-        Ok(StateFile::new(state))
+        Ok(StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state,
+        })
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// What the scanner's non-locking reader, [`load_named_at`], found. It never
+/// carries a [`Schema3Source`], so nothing read without the workspace lock
+/// can start a migration (review L35@fdd35d1).
+#[derive(Debug, Eq, PartialEq)]
+pub enum NamedLoad {
+    Missing,
+    /// A schema 3 file no v3 load has migrated yet. Read-only.
+    Unmigrated(StateFile),
+    Current(StateFile),
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub enum LoadOutcome {
     Missing,
-    Legacy(StateFile),
+    /// A schema 3 file, the format every v2.x release writes, read and
+    /// validated under the workspace lock. The caller runs
+    /// [`crate::migration::migrate_default_rows`] on it before anything can
+    /// save (D-WHERE).
+    NeedsDefaultMigration(Schema3Source),
     Current(StateFile),
+}
+
+/// A schema 3 state file as the locked loader read it: the parsed file, its
+/// exact bytes, the path they came from and the primary state path the
+/// migration writes.
+///
+/// Holding one proves the workspace lock is held: the fields are private,
+/// there is no `Clone`, no `Default` and no constructor outside this module,
+/// and the one constructor runs only in [`load_for_workspace_strict_at`]
+/// after `hold_state_lock` succeeded for the state path. That is why the
+/// scanner's non-locking reader returns a different, read-only type
+/// (review L35@fdd35d1).
+#[derive(Debug, Eq, PartialEq)]
+pub struct Schema3Source {
+    file: StateFile,
+    bytes: Vec<u8>,
+    source_path: PathBuf,
+    state_path: PathBuf,
+}
+
+impl Schema3Source {
+    /// Only [`load_for_workspace_strict_at`] calls this, with the lock held.
+    fn locked(file: StateFile, bytes: Vec<u8>, source_path: PathBuf, state_path: PathBuf) -> Self {
+        Self {
+            file,
+            bytes,
+            source_path,
+            state_path,
+        }
+    }
+
+    /// The parsed and validated schema 3 file.
+    pub fn file(&self) -> &StateFile {
+        &self.file
+    }
+
+    /// The exact bytes the loader read, which become the backup.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The file the bytes were read from: the primary state file, or the
+    /// legacy un-suffixed file when no primary file exists yet.
+    pub fn source_path(&self) -> &std::path::Path {
+        &self.source_path
+    }
+
+    /// The primary state file, the one the schema 4 write replaces.
+    pub fn state_path(&self) -> &std::path::Path {
+        &self.state_path
+    }
+
+    /// `<state file>.schema3.bak` beside the primary state file.
+    pub fn backup_path(&self) -> PathBuf {
+        backup_path_for(&self.state_path)
+    }
+}
+
+/// `<file name>.schema3.bak` beside `state_path` (D-BACKUP). The backup is
+/// always named after the primary state file, the one the schema 4 save
+/// replaces, even when the schema 3 source was the legacy un-suffixed file.
+pub fn backup_path_for(state_path: &std::path::Path) -> PathBuf {
+    let name = state_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("state"))
+        .to_string_lossy();
+    state_path.with_file_name(format!("{name}.schema3.bak"))
+}
+
+/// What [`write_schema3_backup`] found or made at the backup name.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BackupOutcome {
+    /// This call published a new backup.
+    Written(PathBuf),
+    /// A usable schema 3 backup was already there and was kept untouched.
+    Kept(PathBuf),
+}
+
+impl BackupOutcome {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Written(path) | Self::Kept(path) => path,
+        }
+    }
+
+    pub fn written(&self) -> bool {
+        matches!(self, Self::Written(_))
+    }
+}
+
+/// Why no usable schema 3 backup could be secured. `path` is always the
+/// backup path.
+#[derive(Debug)]
+pub struct BackupError {
+    pub path: PathBuf,
+    pub kind: BackupErrorKind,
+}
+
+#[derive(Debug)]
+pub enum BackupErrorKind {
+    /// Something other than a usable schema 3 file sits at the backup name.
+    Unusable(String),
+    /// The filesystem offers neither hard links nor an exclusive rename.
+    /// `copy_from` is the file the loader read, never a primary state file
+    /// that does not exist yet.
+    NoAtomicPublish {
+        copy_from: PathBuf,
+    },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        match &self.kind {
+            BackupErrorKind::Unusable(reason) => write!(
+                f,
+                "the schema 3 backup {path} is not usable: {reason}; move it aside, then restart"
+            ),
+            BackupErrorKind::NoAtomicPublish { copy_from } => write!(
+                f,
+                "cannot create the schema 3 backup {path} safely: this filesystem supports \
+                 neither hard links nor an exclusive rename; copy {} to {path} yourself, then \
+                 restart",
+                copy_from.display()
+            ),
+            BackupErrorKind::Io(error) => {
+                write!(f, "cannot write the schema 3 backup {path}: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            BackupErrorKind::Io(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -336,16 +507,19 @@ pub fn save_current_at_status(
     file: &str,
     state: &StateFile,
 ) -> std::result::Result<(), SaveError> {
-    atomic_save_current(root, file, state, None, None)
+    atomic_save_current(root, file, state, None, None, "")
 }
 
 pub fn load_current_at(root: &std::path::Path, file: &str) -> Result<StateFile> {
     match load_named_at(root, file)? {
-        LoadOutcome::Current(state) => Ok(state),
-        LoadOutcome::Missing => {
+        NamedLoad::Current(state) => Ok(state),
+        NamedLoad::Missing => {
             anyhow::bail!("state file {} is missing", root.join(file).display())
         }
-        LoadOutcome::Legacy(_) => unreachable!("named current loader never migrates legacy state"),
+        NamedLoad::Unmigrated(_) => anyhow::bail!(
+            "state file {} is at schema {LAST_V2_SCHEMA_VERSION} and has not been migrated",
+            root.join(file).display()
+        ),
     }
 }
 
@@ -405,13 +579,16 @@ pub fn load_for_workspace_strict_at(
                 path: source_path.clone(),
                 cause,
             })?;
-            save_current_at(root, &primary_file, &migrated).map_err(|error| {
-                LoadError::Persist {
-                    path: primary_path,
-                    cause: error.to_string(),
-                }
-            })?;
-            return Ok(LoadOutcome::Legacy(migrated));
+            return save_converted_schema3(root, &primary_file, primary_path, migrated);
+        }
+        if version == u64::from(LAST_V2_SCHEMA_VERSION) {
+            let file = parse_validated(value, &source_path)?;
+            return Ok(LoadOutcome::NeedsDefaultMigration(Schema3Source::locked(
+                file,
+                bytes,
+                source_path,
+                primary_path,
+            )));
         }
         if version != u64::from(SCHEMA_VERSION) {
             return Err(LoadError::UnsupportedVersion {
@@ -419,25 +596,9 @@ pub fn load_for_workspace_strict_at(
                 version,
             });
         }
-        let current: StateFile =
-            serde_json::from_value(value).map_err(|error| LoadError::Malformed {
-                path: source_path.clone(),
-                cause: error.to_string(),
-            })?;
-        current
-            .state
-            .validate()
-            .map_err(|error| LoadError::InvalidState {
-                path: source_path.clone(),
-                cause: error.to_string(),
-            })?;
-        current
-            .state
-            .validate_lifecycle_views()
-            .map_err(|error| LoadError::InvalidState {
-                path: source_path,
-                cause: error.to_string(),
-            })?;
+        let current = parse_validated(value, &source_path)?;
+        // The lock taken above is still held (review L122@2c4a1bd).
+        sweep_migration_leftovers(&primary_path);
         return Ok(LoadOutcome::Current(current));
     }
 
@@ -450,12 +611,64 @@ pub fn load_for_workspace_strict_at(
             path: source_path,
             cause: error.to_string(),
         })?;
-    let migrated = StateFile::new(migrated_state);
-    save_current_at(root, &primary_file, &migrated).map_err(|error| LoadError::Persist {
-        path: primary_path,
+    let migrated = StateFile {
+        schema_version: LAST_V2_SCHEMA_VERSION,
+        state: migrated_state,
+    };
+    save_converted_schema3(root, &primary_file, primary_path, migrated)
+}
+
+/// Parse `value` strictly as a [`StateFile`] and run the checks every loaded
+/// file gets: `validate()` and `validate_lifecycle_views()`.
+fn parse_validated(
+    value: serde_json::Value,
+    path: &std::path::Path,
+) -> std::result::Result<StateFile, LoadError> {
+    let file: StateFile = serde_json::from_value(value).map_err(|error| LoadError::Malformed {
+        path: path.to_path_buf(),
         cause: error.to_string(),
     })?;
-    Ok(LoadOutcome::Legacy(migrated))
+    file.state
+        .validate()
+        .map_err(|error| LoadError::InvalidState {
+            path: path.to_path_buf(),
+            cause: error.to_string(),
+        })?;
+    file.state
+        .validate_lifecycle_views()
+        .map_err(|error| LoadError::InvalidState {
+            path: path.to_path_buf(),
+            cause: error.to_string(),
+        })?;
+    Ok(file)
+}
+
+/// Save a v1, v2 or unversioned legacy file, already converted to `file` at
+/// [`LAST_V2_SCHEMA_VERSION`], to the primary path, re-read its bytes under
+/// the lock the caller holds, and hand it on as a schema 3 source. No load
+/// path stamps schema 4 without the default-row migration (RESEARCH
+/// Pitfall 2).
+fn save_converted_schema3(
+    root: &std::path::Path,
+    primary_file: &str,
+    primary_path: PathBuf,
+    file: StateFile,
+) -> std::result::Result<LoadOutcome, LoadError> {
+    debug_assert_eq!(file.schema_version, LAST_V2_SCHEMA_VERSION);
+    save_current_at(root, primary_file, &file).map_err(|error| LoadError::Persist {
+        path: primary_path.clone(),
+        cause: error.to_string(),
+    })?;
+    let bytes = read_state_source(&primary_path)?.ok_or_else(|| LoadError::Read {
+        path: primary_path.clone(),
+        source: std::io::Error::from(std::io::ErrorKind::NotFound),
+    })?;
+    Ok(LoadOutcome::NeedsDefaultMigration(Schema3Source::locked(
+        file,
+        bytes,
+        primary_path.clone(),
+        primary_path,
+    )))
 }
 
 fn read_state_source(path: &std::path::Path) -> std::result::Result<Option<Vec<u8>>, LoadError> {
@@ -477,7 +690,7 @@ pub fn save_current_at_test(
     failure: Option<AtomicFailure>,
     _first_temp: Option<PathBuf>,
 ) -> std::result::Result<(), SaveError> {
-    atomic_save_current(root, file, state, failure, _first_temp)
+    atomic_save_current(root, file, state, failure, _first_temp, "")
 }
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -622,12 +835,22 @@ fn hold_state_lock(destination: &std::path::Path) -> std::result::Result<(), Sta
     Ok(())
 }
 
+/// Validate, write a temp, sync it, rename it over `root/file`, then sync the
+/// directory.
+///
+/// Every temp this tries, the first candidate and every retry after
+/// `AlreadyExists`, is named `.{file}.{temp_infix}tmp-{pid}-{seq}`, so a
+/// writer's temps stay in its own namespace on every attempt (review
+/// L125@fdd35d1). Ordinary saves pass `""` and keep `.{file}.tmp-*`; the
+/// migration write passes `"schema4."`. `first_temp`, kept for
+/// `save_current_at_test`, replaces only the first candidate.
 fn atomic_save_current(
     root: &std::path::Path,
     file: &str,
     state: &StateFile,
     failure: Option<AtomicFailure>,
     first_temp: Option<PathBuf>,
+    temp_infix: &'static str,
 ) -> std::result::Result<(), SaveError> {
     let state = state.clone();
     if let Some(AtomicFailure::RefusedRow(row)) = failure {
@@ -645,17 +868,31 @@ fn atomic_save_current(
     hold_state_lock(&destination).map_err(SaveError::not_committed)?;
 
     let mut first_temp = first_temp;
+    #[cfg(any(test, feature = "test-support"))]
+    let mut collide = COLLIDE_FIRST_TEMP.with(std::cell::Cell::get);
     let (temporary, output) = loop {
         let candidate = first_temp.take().unwrap_or_else(|| {
             let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            root.join(format!(".{file}.tmp-{}-{sequence}", std::process::id()))
+            root.join(format!(
+                ".{file}.{temp_infix}tmp-{}-{sequence}",
+                std::process::id()
+            ))
         });
+        #[cfg(any(test, feature = "test-support"))]
+        if std::mem::take(&mut collide) {
+            // A collision no sweep can prevent: an entry at the first name.
+            let _ = std::fs::write(&candidate, b"");
+        }
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&candidate)
         {
-            Ok(output) => break (candidate, output),
+            Ok(output) => {
+                #[cfg(any(test, feature = "test-support"))]
+                record_created_temp(&candidate);
+                break (candidate, output);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(SaveError::not_committed(error)),
         }
@@ -675,11 +912,15 @@ fn atomic_save_current(
         }
         file.sync_all()?;
         drop(output.take());
+        #[cfg(any(test, feature = "test-support"))]
+        park_save_at(SavePark::AfterTempSync);
         if failure == Some(AtomicFailure::Rename) {
             anyhow::bail!("injected rename failure");
         }
         std::fs::rename(&temporary, &destination)?;
         replacement_committed = true;
+        #[cfg(any(test, feature = "test-support"))]
+        park_save_at(SavePark::AfterRename);
         if failure == Some(AtomicFailure::DirectorySync) {
             anyhow::bail!("injected directory sync failure");
         }
@@ -704,6 +945,686 @@ fn atomic_save_current(
         replacement_committed,
         source,
     })
+}
+
+/// Write the migration's staged schema 4 file to `state_path` through the
+/// atomic writer, with every temp attempt named `.{file}.schema4.tmp-*`, so
+/// a crash inside this write leaves only orphans the next migration can
+/// recognize as its own.
+///
+/// The caller's load holds the workspace lock for `state_path` for the life
+/// of the process, so the writer's own `hold_state_lock` returns at once.
+///
+/// Before the write it removes every `.{file}.schema4.tmp-*` entry: only
+/// this function creates such names, on every attempt, and only under the
+/// workspace lock the caller's load took, so each is a stale temp of an
+/// interrupted migration. Ordinary `.{file}.tmp-*` entries are left alone:
+/// they come from ordinary saves, the scanner already treats them as
+/// uncertainty, and nothing here can tell what they hold.
+///
+/// Once the writer has replaced the file, on `Ok` and on an error whose
+/// `replacement_committed()` is true, [`sweep_migration_leftovers`] runs, so
+/// a collision entry a retry stepped over is gone when the migration
+/// reports (review L122@2c4a1bd). The writer's result is returned unchanged.
+pub(crate) fn save_migrated(
+    state_path: &std::path::Path,
+    file: &StateFile,
+    failure: Option<AtomicFailure>,
+) -> std::result::Result<(), SaveError> {
+    let (root, name) = state_parts(state_path).map_err(SaveError::not_committed)?;
+    let prefixes = migration_prefixes(name);
+    sweep_prefixed(state_path, &[prefixes[0].as_str()]);
+    let result = atomic_save_current(root, name, file, failure, None, "schema4.");
+    let committed = match &result {
+        Ok(()) => true,
+        Err(error) => error.replacement_committed(),
+    };
+    if committed {
+        sweep_migration_leftovers(state_path);
+    }
+    result
+}
+
+/// The name prefixes of the migration's own temps beside state file `name`:
+/// the schema 4 write's, then the schema 3 backup's.
+fn migration_prefixes(name: &str) -> [String; 2] {
+    [
+        format!(".{name}.schema4.tmp-"),
+        format!(".{name}.schema3.bak.tmp-"),
+    ]
+}
+
+/// Remove every `.{file}.schema4.tmp-*` and `.{file}.schema3.bak.tmp-*`
+/// entry beside `state_path`, where `{file}` is its file name, and nothing
+/// else.
+///
+/// Runs only under the workspace lock, in two places: in [`save_migrated`]
+/// once the writer replaced the file, and in [`load_for_workspace_strict_at`]
+/// on the schema 4 arm. The second is the only cleanup a kill after the
+/// rename and before the first can get, because a schema 4 relaunch never
+/// migrates again. Only the migration creates these names, and only while
+/// the loader holds that lock, so every match is a leftover of this file's
+/// own migration. A removal that fails leaves the entry and fails nothing;
+/// the next locked load retries, and the scanner keeps the entry
+/// fail-closed meanwhile. [`load_named_at`] never sweeps.
+fn sweep_migration_leftovers(state_path: &std::path::Path) {
+    let Some(name) = state_path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefixes = migration_prefixes(name);
+    sweep_prefixed(state_path, &[prefixes[0].as_str(), prefixes[1].as_str()]);
+}
+
+/// The directory and the UTF-8 file name of a state path.
+fn state_parts(state_path: &std::path::Path) -> std::io::Result<(&std::path::Path, &str)> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a state file path", state_path.display()),
+        )
+    };
+    let root = state_path.parent().ok_or_else(invalid)?;
+    let name = state_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    Ok((root, name))
+}
+
+/// Where [`write_schema3_backup`] stops or misbehaves under test.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BackupFault {
+    /// Fail before the temp is created.
+    Write,
+    /// Return an error after the temp is synced and closed, before publication.
+    StopAfterTemp,
+    /// Write half the bytes to the temp, flush without syncing, and return an
+    /// error without removing it, as a kill mid-write would leave it.
+    TornTemp,
+    /// Return an error after the link, before the temp is removed and the
+    /// directory synced.
+    StopAfterLink,
+    /// Make the hard link fail with `ErrorKind::Unsupported`, so the real
+    /// exclusive rename runs.
+    LinkUnsupported,
+    /// Write a regular file with these bytes at the backup name right before
+    /// the hard link.
+    RaceBeforePublish(Vec<u8>),
+    /// `LinkUnsupported`, plus a regular file with these bytes written at the
+    /// backup name right before the exclusive rename.
+    RaceBeforeExclusiveRename(Vec<u8>),
+    /// `LinkUnsupported`, plus an exclusive rename that reports
+    /// `ErrorKind::Unsupported` without a syscall.
+    NoExclusiveRename,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BACKUP_FAULT: std::cell::RefCell<Option<BackupFault>> =
+        const { std::cell::RefCell::new(None) };
+    static BACKUP_DIRECTORY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the previous backup fault when dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the fault lasts only while the guard is alive"]
+pub struct BackupFaultGuard(Option<BackupFault>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for BackupFaultGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BACKUP_FAULT.with(|fault| *fault.borrow_mut() = previous);
+    }
+}
+
+/// Make every [`write_schema3_backup`] on this thread hit `fault` until the
+/// guard drops. Reachable from baude's and bauded's tests through the
+/// `test-support` feature (plans 25-04 and 25-05).
+#[cfg(any(test, feature = "test-support"))]
+pub fn fault_backups_for_test(fault: BackupFault) -> BackupFaultGuard {
+    BackupFaultGuard(BACKUP_FAULT.with(|slot| slot.borrow_mut().replace(fault)))
+}
+
+/// How many directory fsyncs [`write_schema3_backup`] performed on this
+/// thread, so the kept path's sync is observable.
+#[cfg(any(test, feature = "test-support"))]
+pub fn backup_directory_syncs_for_test() -> usize {
+    BACKUP_DIRECTORY_SYNCS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static COLLIDE_FIRST_TEMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CREATED_TEMPS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ends a forced temp-name collision when dropped, restoring the previous
+/// setting.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the collision lasts only while the guard is alive"]
+pub struct TempCollisionGuard(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TempCollisionGuard {
+    fn drop(&mut self) {
+        let previous = self.0;
+        COLLIDE_FIRST_TEMP.with(|collide| collide.set(previous));
+    }
+}
+
+/// Make `atomic_save_current` on this thread create an empty regular file
+/// at its first temp candidate right before opening it, after any sweep, so
+/// the `create_new` there reports `AlreadyExists` and the loop retries.
+#[cfg(any(test, feature = "test-support"))]
+pub fn collide_first_temp_for_test() -> TempCollisionGuard {
+    TempCollisionGuard(COLLIDE_FIRST_TEMP.with(|collide| collide.replace(true)))
+}
+
+/// Return and clear, in creation order, every temp `atomic_save_current`
+/// and [`write_schema3_backup`] created with `create_new` on this thread, so
+/// a test sees each attempt's name even after the rename or the cleanup
+/// removed it, and plans 25-04 and 25-05 can tell whether an ordinary save's
+/// temp was created before the backup's.
+#[cfg(any(test, feature = "test-support"))]
+pub fn created_temps_for_test() -> Vec<PathBuf> {
+    CREATED_TEMPS.with(|temps| std::mem::take(&mut *temps.borrow_mut()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_created_temp(path: &std::path::Path) {
+    CREATED_TEMPS.with(|temps| temps.borrow_mut().push(path.to_path_buf()));
+}
+
+/// Write `ready`, then sleep until the process is killed. Every test park,
+/// the migration's and the writers', signals its parent test this one way.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn park_until_killed(ready: &std::path::Path) -> ! {
+    std::fs::write(ready, std::process::id().to_string()).expect("write the park's ready file");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Where [`park_save_for_test`] parks `atomic_save_current`.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SavePark {
+    /// After the temp's `sync_all` and the close of its handle, before the
+    /// rename: a kill here leaves the synced temp as an orphan.
+    AfterTempSync,
+    /// After the rename, before the directory sync: a kill here leaves the
+    /// replaced file and no temp, and the caller's post-commit work never
+    /// runs.
+    AfterRename,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SAVE_PARK: std::cell::RefCell<Option<(SavePark, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends a save park when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the park lasts only while the guard is alive"]
+pub struct SaveParkGuard(Option<(SavePark, PathBuf)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for SaveParkGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        SAVE_PARK.with(|park| *park.borrow_mut() = previous);
+    }
+}
+
+/// Park here when this thread's save park names `point`.
+#[cfg(any(test, feature = "test-support"))]
+fn park_save_at(point: SavePark) {
+    if let Some((at, ready)) = SAVE_PARK.with(|park| park.borrow().clone()) {
+        if at == point {
+            park_until_killed(&ready);
+        }
+    }
+}
+
+/// Park every `atomic_save_current` on this thread at `point`: write
+/// `ready`, then sleep until the process is killed.
+///
+/// Only a kill exercises these windows. An injected [`AtomicFailure`]
+/// returns through the writer's own cleanup, which removes the temp, and a
+/// crash runs no cleanup at all; so the orphan a real kill leaves, and the
+/// committed file whose post-commit sweep never ran, exist only under a
+/// park and a SIGKILL from the parent test (review L132@82942f6).
+#[cfg(any(test, feature = "test-support"))]
+pub fn park_save_for_test(point: SavePark, ready: PathBuf) -> SaveParkGuard {
+    SaveParkGuard(SAVE_PARK.with(|park| park.replace(Some((point, ready)))))
+}
+
+/// Where [`park_backup_for_test`] parks [`write_schema3_backup`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupPark {
+    /// After the first half of the bytes is written and flushed to the
+    /// temp, before its `sync_all`: the window where writing the backup name
+    /// directly would have left a torn backup (review L33@fdd35d1).
+    MidTempWrite,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BACKUP_PARK: std::cell::RefCell<Option<(BackupPark, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends a backup park when dropped, restoring the previous one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the park lasts only while the guard is alive"]
+pub struct BackupParkGuard(Option<(BackupPark, PathBuf)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for BackupParkGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BACKUP_PARK.with(|park| *park.borrow_mut() = previous);
+    }
+}
+
+/// Park every [`write_schema3_backup`] on this thread at `point`: write
+/// `ready`, then sleep until the process is killed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn park_backup_for_test(point: BackupPark, ready: PathBuf) -> BackupParkGuard {
+    BackupParkGuard(BACKUP_PARK.with(|park| park.replace(Some((point, ready)))))
+}
+
+/// The one usable-backup rule: is the entry at `path` a schema 3 backup
+/// v2.8.1 could load?
+///
+/// `Ok(None)` when nothing is there. `Ok(Some(file))` only for a regular
+/// file, inspected without following symlinks, that parses strictly as a
+/// `StateFile` at [`LAST_V2_SCHEMA_VERSION`] and passes `validate()` and
+/// `validate_lifecycle_views()`, the checks v2.8.1's loader runs. A symlink,
+/// dangling or not, a directory, any other non-regular entry, or an
+/// unreadable, malformed, wrong-schema or invalid file is
+/// [`BackupErrorKind::Unusable`] with the reason.
+///
+/// It takes no lock and writes nothing, so the backup writer and the leak
+/// scanner (plan 25-03) share it and cannot disagree on what counts as a
+/// backup (review L31@82942f6, L80@82942f6).
+pub fn read_schema3_backup(
+    path: &std::path::Path,
+) -> std::result::Result<Option<StateFile>, BackupError> {
+    use std::io::Read as _;
+
+    let unusable = |reason: String| BackupError {
+        path: path.to_path_buf(),
+        kind: BackupErrorKind::Unusable(reason),
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unusable(format!("cannot inspect it: {error}"))),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        return Err(unusable(
+            "it is a symlink, which baude never follows for a backup".into(),
+        ));
+    }
+    if kind.is_dir() {
+        return Err(unusable("it is a directory".into()));
+    }
+    if !kind.is_file() {
+        return Err(unusable("it is not a regular file".into()));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A symlink swapped in after the check above fails here instead of
+    // being followed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .map_err(|error| unusable(format!("cannot read it: {error}")))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| unusable(format!("it is malformed: {error}")))?;
+    let Some(version) = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Err(unusable(
+            "it is malformed: it has no unsigned schema_version".into(),
+        ));
+    };
+    if version != u64::from(LAST_V2_SCHEMA_VERSION) {
+        return Err(unusable(format!(
+            "it is at schema version {version}, not {LAST_V2_SCHEMA_VERSION}"
+        )));
+    }
+    let file: StateFile = serde_json::from_value(value)
+        .map_err(|error| unusable(format!("it is malformed: {error}")))?;
+    file.state
+        .validate()
+        .map_err(|error| unusable(format!("it holds invalid state: {error}")))?;
+    file.state
+        .validate_lifecycle_views()
+        .map_err(|error| unusable(format!("it holds invalid state: {error}")))?;
+    Ok(Some(file))
+}
+
+/// Rename `from` to `to` only if nothing exists at `to`, in one atomic step.
+///
+/// - macOS: `renamex_np` with `RENAME_EXCL`.
+/// - Linux gnu: `renameat2` with `RENAME_NOREPLACE`.
+/// - Any other target: `ErrorKind::Unsupported`, without a syscall.
+///
+/// Both calls check for an existing entry of any kind, a symlink included,
+/// inside the kernel's rename, so no entry can appear between the check and
+/// the publication, and none is ever replaced or written through. A
+/// non-zero return is `std::io::Error::last_os_error()`: an existing target
+/// is `AlreadyExists` (`EEXIST`), and a filesystem or kernel without the
+/// flag is `Unsupported` or `InvalidInput` (`ENOTSUP`, `ENOSYS`, `EINVAL`).
+#[cfg(target_os = "macos")]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers come from CStrings that live across the call.
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// See the macOS variant.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers come from CStrings that live across the call.
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// See the macOS variant.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+fn rename_no_replace(_from: &std::path::Path, _to: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no exclusive rename on this target",
+    ))
+}
+
+/// fsync the directory holding `path`, so a link or rename in it is durable.
+fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            )
+        })?;
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Secure a usable schema 3 backup at `backup_path_for(state_path)` before
+/// the migration changes anything (D-BACKUP).
+///
+/// `source_path` is the file the bytes were read from. It only feeds the
+/// [`BackupErrorKind::NoAtomicPublish`] instruction, so a user whose schema
+/// 3 file is the legacy un-suffixed `state.json` is told to copy a file
+/// that exists (review L36@2c4a1bd).
+///
+/// In order, under the workspace lock the loader holds:
+///
+/// 1. Sweep every `.<state file>.schema3.bak.tmp-*` entry. Only this
+///    function makes such names, and only under that lock, so each is its
+///    own leftover; sweeping first keeps the Kept and refused paths clean
+///    too (review L124@fdd35d1).
+/// 2. Inspect with [`read_schema3_backup`]. A usable backup is `Kept`,
+///    after a directory fsync, because an earlier run may have stopped after
+///    its link and before its sync. Anything else unusable is refused,
+///    untouched.
+/// 3. Write a fresh `create_new` temp: `write_all`, `flush`, `sync_all`.
+/// 4. Publish with `hard_link`, which refuses an existing entry. Where the
+///    filesystem has no hard links, publish with [`rename_no_replace`].
+///    Where neither exists, remove the temp and refuse with
+///    `NoAtomicPublish` before the backup name exists.
+/// 5. An entry that appeared since the inspection makes either publication
+///    report `AlreadyExists`; it is never replaced and is judged by the same
+///    usable-backup rule (review L32@82942f6).
+///
+/// No code path opens the backup name for writing, and no rename that can
+/// replace an entry touches it: the name must only ever appear whole,
+/// because the never-overwrite rule would keep a torn backup forever.
+/// RESEARCH "Alternatives Considered" rejected writing the final name
+/// directly for exactly this reason, which supersedes the cycle 2
+/// `create_new` fallback (review L33@fdd35d1).
+pub fn write_schema3_backup(
+    state_path: &std::path::Path,
+    source_path: &std::path::Path,
+    bytes: &[u8],
+) -> std::result::Result<BackupOutcome, BackupError> {
+    let backup = backup_path_for(state_path);
+    let io = |error: std::io::Error| BackupError {
+        path: backup.clone(),
+        kind: BackupErrorKind::Io(error),
+    };
+    let synced_kept = || -> std::result::Result<BackupOutcome, BackupError> {
+        sync_backup_directory(&backup).map_err(io)?;
+        Ok(BackupOutcome::Kept(backup.clone()))
+    };
+    let temp_prefix = match state_path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => migration_prefixes(name)[1].clone(),
+        None => {
+            let name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!(".{name}.tmp-")
+        }
+    };
+    sweep_prefixed(&backup, &[temp_prefix.as_str()]);
+
+    if read_schema3_backup(&backup)?.is_some() {
+        return synced_kept();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    let fault = BACKUP_FAULT.with(|fault| fault.borrow().clone());
+    #[cfg(any(test, feature = "test-support"))]
+    if fault == Some(BackupFault::Write) {
+        return Err(io(std::io::Error::other("injected backup write failure")));
+    }
+
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = backup.with_file_name(format!("{temp_prefix}{}-{sequence}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        #[cfg(any(test, feature = "test-support"))]
+        record_created_temp(&temp);
+        #[cfg(any(test, feature = "test-support"))]
+        if fault == Some(BackupFault::TornTemp) {
+            output.write_all(&bytes[..bytes.len() / 2])?;
+            output.flush()?;
+            return Err(std::io::Error::other("injected kill mid temp write"));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((BackupPark::MidTempWrite, ready)) =
+            BACKUP_PARK.with(|park| park.borrow().clone())
+        {
+            output.write_all(&bytes[..bytes.len() / 2])?;
+            output.flush()?;
+            park_until_killed(&ready);
+        }
+        output.write_all(bytes)?;
+        output.flush()?;
+        output.sync_all()
+    })();
+    if let Err(error) = written {
+        #[cfg(any(test, feature = "test-support"))]
+        if fault == Some(BackupFault::TornTemp) {
+            // A kill leaves the torn temp behind; so does this fault.
+            return Err(io(error));
+        }
+        let _ = std::fs::remove_file(&temp);
+        return Err(io(error));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if fault == Some(BackupFault::StopAfterTemp) {
+        return Err(io(std::io::Error::other("injected stop after the temp")));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(BackupFault::RaceBeforePublish(racer)) = &fault {
+        std::fs::write(&backup, racer).map_err(io)?;
+    }
+    let linked = {
+        #[cfg(any(test, feature = "test-support"))]
+        let unsupported = matches!(
+            fault,
+            Some(
+                BackupFault::LinkUnsupported
+                    | BackupFault::RaceBeforeExclusiveRename(_)
+                    | BackupFault::NoExclusiveRename
+            )
+        );
+        #[cfg(not(any(test, feature = "test-support")))]
+        let unsupported = false;
+        if unsupported {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else {
+            std::fs::hard_link(&temp, &backup)
+        }
+    };
+    let published = match linked {
+        Ok(()) => {
+            #[cfg(any(test, feature = "test-support"))]
+            if fault == Some(BackupFault::StopAfterLink) {
+                return Err(io(std::io::Error::other("injected stop after the link")));
+            }
+            let _ = std::fs::remove_file(&temp);
+            Ok(())
+        }
+        // What a filesystem without hard links reports once the temp itself
+        // could be created.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(BackupFault::RaceBeforeExclusiveRename(racer)) = &fault {
+                std::fs::write(&backup, racer).map_err(io)?;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let renamed = if fault == Some(BackupFault::NoExclusiveRename) {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            } else {
+                rename_no_replace(&temp, &backup)
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let renamed = rename_no_replace(&temp, &backup);
+            match renamed {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(BackupError {
+                        path: backup.clone(),
+                        kind: BackupErrorKind::NoAtomicPublish {
+                            copy_from: source_path.to_path_buf(),
+                        },
+                    });
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    match published {
+        Ok(()) => {
+            sync_backup_directory(&backup).map_err(io)?;
+            Ok(BackupOutcome::Written(backup.clone()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            match read_schema3_backup(&backup)? {
+                Some(_) => synced_kept(),
+                None => Err(io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "an entry appeared at the backup name and vanished again",
+                ))),
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(io(error))
+        }
+    }
+}
+
+/// [`sync_parent`] for the backup, counted for
+/// [`backup_directory_syncs_for_test`].
+fn sync_backup_directory(backup: &std::path::Path) -> std::io::Result<()> {
+    sync_parent(backup)?;
+    #[cfg(any(test, feature = "test-support"))]
+    BACKUP_DIRECTORY_SYNCS.with(|count| count.set(count.get() + 1));
+    Ok(())
+}
+
+/// Remove every entry beside `beside` whose name starts with one of
+/// `prefixes`. A removal that fails leaves that entry for the next locked
+/// call; nothing here fails its caller.
+fn sweep_prefixed(beside: &std::path::Path, prefixes: &[&str]) {
+    let Some(dir) = beside.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Select and migrate exactly one workspace-owned source under an injected root.
@@ -1144,7 +2065,7 @@ pub fn save_for_workspace_status(
 
 /// Load session state from a specific file under the config dir. The TUI and
 /// the daemon keep separate files so they never clobber each other's sessions.
-pub fn load_named(file: &str) -> std::result::Result<LoadOutcome, LoadError> {
+pub fn load_named(file: &str) -> std::result::Result<NamedLoad, LoadError> {
     load_named_at(&config_base(), file)
 }
 
@@ -1160,13 +2081,19 @@ pub fn save_named(file: &str, state: &StateFile) -> Result<()> {
 /// [`load_for_workspace_strict_at`] calls `hold_state_lock`, which creates or
 /// opens a lock file and would violate the scan's no-write contract (D-16).
 /// Kept `pub(crate)`: an internal seam, not crate API.
+///
+/// A schema 3 file a v3 load has not migrated yet is
+/// [`NamedLoad::Unmigrated`], after the same strict parse and validations,
+/// and schema 4 is [`NamedLoad::Current`]; every other version is refused.
+/// It never returns a [`Schema3Source`], never sweeps a leftover and never
+/// writes anything.
 pub(crate) fn load_named_at(
     root: &std::path::Path,
     file: &str,
-) -> std::result::Result<LoadOutcome, LoadError> {
+) -> std::result::Result<NamedLoad, LoadError> {
     let path = root.join(file);
     let Some(bytes) = read_state_source(&path)? else {
-        return Ok(LoadOutcome::Missing);
+        return Ok(NamedLoad::Missing);
     };
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| LoadError::Malformed {
@@ -1183,29 +2110,13 @@ pub(crate) fn load_named_at(
         path: path.clone(),
         cause: "schema_version must be an unsigned integer".into(),
     })?;
+    if version == u64::from(LAST_V2_SCHEMA_VERSION) {
+        return Ok(NamedLoad::Unmigrated(parse_validated(value, &path)?));
+    }
     if version != u64::from(SCHEMA_VERSION) {
         return Err(LoadError::UnsupportedVersion { path, version });
     }
-    let current: StateFile =
-        serde_json::from_value(value).map_err(|error| LoadError::Malformed {
-            path: path.clone(),
-            cause: error.to_string(),
-        })?;
-    current
-        .state
-        .validate()
-        .map_err(|error| LoadError::InvalidState {
-            path: path.clone(),
-            cause: error.to_string(),
-        })?;
-    current
-        .state
-        .validate_lifecycle_views()
-        .map_err(|error| LoadError::InvalidState {
-            path,
-            cause: error.to_string(),
-        })?;
-    Ok(LoadOutcome::Current(current))
+    Ok(NamedLoad::Current(parse_validated(value, &path)?))
 }
 
 /// What happens to a session's Claude child (and its shell) when the row is
@@ -1556,10 +2467,19 @@ mod tests {
         std::fs::write(&fallback_path, &selected_bytes).unwrap();
 
         let outcome = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        let LoadOutcome::Legacy(migrated) = outcome else {
-            panic!("expected migrated legacy state");
+        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
+            panic!("expected converted legacy state awaiting the default-row migration");
         };
+        let migrated = source.file().clone();
         assert!(primary_path.exists());
+        assert_eq!(
+            crate::testing::raw_schema_version(&primary_path),
+            u64::from(LAST_V2_SCHEMA_VERSION),
+            "the conversion saves at schema 3, never at schema 4 without the migration"
+        );
+        assert_eq!(source.bytes(), std::fs::read(&primary_path).unwrap());
+        assert_eq!(source.source_path(), primary_path.as_path());
+        assert_eq!(source.state_path(), primary_path.as_path());
         assert_eq!(std::fs::read(&fallback_path).unwrap(), selected_bytes);
         assert_eq!(
             migrated.state.repositories.len(),
@@ -1597,13 +2517,16 @@ mod tests {
 
         let first_bytes = std::fs::read(&primary_path).unwrap();
         let second = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        assert_eq!(second, LoadOutcome::Current(migrated));
+        let LoadOutcome::NeedsDefaultMigration(second) = second else {
+            panic!("an unmigrated schema 3 file loads as NeedsDefaultMigration again");
+        };
+        assert_eq!(second.file(), &migrated);
         assert_eq!(std::fs::read(&primary_path).unwrap(), first_bytes);
 
         let dormant_bytes = serde_json::to_vec_pretty(&dormant).unwrap();
         std::fs::write(&fallback_path, &dormant_bytes).unwrap();
         let third = migrate_for_workspace_at(&root, base, &workspace, reconcile_legacy).unwrap();
-        assert!(matches!(third, LoadOutcome::Current(_)));
+        assert!(matches!(third, LoadOutcome::NeedsDefaultMigration(_)));
         assert_eq!(std::fs::read(&fallback_path).unwrap(), dormant_bytes);
     }
 
@@ -1944,7 +2867,8 @@ mod tests {
 
     #[test]
     fn lifecycle_schema_v1_migrates_protected_states_to_v3() {
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(LAST_V2_SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let root = isolated_root("lifecycle-schema-v2");
         let workspace = test_workspace("claude");
         let file = workspace.state_file("state");
@@ -1959,16 +2883,18 @@ mod tests {
             panic!("schema-v1 migration must not use flat legacy reconciliation")
         })
         .unwrap();
-        let LoadOutcome::Legacy(first) = first else {
-            panic!("schema-v1 input was not migrated")
+        let LoadOutcome::NeedsDefaultMigration(first) = first else {
+            panic!("schema-v1 input was not converted")
         };
+        assert_eq!(crate::testing::raw_schema_version(&root.join(&file)), 3);
+        let first = first.file().clone();
         assert!(first.state.checkouts.iter().all(|checkout| {
             checkout.lifecycle().is_protected() && !checkout.lifecycle().is_launchable()
         }));
         let first_bytes = std::fs::read(root.join(&file)).unwrap();
         let second =
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
-        assert!(matches!(second, LoadOutcome::Current(_)));
+        assert!(matches!(second, LoadOutcome::NeedsDefaultMigration(_)));
         assert_eq!(std::fs::read(root.join(&file)).unwrap(), first_bytes);
 
         let malformed = malformed_schema_v1_ownership_fixture();
@@ -1994,17 +2920,22 @@ mod tests {
             panic!("schema-v2 migration must not use flat legacy reconciliation")
         })
         .unwrap();
-        let LoadOutcome::Legacy(migrated) = outcome else {
-            panic!("schema-v2 input was not migrated")
+        let LoadOutcome::NeedsDefaultMigration(migrated) = outcome else {
+            panic!("schema-v2 input was not converted")
         };
+        let migrated = migrated.file().clone();
         assert_eq!(migrated.schema_version, 3);
+        assert_eq!(crate::testing::raw_schema_version(&root.join(&file)), 3);
         assert_eq!(migrated.state.next_standalone_key, 1);
         assert!(migrated.state.standalone_sessions.is_empty());
         assert_eq!(migrated.state.checkouts, legacy.state.checkouts);
 
         let second =
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
-        assert_eq!(second, LoadOutcome::Current(migrated));
+        let LoadOutcome::NeedsDefaultMigration(second) = second else {
+            panic!("the converted schema 3 file still needs the default-row migration");
+        };
+        assert_eq!(second.file(), &migrated);
 
         let mut malformed = serde_json::to_value(schema_v2_fixture()).unwrap();
         malformed["state"]["unexpected"] = serde_json::json!(true);
@@ -2029,6 +2960,634 @@ mod tests {
             load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()),
             Err(LoadError::InvalidState { .. })
         ));
+    }
+
+    // ---- schema 3 backup (plan 25-01 Task 2) ----
+
+    /// A state file as v2.x wrote it, at schema 3.
+    fn schema3_bytes(prefix: &str) -> Vec<u8> {
+        serde_json::to_vec_pretty(&StateFile {
+            schema_version: LAST_V2_SCHEMA_VERSION,
+            state: current_fixture(prefix).state,
+        })
+        .unwrap()
+    }
+
+    /// A root holding `state-claude.json` with schema 3 bytes, as the loader
+    /// left it, and the state path and bytes.
+    fn backup_case(label: &str) -> (crate::testing::FixtureRoot, PathBuf, Vec<u8>) {
+        let root = isolated_root(label);
+        let state = root.join("state-claude.json");
+        let bytes = schema3_bytes(label);
+        std::fs::write(&state, &bytes).unwrap();
+        (root, state, bytes)
+    }
+
+    fn dir_names(root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn backup_temps(root: &std::path::Path) -> Vec<String> {
+        dir_names(root)
+            .into_iter()
+            .filter(|name| name.starts_with(".state-claude.json.schema3.bak.tmp-"))
+            .collect()
+    }
+
+    fn absent(path: &std::path::Path) -> bool {
+        matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
+    #[test]
+    fn backup_writes_the_exact_bytes_and_leaves_no_temp() {
+        let (root, state, bytes) = backup_case("backup-writes");
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        let backup = backup_path_for(&state);
+        assert_eq!(outcome, BackupOutcome::Written(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(
+            dir_names(&root),
+            ["state-claude.json", "state-claude.json.schema3.bak"]
+        );
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+    }
+
+    /// D-KEEP: a downgrade and a week of v2 use leave a backup whose bytes
+    /// differ from the current file; it is kept and the directory synced.
+    #[test]
+    fn backup_keeps_a_usable_backup_even_when_its_bytes_differ() {
+        let (root, state, bytes) = backup_case("backup-keeps");
+        let backup = backup_path_for(&state);
+        let earlier = schema3_bytes("a-week-earlier");
+        assert_ne!(earlier, bytes);
+        std::fs::write(&backup, &earlier).unwrap();
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), earlier);
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    fn assert_unusable(error: BackupError, backup: &std::path::Path, needle: &str) {
+        let text = error.to_string();
+        assert!(
+            matches!(error.kind, BackupErrorKind::Unusable(_)),
+            "{error:?}"
+        );
+        assert_eq!(error.path, backup);
+        assert!(text.contains(&backup.display().to_string()), "{text}");
+        assert!(text.contains("move it aside"), "{text}");
+        assert!(text.contains(needle), "{text}");
+    }
+
+    #[test]
+    fn backup_refuses_an_unusable_entry_without_touching_it() {
+        // A directory, with a leftover backup temp that the sweep removes
+        // even on the refusal path.
+        {
+            let (root, state, bytes) = backup_case("backup-refuses-dir");
+            let backup = backup_path_for(&state);
+            std::fs::create_dir(&backup).unwrap();
+            let leftover = root.join(".state-claude.json.schema3.bak.tmp-9999-1");
+            std::fs::write(&leftover, b"torn").unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "directory");
+            assert!(backup.is_dir());
+            assert!(std::fs::read_dir(&backup).unwrap().next().is_none());
+            assert!(absent(&leftover), "the leftover temp is swept");
+            assert!(backup_temps(&root).is_empty());
+        }
+        #[cfg(unix)]
+        {
+            // A symlink to a valid schema 3 file elsewhere: refused, not followed.
+            let (root, state, bytes) = backup_case("backup-refuses-link");
+            let outside = isolated_root("backup-refuses-link-target");
+            let target = outside.join("state-claude.json");
+            let target_bytes = schema3_bytes("outside");
+            std::fs::write(&target, &target_bytes).unwrap();
+            let backup = backup_path_for(&state);
+            std::os::unix::fs::symlink(&target, &backup).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "symlink");
+            assert_eq!(std::fs::read_link(&backup).unwrap(), target);
+            assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+            assert!(backup_temps(&root).is_empty());
+
+            // A dangling symlink.
+            let (root, state, bytes) = backup_case("backup-refuses-dangling");
+            let backup = backup_path_for(&state);
+            let nowhere = root.join("nowhere");
+            std::os::unix::fs::symlink(&nowhere, &backup).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, "symlink");
+            assert_eq!(std::fs::read_link(&backup).unwrap(), nowhere);
+            assert!(backup_temps(&root).is_empty());
+        }
+        // Malformed, the wrong schema, and a schema 3 file that fails validate().
+        let mut invalid = current_fixture("invalid-backup");
+        invalid
+            .state
+            .checkouts
+            .push(invalid.state.checkouts[0].clone());
+        let cases: [(&str, Vec<u8>, &str); 3] = [
+            (
+                "backup-refuses-truncated",
+                b"{truncated".to_vec(),
+                "malformed",
+            ),
+            (
+                "backup-refuses-schema4",
+                serde_json::to_vec_pretty(&current_fixture("schema4-backup")).unwrap(),
+                "4",
+            ),
+            (
+                "backup-refuses-invalid",
+                serde_json::to_vec_pretty(&StateFile {
+                    schema_version: LAST_V2_SCHEMA_VERSION,
+                    state: invalid.state.clone(),
+                })
+                .unwrap(),
+                "invalid",
+            ),
+        ];
+        for (label, entry, needle) in cases {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            std::fs::write(&backup, &entry).unwrap();
+            let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+            assert_unusable(error, &backup, needle);
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn backup_reader_reports_absence_and_writes_nothing() {
+        let (root, state, bytes) = backup_case("backup-reader");
+        let backup = backup_path_for(&state);
+        let before = dir_names(&root);
+        assert!(read_schema3_backup(&backup).unwrap().is_none());
+        assert_eq!(dir_names(&root), before);
+        std::fs::write(&backup, &bytes).unwrap();
+        let before = dir_names(&root);
+        let read = read_schema3_backup(&backup).unwrap();
+        assert_eq!(
+            read,
+            Some(serde_json::from_slice::<StateFile>(&bytes).unwrap())
+        );
+        assert_eq!(dir_names(&root), before, "no lock, temp or other entry");
+    }
+
+    #[test]
+    fn backup_after_a_stop_after_temp_is_completed_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-stop-after-temp");
+        let backup = backup_path_for(&state);
+        {
+            let _fault = fault_backups_for_test(BackupFault::StopAfterTemp);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        assert_eq!(backup_temps(&root).len(), 1, "the synced temp is left");
+        assert!(absent(&backup), "the backup name has no entry");
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert!(outcome.written());
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    /// Review L33@fdd35d1: a kill mid temp write leaves only a hidden torn
+    /// temp, never a torn backup, and the next call finishes the job.
+    #[test]
+    fn backup_after_a_torn_temp_is_completed_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-torn-temp");
+        let backup = backup_path_for(&state);
+        {
+            let _fault = fault_backups_for_test(BackupFault::TornTemp);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        let temps = backup_temps(&root);
+        assert_eq!(temps.len(), 1);
+        assert_eq!(
+            std::fs::read(root.join(&temps[0])).unwrap(),
+            bytes[..bytes.len() / 2]
+        );
+        assert!(absent(&backup));
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert!(outcome.written());
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    /// Review L124@fdd35d1: the sweep runs before the inspection, so a rerun
+    /// after a kill between the link and the temp's removal is Kept, leaves
+    /// no temp and syncs the directory.
+    #[test]
+    fn backup_after_a_stop_after_link_is_kept_and_synced_on_rerun() {
+        let (root, state, bytes) = backup_case("backup-stop-after-link");
+        let backup = backup_path_for(&state);
+        let syncs = backup_directory_syncs_for_test();
+        {
+            let _fault = fault_backups_for_test(BackupFault::StopAfterLink);
+            assert!(write_schema3_backup(&state, &state, &bytes).is_err());
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(backup_temps(&root).len(), 1, "the temp is left");
+        assert_eq!(backup_directory_syncs_for_test(), syncs, "no sync yet");
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty(), "{:?}", dir_names(&root));
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+    }
+
+    /// Review L32@82942f6: an entry that appears between the inspection and
+    /// the link is never replaced and is judged by the usable-backup rule.
+    #[test]
+    fn backup_publish_never_replaces_an_entry_that_appears_after_inspection() {
+        let racer = schema3_bytes("racing-writer");
+        for (label, entry, kept) in [
+            ("backup-race-valid", racer.clone(), true),
+            ("backup-race-truncated", b"{truncated".to_vec(), false),
+        ] {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            let result = {
+                let _fault = fault_backups_for_test(BackupFault::RaceBeforePublish(entry.clone()));
+                write_schema3_backup(&state, &state, &bytes)
+            };
+            if kept {
+                assert_eq!(result.unwrap(), BackupOutcome::Kept(backup.clone()));
+            } else {
+                assert_unusable(result.unwrap_err(), &backup, "malformed");
+            }
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    /// Where hard links are unsupported, the real platform exclusive rename
+    /// publishes the synced temp and refuses an entry that raced in.
+    #[test]
+    fn backup_without_hard_links_publishes_by_exclusive_rename() {
+        let (root, state, bytes) = backup_case("backup-exclusive-rename");
+        let backup = backup_path_for(&state);
+        let syncs = backup_directory_syncs_for_test();
+        let outcome = {
+            let _fault = fault_backups_for_test(BackupFault::LinkUnsupported);
+            write_schema3_backup(&state, &state, &bytes).unwrap()
+        };
+        assert_eq!(outcome, BackupOutcome::Written(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert!(backup_temps(&root).is_empty());
+        assert_eq!(backup_directory_syncs_for_test(), syncs + 1);
+
+        let racer = schema3_bytes("racing-rename");
+        for (label, entry, kept) in [
+            ("backup-rename-race-valid", racer.clone(), true),
+            (
+                "backup-rename-race-truncated",
+                b"{truncated".to_vec(),
+                false,
+            ),
+        ] {
+            let (root, state, bytes) = backup_case(label);
+            let backup = backup_path_for(&state);
+            let result = {
+                let _fault =
+                    fault_backups_for_test(BackupFault::RaceBeforeExclusiveRename(entry.clone()));
+                write_schema3_backup(&state, &state, &bytes)
+            };
+            if kept {
+                assert_eq!(result.unwrap(), BackupOutcome::Kept(backup.clone()));
+            } else {
+                assert_unusable(result.unwrap_err(), &backup, "malformed");
+            }
+            assert_eq!(std::fs::read(&backup).unwrap(), entry, "{label}");
+            assert!(backup_temps(&root).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn backup_without_any_atomic_publish_refuses_before_the_name_exists() {
+        let (root, state, bytes) = backup_case("backup-no-atomic-publish");
+        let backup = backup_path_for(&state);
+        let _fault = fault_backups_for_test(BackupFault::NoExclusiveRename);
+        let error = write_schema3_backup(&state, &state, &bytes).unwrap_err();
+        let text = error.to_string();
+        match &error.kind {
+            BackupErrorKind::NoAtomicPublish { copy_from } => assert_eq!(copy_from, &state),
+            other => panic!("expected NoAtomicPublish, got {other:?}"),
+        }
+        assert!(
+            text.contains(&format!("copy {} to {}", state.display(), backup.display())),
+            "{text}"
+        );
+        assert!(absent(&backup), "the backup name never appears");
+        assert!(backup_temps(&root).is_empty());
+
+        // Following the instruction is enough: the copy is kept.
+        std::fs::copy(&state, &backup).unwrap();
+        let outcome = write_schema3_backup(&state, &state, &bytes).unwrap();
+        assert_eq!(outcome, BackupOutcome::Kept(backup.clone()));
+    }
+
+    #[test]
+    fn backup_write_failure_publishes_nothing() {
+        let (root, state, bytes) = backup_case("backup-write-failure");
+        let backup = backup_path_for(&state);
+        let error = {
+            let _fault = fault_backups_for_test(BackupFault::Write);
+            write_schema3_backup(&state, &state, &bytes).unwrap_err()
+        };
+        assert!(
+            error.to_string().contains(&backup.display().to_string()),
+            "{error}"
+        );
+        assert!(absent(&backup));
+        assert!(backup_temps(&root).is_empty());
+    }
+
+    // ---- loader, migration writer and leftovers (plan 25-01 Task 3) ----
+
+    fn claude_state(root: &std::path::Path) -> PathBuf {
+        root.join(test_workspace("claude").state_file("state"))
+    }
+
+    /// MIGR-04, D-OLDBIN: a newer schema is refused with exactly the message
+    /// v2.8.1 gives a schema 4 file, empty or populated, and nothing but the
+    /// lock is written.
+    #[test]
+    fn schema_newer_than_supported_is_refused_unchanged() {
+        const { assert!(SCHEMA_VERSION > LAST_V2_SCHEMA_VERSION) };
+        let newer = u64::from(SCHEMA_VERSION) + 1;
+        let empty = serde_json::json!({
+            "schema_version": newer,
+            "state": serde_json::to_value(RepositoryState::default()).unwrap(),
+        });
+        let mut populated = serde_json::to_value(current_fixture("newer")).unwrap();
+        populated["schema_version"] = serde_json::json!(newer);
+        for (label, value) in [
+            ("schema-newer-empty", empty),
+            ("schema-newer-populated", populated),
+        ] {
+            let root = isolated_root(label);
+            let path = claude_state(&root);
+            let bytes = serde_json::to_vec_pretty(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = load_for_workspace_strict_at(
+                &root,
+                "state",
+                &test_workspace("claude"),
+                reconcile_legacy,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, LoadError::UnsupportedVersion { path: p, version: 5 } if p == &path),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported state schema version 5 in {}", path.display())
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+            assert_eq!(
+                dir_names(&root),
+                [".state-claude.json.lock", "state-claude.json"],
+                "{label}: no backup and no temp"
+            );
+            release_state_lock_for_test(&path);
+        }
+    }
+
+    #[test]
+    fn schema_version_that_is_not_an_unsigned_integer_is_malformed() {
+        for (index, version) in [
+            serde_json::json!("4"),
+            serde_json::json!(-1),
+            serde_json::json!(4.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = isolated_root(&format!("schema-not-unsigned-{index}"));
+            let path = claude_state(&root);
+            let mut value = serde_json::to_value(current_fixture("not-unsigned")).unwrap();
+            value["schema_version"] = version.clone();
+            let bytes = serde_json::to_vec_pretty(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let result = load_for_workspace_strict_at(
+                &root,
+                "state",
+                &test_workspace("claude"),
+                reconcile_legacy,
+            );
+            assert!(
+                matches!(&result, Err(LoadError::Malformed { path: p, .. }) if p == &path),
+                "{version}: {result:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{version}");
+            release_state_lock_for_test(&path);
+        }
+    }
+
+    /// RESEARCH Pitfall 8, review L35@fdd35d1: the scanner's reader tells a
+    /// schema 3 file from a schema 4 one, takes no lock and sweeps nothing.
+    #[test]
+    fn named_reader_reports_schema3_and_reads_schema4() {
+        let root = isolated_root("named-reader");
+        let schema3 = schema3_bytes("named-three");
+        std::fs::write(root.join("state-claude.json"), &schema3).unwrap();
+        let planted = root.join(".state-claude.json.schema4.tmp-9999-1");
+        std::fs::write(&planted, b"").unwrap();
+        let before = dir_names(&root);
+        assert_eq!(
+            load_named_at(&root, "state-claude.json").unwrap(),
+            NamedLoad::Unmigrated(serde_json::from_slice(&schema3).unwrap())
+        );
+        assert_eq!(dir_names(&root), before);
+
+        let current = current_fixture("named-four");
+        std::fs::write(
+            root.join("state-claude.json"),
+            serde_json::to_vec_pretty(&current).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_named_at(&root, "state-claude.json").unwrap(),
+            NamedLoad::Current(current)
+        );
+        assert_eq!(dir_names(&root), before, "no lock file, nothing swept");
+        assert!(planted.exists());
+    }
+
+    #[test]
+    fn load_current_at_refuses_an_unmigrated_schema3_file() {
+        let root = isolated_root("current-refuses-schema3");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("unmigrated")).unwrap();
+        let error = load_current_at(&root, "state-claude.json")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("has not been migrated"), "{error}");
+    }
+
+    /// The staged file a migration writes.
+    fn staged_schema4(prefix: &str) -> StateFile {
+        let staged = current_fixture(prefix);
+        assert_eq!(staged.schema_version, SCHEMA_VERSION);
+        staged
+    }
+
+    #[test]
+    fn migrated_save_sweeps_its_own_stale_temps_and_no_other() {
+        let root = isolated_root("migrated-save-sweeps");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("before-migration")).unwrap();
+        hold_state_lock(&path).unwrap();
+        let stale = root.join(".state-claude.json.schema4.tmp-9999-1");
+        let ordinary = root.join(".state-claude.json.tmp-9999-2");
+        std::fs::write(&stale, b"half a migration").unwrap();
+        std::fs::write(&ordinary, b"an ordinary save").unwrap();
+        let staged = staged_schema4("migrated-save");
+        save_migrated(&path, &staged, None).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap()
+        );
+        assert!(!stale.exists(), "the migration's stale temp is swept");
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"an ordinary save");
+        release_state_lock_for_test(&path);
+    }
+
+    /// Reviews L125@fdd35d1 and L122@2c4a1bd: a retry after a temp-name
+    /// collision stays in the migration namespace, and the collision entry
+    /// is gone when the write returns; an ordinary save keeps its own
+    /// namespace and leaves its collision entry alone.
+    #[test]
+    fn migrated_save_retries_inside_its_namespace() {
+        let root = isolated_root("migrated-save-retries");
+        let path = root.join("state-claude.json");
+        std::fs::write(&path, schema3_bytes("before-retry")).unwrap();
+        hold_state_lock(&path).unwrap();
+        let staged = staged_schema4("migrated-retry");
+        let _ = created_temps_for_test();
+        // The first candidate takes the next sequence number and the seam
+        // puts an entry there, so the writer's own temp carries a later one.
+        let first = NEXT_TEMP.load(Ordering::Relaxed);
+        {
+            let _collide = collide_first_temp_for_test();
+            save_migrated(&path, &staged, None).unwrap();
+        }
+        let created = created_temps_for_test();
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            !created[0].to_string_lossy().ends_with(&format!("-{first}")),
+            "the writer retried past the collision at sequence {first}: {created:?}"
+        );
+        for temp in &created {
+            let name = temp.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with(".state-claude.json.schema4.tmp-"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&staged).unwrap()
+        );
+        assert!(
+            dir_names(&root)
+                .iter()
+                .all(|name| !name.starts_with(".state-claude.json.schema4.tmp-")),
+            "the collision entry is swept once the write committed: {:?}",
+            dir_names(&root)
+        );
+
+        let first = NEXT_TEMP.load(Ordering::Relaxed);
+        {
+            let _collide = collide_first_temp_for_test();
+            save_current_at_status(&root, "state-claude.json", &staged).unwrap();
+        }
+        let created = created_temps_for_test();
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            !created[0].to_string_lossy().ends_with(&format!("-{first}")),
+            "the ordinary writer retried past sequence {first}: {created:?}"
+        );
+        for temp in &created {
+            let name = temp.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(".state-claude.json.tmp-"), "{name}");
+        }
+        let ordinary: Vec<_> = dir_names(&root)
+            .into_iter()
+            .filter(|name| name.starts_with(".state-claude.json.tmp-"))
+            .collect();
+        assert_eq!(
+            ordinary.len(),
+            1,
+            "the ordinary collision entry stays: {ordinary:?}"
+        );
+        release_state_lock_for_test(&path);
+    }
+
+    /// Review L122@2c4a1bd: a locked load of a schema 4 file removes this
+    /// file's migration leftovers and nothing else.
+    #[test]
+    fn current_load_sweeps_migration_leftovers_and_nothing_else() {
+        let root = isolated_root("current-load-sweeps");
+        let path = claude_state(&root);
+        let current = current_fixture("swept");
+        let current_bytes = serde_json::to_vec_pretty(&current).unwrap();
+        std::fs::write(&path, &current_bytes).unwrap();
+        let backup = backup_path_for(&path);
+        let backup_bytes = schema3_bytes("kept-backup");
+        std::fs::write(&backup, &backup_bytes).unwrap();
+        let swept = [
+            root.join(".state-claude.json.schema4.tmp-9999-1"),
+            root.join(".state-claude.json.schema3.bak.tmp-9999-2"),
+        ];
+        let kept = [
+            (
+                root.join(".state-claude.json.tmp-9999-3"),
+                b"ordinary".as_slice(),
+            ),
+            (
+                root.join(".daemon-state-claude.json.schema4.tmp-9999-4"),
+                b"the daemon's own".as_slice(),
+            ),
+        ];
+        std::fs::write(&swept[0], b"").unwrap();
+        std::fs::write(&swept[1], b"half a backup").unwrap();
+        for (entry, bytes) in &kept {
+            std::fs::write(entry, bytes).unwrap();
+        }
+        let loaded = load_for_workspace_strict_at(
+            &root,
+            "state",
+            &test_workspace("claude"),
+            reconcile_legacy,
+        )
+        .unwrap();
+        assert_eq!(loaded, LoadOutcome::Current(current));
+        assert_eq!(std::fs::read(&path).unwrap(), current_bytes);
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        for entry in &swept {
+            assert!(!entry.exists(), "{} is swept", entry.display());
+        }
+        for (entry, bytes) in &kept {
+            assert_eq!(std::fs::read(entry).unwrap(), *bytes, "{}", entry.display());
+        }
+        release_state_lock_for_test(&path);
     }
 
     #[test]
@@ -2090,5 +3649,430 @@ mod tests {
             "an unparseable env value falls back to the field"
         );
         assert_eq!(usage_poll_secs_from(Some(" 15 "), None), Some(15));
+    }
+
+    /// The fixed state the schema 3 golden pins: one repository with a main
+    /// checkout row that followed a switch, the way v2 recorded it, and a
+    /// linked baude-made checkout row, plus one standalone session. Every
+    /// path is a fixed fake path, never a machine path.
+    ///
+    /// The v2.8.1 tag compiled this same builder, character for character,
+    /// to produce `testdata/schema3-golden.json`; keep the two in step.
+    fn schema3_golden_state() -> crate::repository::RepositoryState {
+        use std::path::PathBuf;
+        let mut state = crate::repository::RepositoryState::default();
+        let repository = state.allocate_repository_key().unwrap();
+        let repository_order = state.allocate_first_seen_order().unwrap();
+        let main = PathBuf::from("/w/maxwells-wallet");
+        let linked =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/gsd-v2.3-milestone-close");
+        state.repositories.push(SavedRepository {
+            key: repository,
+            observed_common_dir: PersistedPath::from_path(&main.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&main),
+            first_seen_order: repository_order,
+            health: RepositoryHealth::Available,
+            physical_key: repository.get().to_string(),
+        });
+        let main_key = state.allocate_checkout_key().unwrap();
+        let main_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            main_key,
+            repository,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&main),
+            Some("refs/heads/claude/deps-sweep-in-range".into()),
+            main_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet".into(),
+                cwd: PersistedPath::from_path(&main),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("claude/deps-sweep-in-range".into()),
+                is_worktree: false,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        let linked_key = state.allocate_checkout_key().unwrap();
+        let linked_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            linked_key,
+            repository,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&linked),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            linked_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet:gsd/v2.3-milestone-close".into(),
+                cwd: PersistedPath::from_path(&linked),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+        let standalone = state.allocate_standalone_key().unwrap();
+        let standalone_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            standalone,
+            PersistedPath::from_path(&PathBuf::from("/w/scratch")),
+            standalone_order,
+            StandaloneLifecycle::Inactive,
+            None,
+            RetainedStandaloneSessionState {
+                name: "scratch".into(),
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+                ever_launched: false,
+            },
+        ));
+        state
+    }
+
+    /// The checks every schema 3 golden gets: v3 serializing `state` at
+    /// schema 3 writes `golden` byte for byte, `golden` parses back to the
+    /// same value, and the loader takes `golden` as a file to migrate.
+    fn assert_schema3_golden(state: crate::repository::RepositoryState, golden: &[u8], tag: &str) {
+        let fixed = StateFile {
+            schema_version: 3,
+            state,
+        };
+        let written = serde_json::to_vec_pretty(&fixed).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(golden),
+            "v3 writes the schema 3 bytes {tag} wrote"
+        );
+        assert_eq!(written.as_slice(), golden);
+
+        let parsed: StateFile = serde_json::from_slice(golden).unwrap();
+        assert_eq!(parsed, fixed);
+
+        let root = isolated_root(&format!("schema3-golden-{tag}"));
+        let workspace = test_workspace("claude");
+        let path = root.join(workspace.state_file("state"));
+        std::fs::write(&path, golden).unwrap();
+        let outcome =
+            load_for_workspace_strict_at(&root, "state", &workspace, |_| unreachable!()).unwrap();
+        let LoadOutcome::NeedsDefaultMigration(source) = outcome else {
+            panic!("the {tag} schema 3 bytes load as NeedsDefaultMigration, got {outcome:?}");
+        };
+        assert_eq!(source.file(), &fixed);
+        assert_eq!(source.bytes(), golden);
+        release_state_lock_for_test(&path);
+    }
+
+    /// Review L54@82942f6, T-25-38: the schema 3 bytes v3 writes are the
+    /// bytes released v2.8.1 writes and reads.
+    ///
+    /// v3 still writes schema 3 in two places: the v1, v2 and unversioned
+    /// conversions save their result at schema 3 before the default-row
+    /// migration runs, and the `.schema3.bak` backup is what a downgrade
+    /// copies back. v2's `deny_unknown_fields` refuses any field v3 might
+    /// add, so a change to the persisted types would make those files
+    /// unreadable to v2 without any v3 test noticing. The golden was
+    /// produced by the v2.8.1 tag itself, commit 0c64963, never by this
+    /// tree: this builder and a capture test were appended to that tag's
+    /// `persist.rs` in a scratch worktree, which wrote
+    /// `serde_json::to_vec_pretty(&StateFile::new(schema3_golden_state()))`,
+    /// and `StateFile::new` stamps 3 there. Plan 25-02's SUMMARY holds both,
+    /// so the golden can be regenerated. It pins only a friendly state; the
+    /// v2.9.0 golden below pins the shapes real files carry.
+    #[test]
+    fn schema3_golden_bytes_are_what_v2_8_1_wrote() {
+        assert_schema3_golden(
+            schema3_golden_state(),
+            include_bytes!("../testdata/schema3-golden.json"),
+            "v2.8.1",
+        );
+    }
+
+    /// The fixed state the v2.9.0 schema 3 golden pins, in the shapes a
+    /// real v2 file carries: a drifted PrimaryDefault main row running with
+    /// its owned agent and shell, a resume id and the shell open; an
+    /// archived baude-made linked row with a resume id; a user-owned linked
+    /// row protected by a branch change; a linked row whose close stopped
+    /// part of its runtime; a second repository whose main folder is gone;
+    /// and standalones that ran, run and went missing. Every path, pid and
+    /// id is a fixed fake value, never a machine value.
+    ///
+    /// The v2.9.0 tag compiled this same builder, character for character,
+    /// to produce `testdata/schema3-golden-v2.9.0.json`; keep the two in
+    /// step.
+    fn schema3_realistic_golden_state() -> crate::repository::RepositoryState {
+        use std::path::PathBuf;
+        let identity = |pid: u32| ProcessIdentity {
+            pid,
+            start_time: 1_764_000_000_000_000 + u64::from(pid),
+            process_group: pid as i32,
+            session: pid as i32,
+        };
+        let second = RuntimeGeneration::initial().successor().unwrap();
+        let mut state = crate::repository::RepositoryState::default();
+
+        let wallet = state.allocate_repository_key().unwrap();
+        let wallet_order = state.allocate_first_seen_order().unwrap();
+        let main = PathBuf::from("/w/maxwells-wallet");
+        state.repositories.push(SavedRepository {
+            key: wallet,
+            observed_common_dir: PersistedPath::from_path(&main.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&main),
+            first_seen_order: wallet_order,
+            health: RepositoryHealth::Available,
+            physical_key: wallet.get().to_string(),
+        });
+        let main_key = state.allocate_checkout_key().unwrap();
+        let main_order = state.allocate_first_seen_order().unwrap();
+        let mut running = SavedCheckout::new(
+            main_key,
+            wallet,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&main),
+            Some("refs/heads/claude/deps-sweep-in-range".into()),
+            main_order,
+            CheckoutLifecycle::Running(second),
+            RetainedSessionState {
+                name: "maxwells-wallet".into(),
+                cwd: PersistedPath::from_path(&main),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("claude/deps-sweep-in-range".into()),
+                is_worktree: false,
+                shell_open: true,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("0b9d6c1e-5a43-4f2e-9d7a-2c8e41f0a6b3".into()),
+            },
+        );
+        running.set_owned_runtime(Some(OwnedRuntime {
+            generation: second,
+            agent: identity(41_001),
+            shell: ShellOwnership::Owned(identity(41_002)),
+        }));
+        state.checkouts.push(running);
+
+        let made =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/gsd-v2.3-milestone-close");
+        let made_key = state.allocate_checkout_key().unwrap();
+        let made_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            made_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&made),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            made_order,
+            CheckoutLifecycle::Inactive,
+            RetainedSessionState {
+                name: "maxwells-wallet:gsd/v2.3-milestone-close".into(),
+                cwd: PersistedPath::from_path(&made),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: true,
+                archived_by_user: true,
+                resume_id: Some("7f3a2e10-c4b8-4d6f-8e21-95b0d3c7a4e8".into()),
+            },
+        ));
+
+        let owned = PathBuf::from("/w/maxwells-wallet-review");
+        let owned_key = state.allocate_checkout_key().unwrap();
+        let owned_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            owned_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            false,
+            PersistedPath::from_path(&owned),
+            Some("refs/heads/review/budget-import".into()),
+            owned_order,
+            CheckoutLifecycle::Protected(UnavailableCause::BranchChanged {
+                expected: Some("refs/heads/review/budget-import".into()),
+                observed: Some("refs/heads/review/budget-export".into()),
+            }),
+            RetainedSessionState {
+                name: "maxwells-wallet:review/budget-import".into(),
+                cwd: PersistedPath::from_path(&owned),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("review/budget-import".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: None,
+            },
+        ));
+
+        let stopping =
+            PathBuf::from("/w/.baude-worktrees/claude/maxwells-wallet/fix-ledger-rounding");
+        let stopping_key = state.allocate_checkout_key().unwrap();
+        let stopping_order = state.allocate_first_seen_order().unwrap();
+        let mut teardown = SavedCheckout::new(
+            stopping_key,
+            wallet,
+            CheckoutRole::ManagedBranch,
+            true,
+            PersistedPath::from_path(&stopping),
+            Some("refs/heads/fix/ledger-rounding".into()),
+            stopping_order,
+            CheckoutLifecycle::Protected(UnavailableCause::TeardownPending {
+                agent_pid: Some(41_101),
+                shell_pid: None,
+                agent_identity: Some(identity(41_101)),
+                shell_identity: None,
+                agent_stopped: false,
+                shell_stopped: true,
+                detail: "agent did not exit within the close window".into(),
+            }),
+            RetainedSessionState {
+                name: "maxwells-wallet:fix/ledger-rounding".into(),
+                cwd: PersistedPath::from_path(&stopping),
+                repo_root: PersistedPath::from_path(&main),
+                branch: Some("fix/ledger-rounding".into()),
+                is_worktree: true,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("c2e8f4a1-7b30-4e9c-a5d6-18f2b7e0c943".into()),
+            },
+        );
+        teardown.set_owned_runtime(Some(OwnedRuntime {
+            generation: RuntimeGeneration::initial(),
+            agent: identity(41_101),
+            shell: ShellOwnership::Closed,
+        }));
+        state.checkouts.push(teardown);
+
+        let scorecard = state.allocate_repository_key().unwrap();
+        let scorecard_order = state.allocate_first_seen_order().unwrap();
+        let gone = PathBuf::from("/w/ai-scorecard");
+        state.repositories.push(SavedRepository {
+            key: scorecard,
+            observed_common_dir: PersistedPath::from_path(&gone.join(".git")),
+            observed_main_worktree: PersistedPath::from_path(&gone),
+            first_seen_order: scorecard_order,
+            health: RepositoryHealth::Unavailable(UnavailableCause::Missing),
+            physical_key: scorecard.get().to_string(),
+        });
+        let gone_key = state.allocate_checkout_key().unwrap();
+        let gone_order = state.allocate_first_seen_order().unwrap();
+        state.checkouts.push(SavedCheckout::new(
+            gone_key,
+            scorecard,
+            CheckoutRole::PrimaryDefault,
+            false,
+            PersistedPath::from_path(&gone),
+            Some("refs/heads/gsd/v2.3-milestone-close".into()),
+            gone_order,
+            CheckoutLifecycle::Protected(UnavailableCause::Missing),
+            RetainedSessionState {
+                name: "ai-scorecard".into(),
+                cwd: PersistedPath::from_path(&gone),
+                repo_root: PersistedPath::from_path(&gone),
+                branch: Some("gsd/v2.3-milestone-close".into()),
+                is_worktree: false,
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("e41d0b7c-2f95-4a38-b6c1-0d7e93a5f218".into()),
+            },
+        ));
+
+        let launched = state.allocate_standalone_key().unwrap();
+        let launched_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            launched,
+            PersistedPath::from_path(&PathBuf::from("/w/scratch")),
+            launched_order,
+            StandaloneLifecycle::Inactive,
+            None,
+            RetainedStandaloneSessionState {
+                name: "scratch".into(),
+                shell_open: false,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("5d2c9e47-a1b6-4f03-8c7e-6b0a2f9d4e15".into()),
+                ever_launched: true,
+            },
+        ));
+        let live = state.allocate_standalone_key().unwrap();
+        let live_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            live,
+            PersistedPath::from_path(&PathBuf::from("/w/notes")),
+            live_order,
+            StandaloneLifecycle::Running(RuntimeGeneration::initial()),
+            Some(OwnedRuntime {
+                generation: RuntimeGeneration::initial(),
+                agent: identity(41_201),
+                shell: ShellOwnership::Owned(identity(41_202)),
+            }),
+            RetainedStandaloneSessionState {
+                name: "notes".into(),
+                shell_open: true,
+                archived: false,
+                archived_by_user: false,
+                resume_id: Some("9a7e1f3b-d058-4c2a-b9e4-3f6c8d1a0b72".into()),
+                ever_launched: true,
+            },
+        ));
+        let missing = state.allocate_standalone_key().unwrap();
+        let missing_order = state.allocate_first_seen_order().unwrap();
+        state.standalone_sessions.push(SavedStandaloneSession::new(
+            missing,
+            PersistedPath::from_path(&PathBuf::from("/w/old-notes")),
+            missing_order,
+            StandaloneLifecycle::Missing,
+            None,
+            RetainedStandaloneSessionState {
+                name: "old-notes".into(),
+                shell_open: false,
+                archived: true,
+                archived_by_user: false,
+                resume_id: None,
+                ever_launched: true,
+            },
+        ));
+        state
+    }
+
+    /// Review 25 WR-03: the schema 3 bytes v3 writes are the bytes v2.9.0,
+    /// the latest v2 release and so the downgrade target, writes and
+    /// reads, for the shapes a real v2 file carries: running rows with
+    /// their owned runtimes, resume ids, an open shell, archived rows,
+    /// protected rows with their causes, an unavailable repository and
+    /// standalones that ran, run and went missing. A serde change to any of
+    /// those variants breaks a downgrade, and the v2.8.1 golden's friendly
+    /// state would not notice.
+    ///
+    /// `testdata/schema3-golden-v2.9.0.json` was produced by the v2.9.0 tag
+    /// itself, commit b0d65d9, never by this tree: the builder above and an
+    /// ignored capture test were appended to that tag's `persist.rs` in a
+    /// scratch worktree with its own target directory. The capture asserted
+    /// that `StateFile::new` stamps 3, that both validators accept the
+    /// state, and that the tag's own `load_current_at` reads the written
+    /// bytes back equal, then wrote
+    /// `serde_json::to_vec_pretty(&StateFile::new(schema3_realistic_golden_state()))`.
+    /// The fix report for review 25 holds the capture test.
+    #[test]
+    fn schema3_golden_bytes_are_what_v2_9_0_wrote() {
+        assert_schema3_golden(
+            schema3_realistic_golden_state(),
+            include_bytes!("../testdata/schema3-golden-v2.9.0.json"),
+            "v2.9.0",
+        );
     }
 }

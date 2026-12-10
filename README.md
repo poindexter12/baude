@@ -22,7 +22,7 @@ It supports the same coding-agent, shell, editor, resume, archive, close, info,
 activity, and GSD flows without inventing repository identity. Branch creation
 and managed-worktree removal with `X` stay unavailable. `D` removes the row and
 leaves the folder untouched (see [Removing projects](#removing-projects)).
-Canonical paths deduplicate aliases, and schema-v3 state retains standalone
+Canonical paths deduplicate aliases, and the state file retains standalone
 sessions across restarts.
 
 Each session surfaces live metadata — model, token counts, cost, GSD project
@@ -64,6 +64,110 @@ git config core.hooksPath .githooks
 
 The CI `check` job also validates every PR commit and its title, so squash
 merges cannot introduce the same parser trap.
+
+## Upgrading to 3.0
+
+baude 3.0 makes three breaking changes:
+
+- **State files move to schema 4.** Each workspace's state file is migrated
+  once, the schema 3 original is kept beside it as a backup, and baude 2.x
+  refuses the new file. The rest of this section covers each step.
+- **Default rows are pinned to the default branch.** A default row no longer
+  follows its checkout to another branch; it stays on the default branch, as
+  [Default row](#default-row) describes.
+- **The default branch comes from the remote.** baude considers the remotes in
+  a fixed order, which [Where the answer comes from](#where-the-answer-comes-from)
+  describes. When baude asks the remote, which it does when you add a
+  repository with `n` or `c`, press `r`, or a client calls the daemon's
+  refresh, the remote's answer decides; see [Online](#online-asking-the-remote).
+  Otherwise, the first 3.0 launch included, baude uses local evidence only:
+  the remote's recorded HEAD, then `<remote>/main`, then `<remote>/master`,
+  and it asks no remote; see [Offline](#offline-local-evidence-only).
+
+When baude asks the remote:
+
+- A remote that does not answer leaves a verified recorded HEAD in place;
+  without one, `<remote>/main`, then `<remote>/master` is used.
+- A remote default this repository has not fetched keeps a verified recorded
+  HEAD, with a warning naming `git fetch <remote>`. The repository is refused
+  with that hint when there is no verified recorded HEAD.
+
+Online or offline:
+
+- The `<remote>/main` and `<remote>/master` names are tried only when no remote
+  has usable evidence and no invalid recorded HEAD blocks them. When no remote
+  decides, a recorded HEAD whose target is missing is refused with a message
+  to refresh the remote metadata, and a recorded HEAD that points outside
+  `refs/remotes/<remote>/` is refused with its own message.
+- A repository with none of these is refused with a message naming
+  `git remote set-head <remote> -a`, which asks the remote and records its
+  answer.
+
+### What the first launch does
+
+Each workspace's state file is migrated once, on that workspace's first 3.0
+load: the TUI migrates `state-<workspace>.json` and the daemon
+`daemon-state-<workspace>.json`. Default rows that followed a checkout to
+another branch move by the [Default row](#default-row) rules, resolved from
+local evidence. Nothing in Git is switched, created or deleted, and no
+worktree is created.
+
+The migration reports itself in one notice, on the TUI status line and in the
+daemon's log, for example:
+
+```
+moved 1 default row; demoted 1; left 1 as it was; backup at ~/.config/baude/state-work.json.schema3.bak; demoted api: the default branch main is held: branch main is checked out in workspace other; left notes: cannot inspect the saved main worktree with Git
+```
+
+- **Demoted** means the row stopped being the default, and the default line
+  says why.
+- **Left** means the migration changed none of that repository's rows. baude
+  keeps checking it as usual afterwards.
+
+`i` on the repository row shows a `migration` row, `demoted` or
+`left as it was`, with the reason under it. The PWA shows a `migration` line
+for a demoted repository and for one left with no default row; when a
+repository's default could not be resolved, its reason is on its default line
+instead. Each note stays until that repository's default changes.
+
+### The schema 3 backup
+
+Before anything changes, the migration writes the schema 3 file beside the
+state file as `<state file>.schema3.bak`, for example
+`~/.config/baude/state-<workspace>.json.schema3.bak`. It is never
+overwritten, so a later re-upgrade keeps the first backup. It is named after
+the suffixed state file even when the source was the legacy un-suffixed file;
+see [Legacy state files](#legacy-state-files).
+
+### Older binaries refuse schema 4
+
+baude 2.x refuses a schema 4 file and never rewrites it. The TUI shows
+`persistence is blocked: unsupported state schema version 4 in <path>` and
+restores no session. The daemon logs
+`daemon persistence blocked: unsupported state schema version 4 in <path>`
+and restores none.
+
+### Downgrading to 2.x
+
+1. Quit every `baude` and `bauded` for that workspace.
+2. Copy the backup over the state file:
+
+   ```sh
+   cp ~/.config/baude/state-<workspace>.json.schema3.bak ~/.config/baude/state-<workspace>.json
+   ```
+
+   When the daemon ran under 3.0, do the same for
+   `daemon-state-<workspace>.json`.
+3. Start 2.x.
+
+Changes made under 3.0 are lost. Quitting releases the workspace lock, and
+lock files are never deleted; see
+[When a workspace is already open](#when-a-workspace-is-already-open).
+
+### Remote TUI and daemon versions
+
+A remote TUI older than 3.0 cannot remove a default row from a 3.0 daemon, so
+upgrade both.
 
 ## Usage
 
@@ -135,7 +239,7 @@ through to Claude.
 | `ctrl+o` | anywhere | link hints (inspect/copy/open urls) |
 | `alt+↑/↓` | claude or shell pane | move focus to the pane above/below (shell sits below claude) |
 | `shift+enter` | claude pane | insert a newline without submitting |
-| `enter` | sidebar | open a parent's default child, attach a live child, or reopen an eligible retained child |
+| `enter` | sidebar | open a parent's default child, create a default worktree that is not created yet (see [Default row](#default-row)), attach a live child, or reopen an eligible retained child |
 | `j/k` `↑/↓` | sidebar | select repository parents, checkout children, or flat remote rows |
 | `t` | sidebar | open shell pane (focuses it) |
 | `e` | sidebar | open the session folder in your editor (`editor_cmd`, default `code`) |
@@ -362,10 +466,59 @@ and the base `w` creates new branches from. baude takes it from the
 repository's remote. It never uses the branch a checkout or worktree happens
 to be on.
 
+### Default row
+
+The default row is the checkout of the default branch. While your main
+checkout is on the default branch, that checkout is the default row and baude
+creates no extra worktree.
+
+After you switch the main checkout to another branch, or detach it, it stays
+in the sidebar as the main row on that branch, with its session still running.
+The default row moves to a worktree that is already on the default branch,
+yours or one baude made, and when there is none it is shown as
+`default · <branch> · not created · enter to create`. Press `enter` on it to
+create the worktree. baude never creates it on its own, so
+`git switch <default>` in your main checkout keeps working, and switching back
+makes the main checkout the default row again. `enter` on the repository row
+opens the default row, never the main checkout in its place.
+
+When a worktree baude created for the default is switched to another branch,
+or detached, it becomes an ordinary managed worktree that you can remove with
+`D`, which deletes its folder and keeps its branch. A message names the branch
+it moved to and says where the default row is now, for example
+`repo: the default worktree is now on topic, so it is an ordinary worktree you can remove with D; the default row on main is not created yet`.
+Switching your main checkout shows no message, and neither does a change of
+the remote's default branch. The TUI and the daemon keep separate state, so
+each shows the message only for a worktree it created itself: the TUI as a
+message, the PWA as a toast.
+
+A worktree on the default branch that Git reports as locked, or whose folder
+is missing, is never used as the default; the default row says so and names
+the Git command that fixes it.
+
+baude never switches, resets, fetches or deletes anything to keep the default
+row in place. When the default branch is checked out somewhere baude cannot
+use, such as another workspace's worktree or a worktree you removed from
+baude, the default row says why, and `i` shows the whole reason. `D` on a
+default row that is not created yet removes nothing and says to press `enter`
+to create it.
+
+The TUI, the daemon's `GET /rows` and the PWA show the same default row. The
+phone shows a not-created default but cannot create it; starting a session on
+the default branch through the daemon creates a worktree, which then becomes
+the default row.
+
 ### Where the answer comes from
 
-baude considers remotes one at a time, the main branch's upstream remote
-first, then `origin`, and the first remote with evidence decides. A remote's
+baude asks one remote first, the anchor: `origin`, or the only remote when
+there is no `origin`. The anchor's recorded HEAD, else `main`, else `master`,
+names the repository's default local branch, and when that local branch tracks
+another remote, that remote is asked first, then the anchor. No checkout's
+current branch decides which remote is asked, so switching or detaching a
+checkout never changes the default. A refresh that records a new remote HEAD
+can change it, and the TUI and the daemon then both show the default those
+recorded refs give. baude considers the remotes in that order, one at a time,
+and the first remote with evidence decides. A remote's
 evidence is its own answer to `git ls-remote --symref <remote> HEAD` when baude
 asks it (see [Online](#online-asking-the-remote) below), and otherwise its
 recorded `refs/remotes/<remote>/HEAD`, used only when it points at a commit.
@@ -374,13 +527,18 @@ slow, or gives no usable answer, a verified recorded HEAD is kept and is
 never replaced by a name guess.
 
 Only when no remote has evidence does baude try `<remote>/main`, then
-`<remote>/master`, again remote by remote. When none of those exists either,
+`<remote>/master`, again remote by remote. The names are tried only when there
+is no invalid recorded HEAD: a recorded HEAD whose target is missing stops the
+search with a message to refresh the remote metadata, and one that points
+outside `refs/remotes/<remote>/` is refused. When none of those exists either,
 baude refuses the repository with a message naming
 `git remote set-head <remote> -a`, which asks the remote and records its
 answer.
 
-A main checkout that is detached, or on a branch with no commit yet, is
-refused in this version: check out a local branch, or make the first commit.
+A detached main checkout resolves the default by the same order as one on a
+branch, and counts as off the default branch, so the default row moves as it
+does after any other switch. A main checkout on a branch with no commit yet is
+refused: make the first commit.
 
 ### Offline: local evidence only
 
@@ -389,8 +547,10 @@ repository baude already knows, and for branch activation with `w`, baude
 resolves the default from local evidence only: the recorded HEAD, then
 `<remote>/main`, then `<remote>/master`. That resolution asks no remote and
 writes nothing to Git. The operation around it still does what it always did:
-opening a repository can create the default worktree and save its rows, and
-branch activation creates its worktree.
+opening a repository saves its rows, and branch activation creates its
+worktree. Opening a repository never creates the default worktree; a default
+that is not created yet waits for `enter` on its row (see
+[Default row](#default-row)).
 
 Branch activation also needs the local default branch. When only
 `refs/remotes/<remote>/<branch>` exists, `w` refuses and names
@@ -400,11 +560,12 @@ When the local branch exists but does not point at a readable commit, it names
 `git branch -f --track <branch> refs/remotes/<remote>/<branch>` instead. Run
 the command, then press `w` again.
 
-A repository first opened through the daemon or the PWA belongs to neither
-mode. Daemon admission does not ask the remote and does not resolve or
-assign a default checkout in this version; it creates the session's row
-only. The daemon's refresh endpoint, below, records the remote's default in
-Git without creating rows.
+A repository first opened through the daemon or the PWA is resolved offline
+too. Daemon admission never asks the remote. It resolves the default from local
+evidence, and the daemon assigns the default row by the
+[Default row](#default-row) rules, the same as the TUI; it never creates a
+default worktree on its own. The daemon's refresh endpoint, below, records the
+remote's default in Git without creating rows.
 
 ### Online: asking the remote
 
@@ -432,28 +593,34 @@ What the result does:
 - A recorded HEAD the remote disagrees with is corrected, and the message
   reports the correction, for example `origin/HEAD corrected from main to
   release`.
-- A refresh does not move an existing default row. If you switched that
-  checkout to another branch yourself, the refresh records the switch, as
-  startup does.
+- A refresh that changes the default branch moves the default row to the
+  corrected branch, by the [Default row](#default-row) rules: a checkout
+  already on that branch becomes the default row, and otherwise the row shows
+  as not created until you press `enter`, or as held with its reason. When the
+  default the recorded refs give differs from the remote's answer, the TUI's
+  message ends `the default row follows <branch> from <remote>`. A refresh never
+  switches a checkout.
 - A refresh checks the default checkout again whatever the remote answers, so
   `r` is the retry for an unavailable repository row, where `enter` is
   refused. Repair the checkout, press `r` on the repository row, then `enter`.
 - A remote default that is not fetched is refused with `git fetch <remote>`
-  when nothing is recorded. When a HEAD is recorded, it is kept and the
-  message warns that the remote moved, naming `git fetch <remote>`; fetch,
-  then refresh.
+  when there is no verified recorded HEAD. A verified recorded HEAD is kept,
+  and the message warns that the remote moved, naming `git fetch <remote>`;
+  fetch, then refresh.
 - A refused add stays as an unavailable repository row, and its message ends
   `fix it, then press r on the repository row`. Fix the cause, then press `r`
-  on that row: the refresh creates and saves the default checkout without
-  starting a session. Press `enter` to open it.
+  on that row: the refresh saves the repository's rows without starting a
+  session. Press `enter` on the default row to open it; when nothing holds the
+  default branch, `enter` creates its worktree.
 - A default checkout you removed with `D` stays removed after a refresh (see
   [After removing the default checkout](#after-removing-the-default-checkout)).
 
 In the TUI, with `n`, `c` and `r`, the query runs in the background and the
 TUI keeps responding. The sidebar shows `resolving…`, on a temporary line for
 an add and on the repository row for a refresh. When the answer lands, an add
-creates the default checkout and saves its rows as before. Quitting cancels a
-query that is still running, and so does a crash that unwinds out of baude.
+saves the repository's rows and does not create the default worktree.
+Quitting cancels a query that is still running, and so does a crash that
+unwinds out of baude.
 Closing the terminal window or killing baude with a signal does not: the
 query's `git` and `ssh` run in their own session, so they keep running until
 they finish on their own. Pressing `r` again while one is running says baude
@@ -555,14 +722,15 @@ The rule behind the table is short. A directory is deleted only when its row
 is a baude-managed worktree and is not the repository's main checkout. Every
 other directory is kept.
 
-A default checkout that baude created falls on the deleted side. When a
-repository is opened and neither its main checkout nor an existing linked
-worktree is on the default branch, baude creates a worktree of the default
-branch in its managed path and uses that as the default checkout. That
-directory is a managed worktree, not the repository's main checkout, so `D` on
-its row or on its repository parent deletes it, uncommitted work included. The
-confirmation lists the directory under `paths deleted`, and for an available
-local row it is headed `Remove this managed worktree?`.
+A default checkout that baude created falls on the deleted side. Pressing
+`enter` on a default row that is not created yet makes a worktree of the
+default branch in baude's managed path. That directory is a managed worktree,
+not the repository's main checkout, so `D` on its row or on its repository
+parent deletes it, uncommitted work included. The confirmation lists the
+directory under `paths deleted`, and for an available local row it is headed
+`Remove this managed worktree?`. Once such a worktree is switched to another
+branch it is an ordinary managed worktree, and `D` still deletes its folder and
+keeps its branch.
 
 baude deletes a managed worktree by running
 `git worktree remove --force --force -- <path>` against the repository, and
@@ -618,24 +786,34 @@ The default checkout is the checkout of the repository's default branch. It is
 your own clone when the clone is on that branch, which is the usual case.
 
 A default checkout removed with `D` stays removed. Launching baude inside
-another worktree of the same repository, or opening one with `n`, starts no
-session and creates no new default checkout. The repository's other rows are
-kept, and a message says how to bring the checkout back.
+another worktree of the same repository, or opening one with `n`, opens that
+worktree's row, creates no default checkout and keeps the removed default
+removed. The repository's other rows are kept, and a message still says how to
+bring the default checkout back.
+
+Only two things bring it back, and opening a sibling worktree, or the main
+checkout when it was not the removed default, lifts nothing and does not bring
+the default back:
+
+- Open the exact removed folder. Launch baude inside that path or open it with
+  `n`, which lifts that path's own suppression entry. This needs the folder to
+  be there: your own clone or a worktree you made is still on disk, and a
+  folder baude deleted must first be put back, for example with
+  `git worktree add <path> <default-branch>`.
+- Remove the repository row with `D` and open the repository again. Removing
+  the repository row drops the suppression entries of its checkouts, so the
+  reopened repository shows a default row that is not created yet, and `enter`
+  creates it.
 
 If the removal kept the folder, which is the case when the default checkout is
 your own clone or a worktree you made, the message reads
 `default checkout <path> was removed; open that folder to bring it back`.
-Launch baude inside that folder or open it with `n`.
 
 If the removal deleted the folder, which is the case when the default checkout
 was a worktree baude created, the message reads
 `default checkout was removed with its folder; remove this repository and open it again to bring it back`.
-There are two ways back. Remove the repository row with `D` and open the
-repository again, which gives it a new default checkout the way a first open
-does. Or put a worktree of the default branch back at the removed path with
-`git worktree add <path> <default-branch>` and launch baude inside that
-folder. The message does not show the removed path; it is the one the
-confirmation listed under `paths deleted`.
+The message does not show the removed path; it is the one the confirmation
+listed under `paths deleted`.
 
 Either way the checkout returns as a new row, and nothing is resumed from the
 row that was removed.
@@ -1089,17 +1267,47 @@ external assets.
 | `GET /sessions/{id}/stream` | SSE live tail of new messages |
 | `GET/POST /sessions/{id}/permission` | prompt mode: pending tool-permission request / `{decision}` allow·deny |
 | `GET /push/key` · `POST/DELETE /push/subscribe` | Web Push: VAPID key + subscriptions |
-| `GET /rows` | the row hierarchy: repositories with their checkouts, then standalone folders, each with the key a removal names it by |
+| `GET /rows` | the row hierarchy: repositories with their checkouts, then standalone folders, each with the key a removal names it by. Each repository carries a `default` object, described below |
 | `POST /removals/preview` | `{checkout: <key>}`, `{repository: <key>}` or `{standalone: <key>}`: a dry run that returns the removal report and changes nothing |
 | `POST /removals` | the previewed report, sent back unchanged: perform the removal and return the committed report |
-| `POST /repositories/{key}/refresh-default` | ask the repository's remote for its default branch (bounded, non-interactive), record it as `refs/remotes/<remote>/HEAD` after verifying it locally, and return `{remote, branch, outcome, message}`. 404 for an unknown key or one removed while the remote was asked; 409 when no default can be resolved, the remote's default is not fetched, the repository moved or is busy, or a refresh of it is already running; 503 when too many refreshes are running |
-| `GET /events` | SSE: one `rows_removed` message per committed removal |
+| `POST /repositories/{key}/refresh-default` | ask the repository's remote for its default branch (bounded, non-interactive), record it as `refs/remotes/<remote>/HEAD` after verifying it locally, and return `{remote, branch, outcome, message}`, which reports the remote's answer; `GET /rows` is authoritative for the default row. 404 for an unknown key or one removed while the remote was asked; 409 when no default can be resolved, the remote's default is not fetched, the repository moved or is busy, or a refresh of it is already running; 503 when too many refreshes are running |
+| `GET /events` | SSE: one `rows_removed` message per committed removal, and one `default_row_moved` message when a default worktree the daemon created is switched away |
 
 The daemon's own `POST /sessions` admission, and so a repository first
-opened from the PWA, never asks the remote and does not resolve or
-assign a default checkout in this version: it creates the session's row only.
-`POST /repositories/{key}/refresh-default` is how a daemon client asks the
-remote, and it records the answer in Git without creating any rows.
+opened from the PWA, never asks the remote. It resolves the default offline,
+and the default row follows the [Default row](#default-row) rules, the same as
+in the TUI. Admission never creates a default worktree; `POST /sessions` with
+`worktree` set to the default branch does, and that worktree then becomes the
+default row. `POST /repositories/{key}/refresh-default` is how a daemon client
+asks the remote, and it records the answer in Git without creating any rows.
+
+The daemon checks each repository's checkouts about once a second without
+running Git, and reads Git only for a repository whose checkouts changed or
+that it has not checked for a while, so a `git switch` in a checkout moves the
+default row in `GET /rows` without a client request. The `default` object on
+each `GET /rows` repository entry is
+`{state, checkout_key, branch, path, reason}`:
+
+- `state` is `checkout`, `not_created`, `held`, `unresolved` or `removed`.
+- `checkout_key` and `path` name a checkout when the object names one. For
+  `checkout` it is the default checkout. For `held` and `unresolved` it is a
+  retained checkout at the holder's path, which is not a usable default; the
+  object's own `branch` and `reason` say why, not that checkout's saved branch.
+- `branch` is the short default branch, `null` for `unresolved` and
+  `removed`, and for a detached default checkout.
+- `reason` is the held or unresolved reason, the same text the TUI shows. It
+  never carries Git or ssh error output.
+
+A client labels exactly the checkout the object names `default`. When it names
+none and the state is `not_created`, `held` or `unresolved`, the client draws
+one default line of its own; `checkout` and `removed` draw none.
+
+`default_row_moved` on `GET /events` carries
+`{repository_key, checkout_key, branch, default_branch, message}`: the
+repository, the worktree that left the default branch, the branch it is now
+on, `null` when detached, the default branch, and the same message the TUI
+shows for its own worktrees. The event is a notice only; `GET /rows` stays
+authoritative, and a client reads it again to catch up.
 
 ### Removing rows over the API
 
@@ -1162,12 +1370,20 @@ claims are listed last, under an `other sessions` heading with archived ones
 at the end, and have no remove control because they have no key to remove
 them by.
 
-A checkout is tagged `main` or `worktree`. The tag is not a guide to what a
-removal deletes. The page tags a default checkout `main` whether or not baude
-created it, and one that baude created is deleted like any other managed
-worktree. A linked worktree the daemon was pointed at, and did not create, is
-tagged `worktree` and is kept. The confirmation title says what the tags do
-not: a checkout whose removal deletes its folder is titled
+A checkout is tagged `default`, `main` or `worktree`. The `default` tag comes
+from the repository's `default` object in `GET /rows`, so it is on exactly the
+checkout the TUI shows as the default row, with the same branch and, for a held
+default, the same reason. A default that is not created yet, or is held where
+the daemon cannot use it, appears as a `default` line of its own with no remove
+control, and the phone cannot create it. When a default worktree the daemon
+created is switched to another branch, the page shows the daemon's
+`default_row_moved` message as a toast and reloads the rows.
+
+The tag is not a guide to what a removal deletes. A `default` checkout may be
+your own clone, which is kept, or a worktree baude created, which is deleted
+like any other managed worktree. A linked worktree the daemon was pointed at,
+and did not create, is tagged `worktree` and is kept. The confirmation title
+says what the tags do not: a checkout whose removal deletes its folder is titled
 `Remove this worktree and delete its folder?`, and a repository whose removal
 deletes folders says how many, as in
 `Remove this repository and delete 2 folders?`. Any other confirmation is

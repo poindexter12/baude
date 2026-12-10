@@ -329,6 +329,10 @@ struct StateInventory {
 /// workspace segment.
 const STATE_BASES: [&str; 2] = ["daemon-state", "state"];
 
+/// The suffix the v3 migration appends to a state file's name for the schema 3
+/// backup it keeps beside it, `persist::backup_path_for` (D-BACKUP).
+const BACKUP_SUFFIX: &str = ".schema3.bak";
+
 /// A workspace name is filesystem- and URL-safe by construction
 /// (`workspace::sanitize`), so anything outside `[A-Za-z0-9_-]` in a filename
 /// segment is not a workspace and the file is not a state file we can attribute.
@@ -337,6 +341,30 @@ fn valid_workspace_segment(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_CONFIG_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` once, inside the next [`state_inventory`] on this thread, after
+/// the config directory listing and before any file is read. It models a
+/// backup that disappears between the two. `scan_at` runs on the caller's
+/// thread, so a test's hook reaches it.
+#[cfg(test)]
+fn after_config_listing_for_test(hook: Box<dyn FnOnce()>) {
+    AFTER_CONFIG_LISTING.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+/// Run and clear the hook [`after_config_listing_for_test`] set; nothing
+/// outside tests.
+fn after_config_listing() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_CONFIG_LISTING.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Read every workspace's persisted state under `config_dir` and extract the
@@ -365,6 +393,10 @@ fn state_inventory(
     // exist under two different filenames, and the one a fresh install writes.
     let mut workspaces = std::collections::BTreeSet::new();
     workspaces.insert(crate::workspace::DEFAULT.to_string());
+    // The exact backup names the listing showed. baude never removes a backup,
+    // so one listed here that has no entry when it is read is an observation
+    // the scan could not complete, never a clean absence (review L69@fdd35d1).
+    let mut listed_backups: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // Half one of the union: names discovered in the config directory. A
     // workspace can hold records and own no directory under the base.
@@ -385,6 +417,12 @@ fn state_inventory(
                     ConfigEntry::State { workspace } => {
                         workspaces.insert(workspace);
                     }
+                    // A backup-only workspace is still derived and read: the
+                    // backup alone can name its worktrees.
+                    ConfigEntry::Backup { workspace } => {
+                        workspaces.insert(workspace);
+                        listed_backups.insert(name.to_string());
+                    }
                     ConfigEntry::Ambiguous => unattributable(
                         config_dir.join(name),
                         "a state-like entry under a name no derivation produces; its bytes \
@@ -402,6 +440,8 @@ fn state_inventory(
             ),
         ),
     }
+
+    after_config_listing();
 
     // Half two: names observed under the worktrees base. A workspace can own a
     // directory and have written no state yet, and deriving names from the
@@ -443,9 +483,11 @@ fn state_inventory(
             for file in names {
                 files_checked.push(file.clone());
                 match crate::persist::load_named_at(config_dir, &file) {
-                    Ok(crate::persist::LoadOutcome::Missing) => files_absent.push(file),
-                    Ok(crate::persist::LoadOutcome::Legacy(loaded))
-                    | Ok(crate::persist::LoadOutcome::Current(loaded)) => collect_references(
+                    Ok(crate::persist::NamedLoad::Missing) => files_absent.push(file.clone()),
+                    // A workspace never opened under v3 is still at schema 3;
+                    // its rows are references all the same.
+                    Ok(crate::persist::NamedLoad::Unmigrated(loaded))
+                    | Ok(crate::persist::NamedLoad::Current(loaded)) => collect_references(
                         workspace,
                         &loaded.state,
                         &config_dir.join(&file),
@@ -458,6 +500,15 @@ fn state_inventory(
                         detail: error.to_string(),
                     }),
                 }
+                backup_references(
+                    config_dir,
+                    workspace,
+                    &file,
+                    &listed_backups,
+                    &mut files_checked,
+                    &mut references,
+                    &mut uncertainty,
+                );
             }
         }
     }
@@ -488,6 +539,14 @@ enum ConfigEntry {
     /// Exactly a filename [`crate::workspace::Workspace`] derives, for this
     /// workspace.
     State { workspace: String },
+    /// Exactly `<derived state filename>.schema3.bak`, the backup the v3
+    /// migration keeps for this workspace.
+    ///
+    /// A backup is a reference source, not noise and not uncertainty. It is
+    /// never deleted, and copying it back over the state file is the documented
+    /// downgrade, which restores every row it names; a worktree only the backup
+    /// names must still exist when that happens (D-BACKUP, RESEARCH A5).
+    Backup { workspace: String },
     /// State-like but attributable to no derived filename, so it is never read
     /// and its contents are unknown. Uncertainty, not noise.
     Ambiguous,
@@ -518,6 +577,15 @@ fn classify_config_entry(name: &str) -> ConfigEntry {
     if hidden {
         return ConfigEntry::Ambiguous;
     }
+    // A migration backup is the exact derived name plus the suffix. Anything
+    // that only resembles one, such as `.schema3.bak.old` or `.schema2.bak`,
+    // falls through to the rules below and stays Ambiguous; the hidden temps
+    // the backup and the migration write leave behind were refused above.
+    if let Some(state_name) = name.strip_suffix(BACKUP_SUFFIX) {
+        if let ConfigEntry::State { workspace } = classify_config_entry(state_name) {
+            return ConfigEntry::Backup { workspace };
+        }
+    }
     let rest = &stem[base.len()..];
     if rest == ".json" {
         // The legacy un-suffixed form, which only the default workspace has.
@@ -536,6 +604,60 @@ fn classify_config_entry(name: &str) -> ConfigEntry {
         // construction, and the over-caution costs a refused removal rather
         // than an unrecoverable one.
         _ => ConfigEntry::Ambiguous,
+    }
+}
+
+/// Judge `<file>.schema3.bak`, the migration backup of one derived state
+/// file, and collect what it names for `workspace`.
+///
+/// The read is [`crate::persist::read_schema3_backup`], the rule the backup
+/// writer itself applies: no symlink is followed, and only a regular file
+/// that parses strictly at schema 3 and validates is usable. An entry the
+/// writer would refuse to keep must never count as absent here, because an
+/// absence it cannot prove would let a complete inventory clear a worktree a
+/// downgrade still needs (review L74@82942f6, L80@82942f6).
+///
+/// Every listed backup is judged here: `Backup { workspace }` is produced only
+/// for `<derived name><suffix>` of a name `State { workspace }` covers, and that
+/// derived name is in the set this is called for.
+fn backup_references(
+    config_dir: &Path,
+    workspace: &str,
+    file: &str,
+    listed_backups: &std::collections::BTreeSet<String>,
+    files_checked: &mut Vec<String>,
+    references: &mut Vec<StateReference>,
+    uncertainty: &mut Vec<Evidence>,
+) {
+    let path = crate::persist::backup_path_for(&config_dir.join(file));
+    let name = format!("{file}{BACKUP_SUFFIX}");
+    let listed = listed_backups.contains(&name);
+    match crate::persist::read_schema3_backup(&path) {
+        // No entry and never listed: no migration has run for this file,
+        // which is the normal case and recorded nowhere.
+        Ok(None) if !listed => {}
+        Ok(None) => {
+            files_checked.push(name);
+            uncertainty.push(Evidence::StateUnreadable {
+                source: path,
+                workspace: workspace.to_string(),
+                detail: "the backup was listed in the config directory but had no entry when \
+                         it was read; baude never removes a backup, so what it names is unknown"
+                    .to_string(),
+            });
+        }
+        Ok(Some(backup)) => {
+            files_checked.push(name);
+            collect_references(workspace, &backup.state, &path, references, uncertainty);
+        }
+        Err(error) => {
+            files_checked.push(name);
+            uncertainty.push(Evidence::StateUnreadable {
+                source: path,
+                workspace: workspace.to_string(),
+                detail: error.to_string(),
+            });
+        }
     }
 }
 
@@ -3114,6 +3236,26 @@ mod tests {
             );
             fixture.write_state("state-opencode.json", RepositoryState::default());
             fixture.write_raw(".state-claude.json.lock", b"");
+            // A usable backup, an unusable one, a dangling backup symlink and
+            // an unmigrated schema 3 file: every read this plan adds.
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state-claude.json.schema3.bak"),
+                &external_repository(&fixture, 9, "repo-a"),
+            );
+            fixture.write_raw("daemon-state-claude.json.schema3.bak", b"{truncated");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(
+                fixture
+                    .root
+                    .join("gone")
+                    .join("state-opencode.json.schema3.bak"),
+                fixture.config().join("state-opencode.json.schema3.bak"),
+            )
+            .expect("create a dangling backup symlink");
+            crate::testing::write_schema3_state(
+                &fixture.config().join("daemon-state-opencode.json"),
+                &RepositoryState::default(),
+            );
 
             let before = tree_snapshot(&fixture.config());
             let report = scan_ok(&fixture);
@@ -3124,6 +3266,447 @@ mod tests {
                 before,
                 "reading state must not take the lock or leave a temp file"
             );
+        }
+
+        // ---- schema 3 backups and unmigrated files -----------------------
+
+        /// The migration leaves `<state file>.schema3.bak` beside the schema 4
+        /// file and never deletes it. Copying it back is the documented
+        /// downgrade, which restores every row it names, so a worktree only
+        /// the backup names must stay protected, and the backup itself must
+        /// not make the inventory incomplete (D-BACKUP, RESEARCH Pitfall 3).
+        #[test]
+        fn a_schema3_backup_protects_a_worktree_only_it_names() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-9");
+            fixture.write_state("state-claude.json", RepositoryState::default());
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state-claude.json.schema3.bak"),
+                &external_repository(&fixture, 9, "repo-a"),
+            );
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "claude", "repository-9");
+
+            assert!(
+                report.state_inventory.complete,
+                "a usable backup is a reference source, not uncertainty: {report:?}"
+            );
+            assert!(
+                is_live(found) && !is_removable(found),
+                "a downgrade restores what the backup names: {found:?}"
+            );
+            assert!(
+                references(found).contains(&(
+                    "claude".to_string(),
+                    Some("9".to_string()),
+                    ReferenceMatch::Key
+                )),
+                "the backup's key is a claim for its workspace: {found:?}"
+            );
+            assert!(
+                report
+                    .state_inventory
+                    .files_checked
+                    .contains(&"state-claude.json.schema3.bak".to_string()),
+                "{:?}",
+                report.state_inventory
+            );
+        }
+
+        /// The `StateUnreadable` details on `found` whose source is `name` in
+        /// the fixture's config directory.
+        fn unreadable_naming(fixture: &ScanFixture, found: &Candidate, name: &str) -> Vec<String> {
+            let path = fixture.config().join(name);
+            state_signals(found)
+                .into_iter()
+                .filter_map(|signal| match signal {
+                    Evidence::StateUnreadable { source, detail, .. } if source == path => {
+                        Some(detail)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn checked(report: &ScanReport, name: &str) -> bool {
+            report
+                .state_inventory
+                .files_checked
+                .iter()
+                .any(|file| file == name)
+        }
+
+        /// A workspace never opened under v3 keeps its schema 3 file until it
+        /// migrates. Its rows are references all the same, so the inventory
+        /// stays complete and the scan leaves the file as it found it (MIGR-01).
+        #[test]
+        fn a_schema3_state_file_of_an_unopened_workspace_is_read() {
+            let fixture = ScanFixture::new();
+            fixture.dir("opencode", "repository-2");
+            let path = fixture.config().join("state-opencode.json");
+            let bytes = crate::testing::write_schema3_state(
+                &path,
+                &external_repository(&fixture, 2, "repo-b"),
+            );
+            assert_eq!(crate::testing::raw_schema_version(&path), 3);
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "opencode", "repository-2");
+
+            assert!(report.state_inventory.complete, "{report:?}");
+            assert!(is_live(found), "{found:?}");
+            assert!(
+                references(found).contains(&(
+                    "opencode".to_string(),
+                    Some("2".to_string()),
+                    ReferenceMatch::Key
+                )),
+                "{found:?}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("read the schema 3 file back"),
+                bytes,
+                "the scanner reads an unmigrated file and never migrates it"
+            );
+        }
+
+        /// Only the exact derived name plus `.schema3.bak` is a backup. A copy a
+        /// user made by hand, or a name from some other tool, could hold state
+        /// the scan cannot attribute, so it stays uncertainty.
+        #[test]
+        fn a_backup_lookalike_makes_the_inventory_incomplete() {
+            for name in [
+                "state-claude.json.schema3.bak.old",
+                "state-claude.json.bak",
+                "state-claude.json.schema2.bak",
+            ] {
+                let fixture = ScanFixture::new();
+                fixture.dir("claude", "repository-9");
+                fixture.write_state("state-claude.json", RepositoryState::default());
+                crate::testing::write_schema3_state(
+                    &fixture.config().join(name),
+                    &external_repository(&fixture, 9, "repo-a"),
+                );
+
+                let report = scan_ok(&fixture);
+
+                assert!(
+                    !report.state_inventory.complete,
+                    "{name} is not a backup and was not read: {report:?}"
+                );
+                assert!(
+                    report.candidates.iter().all(|found| !is_removable(found)),
+                    "{name}: {report:?}"
+                );
+                assert!(
+                    !unreadable_naming(
+                        &fixture,
+                        candidate(&report, "claude", "repository-9"),
+                        name
+                    )
+                    .is_empty(),
+                    "{name} must be named as the uncertainty: {report:?}"
+                );
+            }
+        }
+
+        /// An interrupted backup write leaves its hidden temp behind. Its bytes
+        /// are schema 3 state, so it withholds clearance like any orphaned temp.
+        #[test]
+        fn an_orphaned_backup_temp_makes_the_inventory_incomplete() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-9");
+            fixture.write_state("state-claude.json", RepositoryState::default());
+            crate::testing::write_schema3_state(
+                &fixture
+                    .config()
+                    .join(".state-claude.json.schema3.bak.tmp-9999-1"),
+                &RepositoryState::default(),
+            );
+
+            let report = scan_ok(&fixture);
+
+            assert!(!report.state_inventory.complete, "{report:?}");
+            assert!(!is_removable(candidate(&report, "claude", "repository-9")));
+        }
+
+        /// A kill in the middle of the migration write leaves the schema 3 file,
+        /// its backup and the hidden schema 4 temp. The temp stays uncertainty
+        /// until the next migration, or the next locked load of a schema 4
+        /// file, sweeps it: a fail-closed state, never a cleared one.
+        #[test]
+        fn an_orphaned_migration_temp_makes_the_inventory_incomplete() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-9");
+            let bytes = crate::testing::write_schema3_state(
+                &fixture.config().join("state-claude.json"),
+                &RepositoryState::default(),
+            );
+            fixture.write_raw("state-claude.json.schema3.bak", &bytes);
+            fixture.write_state(
+                ".state-claude.json.schema4.tmp-9999-1",
+                RepositoryState::default(),
+            );
+
+            let report = scan_ok(&fixture);
+
+            assert!(!report.state_inventory.complete, "{report:?}");
+            assert!(
+                report.candidates.iter().all(|found| !is_removable(found)),
+                "{report:?}"
+            );
+            assert!(
+                !unreadable_naming(
+                    &fixture,
+                    candidate(&report, "claude", "repository-9"),
+                    ".state-claude.json.schema4.tmp-9999-1"
+                )
+                .is_empty(),
+                "{report:?}"
+            );
+        }
+
+        /// Every entry at a backup name that the backup writer would refuse to
+        /// keep is uncertainty here too, judged by the same rule: never absent,
+        /// never followed. Each case is collected so a regression names every
+        /// case it breaks (review L74@82942f6, L80@82942f6).
+        #[test]
+        fn an_unusable_backup_withholds_clearance() {
+            const BACKUP: &str = "state-claude.json.schema3.bak";
+            type Make = fn(&ScanFixture, &Path);
+            let mut cases: Vec<(&str, Make)> = vec![
+                ("truncated", |_, path| {
+                    std::fs::write(path, b"{truncated").expect("write a truncated backup");
+                }),
+                ("schema 4", |fixture, _| {
+                    fixture.write_state(BACKUP, external_repository(fixture, 9, "repo-a"));
+                }),
+                ("invalid schema 3", |fixture, path| {
+                    let mut state = external_repository(fixture, 9, "repo-a");
+                    let duplicate = state.repositories[0].clone();
+                    state.repositories.push(duplicate);
+                    assert!(
+                        state.validate().is_err(),
+                        "the fixture must fail validate()"
+                    );
+                    crate::testing::write_schema3_state(path, &state);
+                }),
+                ("directory", |_, path| {
+                    std::fs::create_dir(path).expect("create a directory at the backup name");
+                }),
+            ];
+            #[cfg(unix)]
+            cases.push(("dangling symlink", |fixture, path| {
+                std::os::unix::fs::symlink(fixture.root.join("gone").join(BACKUP), path)
+                    .expect("create a dangling backup symlink");
+            }));
+            #[cfg(unix)]
+            cases.push(("symlink to a valid schema 3 file", |fixture, path| {
+                let target = fixture.root.join("elsewhere").join(BACKUP);
+                crate::testing::write_schema3_state(
+                    &target,
+                    &external_repository(fixture, 9, "repo-a"),
+                );
+                assert!(crate::persist::read_schema3_backup(&target)
+                    .expect("the target itself is usable")
+                    .is_some());
+                std::os::unix::fs::symlink(&target, path).expect("create a backup symlink");
+            }));
+
+            let mut failures = Vec::new();
+            for (label, make) in cases {
+                let fixture = ScanFixture::new();
+                fixture.dir("claude", "repository-9");
+                fixture.write_state("state-claude.json", RepositoryState::default());
+                let path = fixture.config().join(BACKUP);
+                make(&fixture, &path);
+                // The writer's own verdict on this entry, which the scanner must
+                // repeat word for word.
+                let refused = crate::persist::read_schema3_backup(&path)
+                    .expect_err("every case is an entry the writer refuses")
+                    .to_string();
+
+                let report = scan_ok(&fixture);
+                let found = candidate(&report, "claude", "repository-9");
+                let details = unreadable_naming(&fixture, found, BACKUP);
+
+                if report.state_inventory.complete {
+                    failures.push(format!("{label}: the inventory was complete"));
+                }
+                if is_removable(found) {
+                    failures.push(format!("{label}: the candidate was removable"));
+                }
+                if !references(found).is_empty() {
+                    failures.push(format!("{label}: the backup protected a worktree"));
+                }
+                if details != [refused.clone()] {
+                    failures.push(format!(
+                        "{label}: expected the writer's refusal {refused:?}, got {details:?}"
+                    ));
+                }
+                if !checked(&report, BACKUP) {
+                    failures.push(format!("{label}: the backup was not in files_checked"));
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The daemon's state file has its own backup, attributed to the same
+        /// workspace as the daemon file itself.
+        #[test]
+        fn a_daemon_state_backup_is_attributed_to_its_workspace() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-4");
+            fixture.write_state("daemon-state-claude.json", RepositoryState::default());
+            crate::testing::write_schema3_state(
+                &fixture
+                    .config()
+                    .join("daemon-state-claude.json.schema3.bak"),
+                &external_repository(&fixture, 4, "repo-d"),
+            );
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "claude", "repository-4");
+
+            assert!(report.state_inventory.complete, "{report:?}");
+            assert!(is_live(found), "{found:?}");
+            assert!(
+                references(found).contains(&(
+                    "claude".to_string(),
+                    Some("4".to_string()),
+                    ReferenceMatch::Key
+                )),
+                "{found:?}"
+            );
+            assert!(checked(&report, "daemon-state-claude.json.schema3.bak"));
+        }
+
+        /// A workspace whose only file in the config directory is its backup is
+        /// still derived and read, and the backup's rows protect its worktrees.
+        #[test]
+        fn a_backup_only_workspace_is_read() {
+            let fixture = ScanFixture::new();
+            fixture.dir("opencode", "repository-5");
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state-opencode.json.schema3.bak"),
+                &external_repository(&fixture, 5, "repo-e"),
+            );
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "opencode", "repository-5");
+
+            assert!(
+                report
+                    .state_inventory
+                    .workspaces_checked
+                    .contains(&"opencode".to_string()),
+                "{report:?}"
+            );
+            assert!(checked(&report, "state-opencode.json.schema3.bak"));
+            assert!(report.state_inventory.complete, "{report:?}");
+            assert!(is_live(found), "{found:?}");
+        }
+
+        /// Workspace discovery alone: the backup is the only `codex` entry
+        /// anywhere, and no `codex` directory exists under the worktrees base,
+        /// so only the config listing can add the workspace (review
+        /// L70@fdd35d1, L68@2c4a1bd).
+        #[test]
+        fn a_backup_only_workspace_with_no_worktree_directory_is_checked() {
+            let fixture = ScanFixture::new();
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state-codex.json.schema3.bak"),
+                &external_repository(&fixture, 7, "repo-g"),
+            );
+            // The base exists and is empty, so `scan_at` reaches the inventory
+            // instead of its no-base early return.
+            assert!(fixture.base().is_dir());
+            assert_eq!(
+                std::fs::read_dir(fixture.base())
+                    .expect("list the worktrees base")
+                    .count(),
+                0
+            );
+
+            let report = scan_ok(&fixture);
+
+            assert!(
+                report
+                    .state_inventory
+                    .workspaces_checked
+                    .contains(&"codex".to_string()),
+                "{report:?}"
+            );
+            assert!(
+                checked(&report, "state-codex.json.schema3.bak"),
+                "{report:?}"
+            );
+            assert!(report.state_inventory.complete, "{report:?}");
+        }
+
+        /// baude never removes a backup, so one the listing showed that has no
+        /// entry by the time it is read is an observation the scan could not
+        /// complete, not a clean absence (review L69@fdd35d1).
+        #[test]
+        fn a_backup_removed_between_listing_and_reading_withholds_clearance() {
+            const BACKUP: &str = "state-claude.json.schema3.bak";
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-9");
+            fixture.write_state("state-claude.json", RepositoryState::default());
+            let path = fixture.config().join(BACKUP);
+            crate::testing::write_schema3_state(&path, &external_repository(&fixture, 9, "repo-a"));
+            let removed = path.clone();
+            after_config_listing_for_test(Box::new(move || {
+                std::fs::remove_file(&removed).expect("remove the listed backup");
+            }));
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "claude", "repository-9");
+
+            assert_eq!(
+                unreadable_naming(&fixture, found, BACKUP),
+                [
+                    "the backup was listed in the config directory but had no entry when it was \
+                  read; baude never removes a backup, so what it names is unknown"
+                        .to_string()
+                ],
+                "{found:?}"
+            );
+            assert!(checked(&report, BACKUP), "{report:?}");
+            assert!(!report.state_inventory.complete, "{report:?}");
+            assert!(!is_removable(found), "{found:?}");
+            assert!(
+                !path.exists(),
+                "the hook ran between the listing and the read"
+            );
+        }
+
+        /// `state.json` is the default workspace's legacy un-suffixed name, the
+        /// only workspace that has one, and its backup is read for `claude`.
+        #[test]
+        fn a_legacy_unsuffixed_backup_is_read() {
+            let fixture = ScanFixture::new();
+            fixture.dir("claude", "repository-6");
+            crate::testing::write_schema3_state(
+                &fixture.config().join("state.json.schema3.bak"),
+                &external_repository(&fixture, 6, "repo-f"),
+            );
+
+            let report = scan_ok(&fixture);
+            let found = candidate(&report, "claude", "repository-6");
+
+            assert!(report.state_inventory.complete, "{report:?}");
+            assert!(is_live(found), "{found:?}");
+            assert!(
+                references(found).contains(&(
+                    DEFAULT.to_string(),
+                    Some("6".to_string()),
+                    ReferenceMatch::Key
+                )),
+                "{found:?}"
+            );
+            assert!(checked(&report, "state.json.schema3.bak"), "{report:?}");
         }
     }
 

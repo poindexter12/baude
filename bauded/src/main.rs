@@ -12,6 +12,7 @@ mod timing;
 mod transcript;
 mod web;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,59 @@ use manager::{lock, Manager};
 
 const DEFAULT_BIND: &str = "127.0.0.1:8642";
 const META_POLL_MS: u64 = 1000;
+
+/// The metadata poll loop, same cadence as the TUI tick: session metadata
+/// under the manager lock, then the push notifier, which decides under the
+/// lock and sends, over the network, outside it. Runs until `running` is
+/// cleared, which the daemon never does.
+///
+/// It runs no Git. The default-row pass does, with no deadline, so it has
+/// [`default_row_poll_loop`] to itself: a slow or hung `git` then delays
+/// only default rows, never session status or push notifications (review
+/// 24 WR-05).
+fn meta_poll_loop(state: &manager::Shared, push_state: &push::SharedPush, running: &AtomicBool) {
+    let mut notifier = notify::Notifier::default();
+    while running.load(Ordering::Relaxed) {
+        let infos = {
+            let mut m = lock(state);
+            m.poll();
+            m.list()
+        };
+        let pending = notifier.tick(&infos);
+        if !pending.is_empty() {
+            // Snapshot under the lock; the network sends run outside.
+            let (subs, vapid) = {
+                let p = push::lock(push_state);
+                (p.subs(), p.vapid.clone())
+            };
+            let mut dead = Vec::new();
+            for n in &pending {
+                let payload = n.to_json();
+                for sub in &subs {
+                    match push::send(&vapid, sub, &payload) {
+                        Ok(true) => {}
+                        Ok(false) => dead.push(sub.endpoint.clone()),
+                        Err(e) => eprintln!("push: {e}"),
+                    }
+                }
+            }
+            push::lock(push_state).remove_dead(&dead);
+        }
+        std::thread::sleep(Duration::from_millis(META_POLL_MS));
+    }
+}
+
+/// The default-row loop (phase 24): one [`manager::poll_default_rows`] pass,
+/// then a sleep, until `running` is cleared. Its own thread, so the Git each
+/// pass runs with the manager lock released never stalls the metadata loop
+/// (review 24 WR-05). A pass sleeps after its work rather than on a fixed
+/// beat, so many or slow repositories stretch only this loop's cadence.
+fn default_row_poll_loop(state: &manager::Shared, running: &AtomicBool) {
+    while running.load(Ordering::Relaxed) {
+        manager::poll_default_rows(state);
+        std::thread::sleep(Duration::from_millis(META_POLL_MS));
+    }
+}
 
 /// `bauded hook` — headless Claude Code lifecycle-event hook. Byte-identical to
 /// the `baude` (TUI) binary's `run_hook`: read the hook JSON from stdin, then
@@ -235,43 +289,19 @@ async fn main() -> Result<()> {
     }
     let push_state: push::SharedPush = Arc::new(Mutex::new(push::PushState::load(true)?));
 
-    // Metadata poll loop — same cadence as the TUI tick. Plain thread: the
-    // work is blocking file IO under the manager lock. The notifier rides
-    // along: decide under the lock, send (network) outside it.
+    // The daemon runs for as long as the process does, so its loops never
+    // stop; the flag exists for tests that run the same loops.
+    let running = Arc::new(AtomicBool::new(true));
     {
         let state = Arc::clone(&state);
         let push_state = Arc::clone(&push_state);
-        std::thread::spawn(move || {
-            let mut notifier = notify::Notifier::default();
-            loop {
-                let infos = {
-                    let mut m = lock(&state);
-                    m.poll();
-                    m.list()
-                };
-                let pending = notifier.tick(&infos);
-                if !pending.is_empty() {
-                    // Snapshot under the lock; the network sends run outside.
-                    let (subs, vapid) = {
-                        let p = push::lock(&push_state);
-                        (p.subs(), p.vapid.clone())
-                    };
-                    let mut dead = Vec::new();
-                    for n in &pending {
-                        let payload = n.to_json();
-                        for sub in &subs {
-                            match push::send(&vapid, sub, &payload) {
-                                Ok(true) => {}
-                                Ok(false) => dead.push(sub.endpoint.clone()),
-                                Err(e) => eprintln!("push: {e}"),
-                            }
-                        }
-                    }
-                    push::lock(&push_state).remove_dead(&dead);
-                }
-                std::thread::sleep(Duration::from_millis(META_POLL_MS));
-            }
-        });
+        let running = Arc::clone(&running);
+        std::thread::spawn(move || meta_poll_loop(&state, &push_state, &running));
+    }
+    {
+        let state = Arc::clone(&state);
+        let running = Arc::clone(&running);
+        std::thread::spawn(move || default_row_poll_loop(&state, &running));
     }
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;

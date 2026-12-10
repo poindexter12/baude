@@ -1003,7 +1003,6 @@ impl DefaultBranchProposal {
 /// Actionable reasons why local Git metadata cannot authorize a default checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultBranchUnavailable {
-    DetachedMainHead,
     UnbornMainHead {
         head_ref: String,
     },
@@ -1061,10 +1060,6 @@ pub enum DefaultBranchUnavailable {
 impl fmt::Display for DefaultBranchUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DetachedMainHead => write!(
-                f,
-                "the main worktree is detached; check out a local branch and record a remote HEAD"
-            ),
             Self::UnbornMainHead { head_ref } => write!(
                 f,
                 "the main worktree branch {head_ref} is unborn; create its first commit before admission"
@@ -1142,8 +1137,7 @@ impl DefaultBranchUnavailable {
                 remote, lock_held, ..
             } => Self::record_failed_message(remote, *lock_held),
             // These Display texts name only remotes, refs and fixed reasons.
-            Self::DetachedMainHead
-            | Self::UnbornMainHead { .. }
+            Self::UnbornMainHead { .. }
             | Self::NoCandidate { .. }
             | Self::MalformedMainHead { .. }
             | Self::MalformedTarget { .. }
@@ -1219,42 +1213,6 @@ fn unsupported_from_output(operation: &'static str, output: &Output) -> DefaultB
     }
 }
 
-/// Read one `for-each-ref` field for a single ref, rejecting multi-line output.
-fn upstream_field(
-    repo: &Path,
-    field: &str,
-    reference: &str,
-    operation: &'static str,
-) -> std::result::Result<String, DefaultBranchUnavailable> {
-    let format = format!("--format={field}");
-    let output = git_probe(
-        repo,
-        &[
-            OsStr::new("for-each-ref"),
-            OsStr::new(&format),
-            OsStr::new("--"),
-            OsStr::new(reference),
-        ],
-        operation,
-    )?;
-    if !output.status.success() {
-        return Err(unsupported_from_output(operation, &output));
-    }
-    let value = std::str::from_utf8(&output.stdout)
-        .map_err(|error| DefaultBranchUnavailable::UnsupportedCommand {
-            operation,
-            detail: error.to_string(),
-        })?
-        .trim_end_matches(['\r', '\n']);
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(DefaultBranchUnavailable::UnsupportedCommand {
-            operation,
-            detail: "multi-line ref output".into(),
-        });
-    }
-    Ok(value.to_owned())
-}
-
 fn verify_commit(
     repo: &Path,
     reference: &str,
@@ -1319,6 +1277,14 @@ pub fn resolve_default_branch(
 /// against the local tracking refs and returned as a proposal; only
 /// [`apply_default_branch_proposal`] writes, after rechecking the repository.
 /// The remote query is bounded by `query`'s one deadline for the whole resolve.
+///
+/// Convergence contract (PIN-05, review 24-03 cycle 2): an online proposal
+/// only records refs. No default row is ever decided from its answer, which
+/// is the source of the refresh message only. Online add and refresh record
+/// first, and the transition that follows resolves offline with
+/// [`resolve_default_branch`] over the refs as recorded at that moment, so two
+/// processes reading the same refs, the TUI and the daemon, are guaranteed to
+/// agree on their next check.
 pub fn propose_remote_default_branch(
     snapshot: &RepositorySnapshot,
     query: &RemoteQuery,
@@ -1390,14 +1356,21 @@ pub fn apply_default_branch_proposal(
     Ok(proposal.default.clone())
 }
 
-/// The shared resolve. The preamble refuses a detached or unborn main checkout
-/// before any remote is read or asked, online as well as offline: these are
-/// explicit Phase 23 exceptions, and Phase 24 decides the detached case
-/// (STATE.md Blockers, PIN-02). Remotes are then consulted one at a
-/// time, the main branch's upstream remote before origin, and the first remote
-/// that decides ends the loop (the precedence contract in plan 23-01). Only when
-/// no remote has evidence, and none remembered a dangling HEAD, does the name
-/// fallback try `<remote>/main` then `<remote>/master`, remote by remote.
+/// The shared resolve. Remotes are consulted one at a time in the order
+/// [`authority_remotes`] gives, the default local branch's upstream remote
+/// before origin, and the first remote that decides ends the loop (the
+/// precedence contract in plan 23-01). Only when no remote has evidence, and
+/// none remembered a dangling HEAD, does the name fallback try
+/// `<remote>/main` then `<remote>/master`, remote by remote.
+///
+/// No checkout's HEAD picks a remote (review 24-03 HIGH). The main checkout's
+/// HEAD is read only to refuse what Phase 23 refuses before any remote is read
+/// or asked, online as well as offline: an attached main checkout whose
+/// branch has no commit (unborn) or whose symbolic HEAD disagrees with the
+/// inventory (malformed). A detached main checkout is not refused: phase 24
+/// counts it as off the default branch (CONTEXT Detached-main), so it resolves
+/// with the same order, and a `git switch` or `git switch --detach` in it can
+/// never change which remote defines the default.
 fn resolve_with(
     snapshot: &RepositorySnapshot,
     contact: Contact<'_>,
@@ -1414,70 +1387,11 @@ fn resolve_with(
             detail: "the first inventory record is not the recorded main worktree".into(),
         });
     }
-    if main_record.detached {
-        return Err(DefaultBranchUnavailable::DetachedMainHead);
+    if !main_record.detached {
+        check_attached_main(snapshot, main_record)?;
     }
 
-    let symbolic = git_probe(
-        &snapshot.main_worktree,
-        &[
-            OsStr::new("symbolic-ref"),
-            OsStr::new("-q"),
-            OsStr::new("HEAD"),
-        ],
-        "main HEAD symbolic-ref",
-    )?;
-    if !symbolic.status.success() {
-        if symbolic.status.code() == Some(1) {
-            return Err(DefaultBranchUnavailable::DetachedMainHead);
-        }
-        return Err(unsupported_from_output("main HEAD symbolic-ref", &symbolic));
-    }
-    let main_head = utf8_line(&symbolic.stdout, "main HEAD symbolic-ref")?;
-    let branch_name = main_head
-        .strip_prefix("refs/heads/")
-        .filter(|name| !name.is_empty());
-    if branch_name.is_none() || main_record.branch.as_deref() != Some(main_head.as_str()) {
-        return Err(DefaultBranchUnavailable::MalformedMainHead {
-            detail: format!(
-                "symbolic HEAD {main_head} does not match inventory branch {:?}",
-                main_record.branch
-            ),
-        });
-    }
-
-    let verified_main = verify_commit(
-        &snapshot.main_worktree,
-        &main_head,
-        "verify main branch commit",
-    )?;
-    if !verified_main.status.success() {
-        if verified_main.status.code() == Some(1) {
-            return Err(DefaultBranchUnavailable::UnbornMainHead {
-                head_ref: main_head,
-            });
-        }
-        return Err(unsupported_from_output(
-            "verify main branch commit",
-            &verified_main,
-        ));
-    }
-
-    let upstream = upstream_field(
-        &snapshot.main_worktree,
-        "%(upstream:remotename)",
-        &main_head,
-        "resolve main upstream remote",
-    )?;
-    let upstream = upstream.as_str();
-
-    let mut remotes = Vec::with_capacity(2);
-    if !upstream.is_empty() && upstream != "." {
-        remotes.push(upstream.to_owned());
-    }
-    if !remotes.iter().any(|remote| remote == "origin") {
-        remotes.push("origin".into());
-    }
+    let remotes = authority_remotes(snapshot)?;
 
     let mut dangling = None;
     let mut unanswered = Vec::with_capacity(remotes.len());
@@ -1525,6 +1439,209 @@ fn resolve_with(
         return Ok(fallback);
     }
     Err(DefaultBranchUnavailable::NoCandidate { remotes })
+}
+
+/// Phase 23's refusals for an attached main checkout: its symbolic HEAD must
+/// name a local branch that matches the inventory, else MalformedMainHead, and
+/// that branch must have a commit, else UnbornMainHead. A main checkout Git
+/// reports as detached here, `symbolic-ref` exit 1, is not refused: it is off
+/// the default branch like any other detached checkout.
+fn check_attached_main(
+    snapshot: &RepositorySnapshot,
+    main_record: &WorktreeRecord,
+) -> std::result::Result<(), DefaultBranchUnavailable> {
+    let symbolic = git_probe(
+        &snapshot.main_worktree,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new("HEAD"),
+        ],
+        "main HEAD symbolic-ref",
+    )?;
+    if !symbolic.status.success() {
+        if symbolic.status.code() == Some(1) {
+            return Ok(());
+        }
+        return Err(unsupported_from_output("main HEAD symbolic-ref", &symbolic));
+    }
+    let main_head = utf8_line(&symbolic.stdout, "main HEAD symbolic-ref")?;
+    let branch_name = main_head
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty());
+    if branch_name.is_none() || main_record.branch.as_deref() != Some(main_head.as_str()) {
+        return Err(DefaultBranchUnavailable::MalformedMainHead {
+            detail: format!(
+                "symbolic HEAD {main_head} does not match inventory branch {:?}",
+                main_record.branch
+            ),
+        });
+    }
+
+    let verified_main = verify_commit(
+        &snapshot.main_worktree,
+        &main_head,
+        "verify main branch commit",
+    )?;
+    if !verified_main.status.success() {
+        if verified_main.status.code() == Some(1) {
+            return Err(DefaultBranchUnavailable::UnbornMainHead {
+                head_ref: main_head,
+            });
+        }
+        return Err(unsupported_from_output(
+            "verify main branch commit",
+            &verified_main,
+        ));
+    }
+    Ok(())
+}
+
+/// The remotes a resolve consults, in order. A repository-level fact: it reads
+/// only local config and refs, never any worktree's HEAD (review 24-03 HIGH).
+///
+/// This is Phase 23's ratified order, "the main branch's upstream remote,
+/// then origin", with "the main branch" read as the repository's default
+/// local branch rather than whatever the main checkout has checked out:
+///
+/// 1. The anchor is `origin` when it is configured, else the only configured
+///    remote when exactly one exists, else `origin`, which the evidence loop
+///    then reports as not asked, as before.
+/// 2. The anchor's candidate branch is the branch its recorded
+///    `refs/remotes/<anchor>/HEAD` names when that is a symbolic ref inside
+///    the anchor's namespace, else `main`, then `master`, when
+///    `refs/remotes/<anchor>/<name>` exists.
+/// 3. When a local branch of the candidate's name exists and its configured
+///    upstream remote is neither `.` nor the anchor, that remote comes first.
+/// 4. The anchor follows, and `origin` is appended last when not yet listed.
+///
+/// An explicit refresh that rewrites `refs/remotes/<anchor>/HEAD` can change
+/// the candidate, and with it which remote is asked first. That is intended:
+/// the remote is authoritative (Phase 23, orchestrator ruling on review 24-03
+/// cycle 2). A `git switch` alone never changes this list.
+fn authority_remotes(
+    snapshot: &RepositorySnapshot,
+) -> std::result::Result<Vec<String>, DefaultBranchUnavailable> {
+    let repo = &snapshot.main_worktree;
+    let configured = configured_remotes(repo)?;
+    let anchor = if configured.iter().any(|remote| remote == "origin") {
+        "origin".to_owned()
+    } else if let [only] = configured.as_slice() {
+        only.clone()
+    } else {
+        "origin".to_owned()
+    };
+
+    let mut remotes = Vec::with_capacity(3);
+    if let Some(candidate) = anchor_candidate(repo, &anchor)? {
+        if let Some(upstream) = branch_upstream_remote(repo, &candidate)? {
+            if upstream != "." && upstream != anchor {
+                remotes.push(upstream);
+            }
+        }
+    }
+    remotes.push(anchor);
+    if !remotes.iter().any(|remote| remote == "origin") {
+        remotes.push("origin".into());
+    }
+    Ok(remotes)
+}
+
+/// Every configured remote's name, as `git remote` lists them.
+fn configured_remotes(repo: &Path) -> std::result::Result<Vec<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "list configured remotes";
+    let listed = git_probe(repo, &[OsStr::new("remote")], OPERATION)?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    let text = std::str::from_utf8(&listed.stdout).map_err(|error| {
+        DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: format!("non-UTF-8 remote name: {error}"),
+        }
+    })?;
+    Ok(text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The branch `anchor`'s recorded HEAD names, read without verifying it,
+/// else `main`, then `master`, when that tracking ref exists. `None` when
+/// neither gives a name.
+fn anchor_candidate(
+    repo: &Path,
+    anchor: &str,
+) -> std::result::Result<Option<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "read anchor remote HEAD";
+    let remote_head = format!("refs/remotes/{anchor}/HEAD");
+    let symbolic = git_probe(
+        repo,
+        &[
+            OsStr::new("symbolic-ref"),
+            OsStr::new("-q"),
+            OsStr::new(&remote_head),
+        ],
+        OPERATION,
+    )?;
+    if symbolic.status.success() {
+        let target = utf8_line(&symbolic.stdout, OPERATION)?;
+        let prefix = format!("refs/remotes/{anchor}/");
+        if let Some(branch) = target.strip_prefix(&prefix).filter(|name| !name.is_empty()) {
+            return Ok(Some(branch.to_owned()));
+        }
+    } else if symbolic.status.code() != Some(1) {
+        return Err(unsupported_from_output(OPERATION, &symbolic));
+    }
+    for name in ["main", "master"] {
+        let tracking = format!("refs/remotes/{anchor}/{name}");
+        if exact_tracking_ref(repo, &tracking)? == TrackingRef::Present {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// The configured upstream remote of local branch `branch`, read from the
+/// exact ref `refs/heads/<branch>` only, so a branch whose name extends it is
+/// never read. `None` when that branch does not exist or has no upstream.
+fn branch_upstream_remote(
+    repo: &Path,
+    branch: &str,
+) -> std::result::Result<Option<String>, DefaultBranchUnavailable> {
+    const OPERATION: &str = "resolve default branch upstream remote";
+    let local_ref = format!("refs/heads/{branch}");
+    let listed = git_probe(
+        repo,
+        &[
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(refname)%00%(upstream:remotename)"),
+            OsStr::new("--"),
+            OsStr::new(&local_ref),
+        ],
+        OPERATION,
+    )?;
+    if !listed.status.success() {
+        return Err(unsupported_from_output(OPERATION, &listed));
+    }
+    let Some(field) = exact_ref_field(&listed.stdout, &local_ref) else {
+        return Ok(None);
+    };
+    let remote = std::str::from_utf8(field)
+        .map_err(|error| DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: error.to_string(),
+        })?
+        .trim_end_matches('\r');
+    if remote.contains('\0') {
+        return Err(DefaultBranchUnavailable::UnsupportedCommand {
+            operation: OPERATION,
+            detail: "malformed upstream output".into(),
+        });
+    }
+    Ok((!remote.is_empty()).then(|| remote.to_owned()))
 }
 
 /// Step 2 of the precedence contract: decide on a remote's recorded HEAD alone.
@@ -2701,6 +2818,12 @@ pub enum EnsureDefaultWorktreeError {
     /// The default branch is checked out in a worktree another workspace
     /// manages. See [`ManagedScope`].
     HeldByOtherWorkspace(HeldBranch),
+    /// A worktree of this workspace has the default branch, but Git records
+    /// it as locked, or as missing and prunable, so it cannot be reused.
+    HolderUnavailable {
+        path: PathBuf,
+        locked: bool,
+    },
     CreateParent {
         path: PathBuf,
         source: std::io::Error,
@@ -2712,6 +2835,13 @@ pub enum EnsureDefaultWorktreeError {
     },
     Discovery(RepositoryDiscoveryError),
     Verification(String),
+    /// A step after a successful `git worktree add` failed, and the plain
+    /// `git worktree remove` that compensates it failed too, so a worktree
+    /// remains at `path`. `detail` is the original failure's Display.
+    Uncompensated {
+        path: PathBuf,
+        detail: String,
+    },
 }
 
 impl fmt::Display for EnsureDefaultWorktreeError {
@@ -2723,6 +2853,21 @@ impl fmt::Display for EnsureDefaultWorktreeError {
                 path.display()
             ),
             Self::HeldByOtherWorkspace(held) => write!(f, "{held}"),
+            Self::HolderUnavailable { path, locked: true } => write!(
+                f,
+                "the default branch is checked out in {}, which is locked; unlock it with git \
+                 worktree unlock to use it",
+                path.display()
+            ),
+            Self::HolderUnavailable {
+                path,
+                locked: false,
+            } => write!(
+                f,
+                "the default branch is checked out in {}, which is missing and prunable; \
+                 restore the folder or run git worktree prune",
+                path.display()
+            ),
             Self::CreateParent { path, source } => {
                 write!(
                     f,
@@ -2740,6 +2885,12 @@ impl fmt::Display for EnsureDefaultWorktreeError {
             Self::Verification(detail) => {
                 write!(f, "created worktree failed verification: {detail}")
             }
+            Self::Uncompensated { path, detail } => write!(
+                f,
+                "the default worktree created at {} could not be removed after {detail}; \
+                 remove that folder with git worktree remove",
+                path.display()
+            ),
         }
     }
 }
@@ -2754,31 +2905,108 @@ impl std::error::Error for EnsureDefaultWorktreeError {
     }
 }
 
+/// Who has a repository's default branch checked out, read from one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultHolder {
+    /// The main worktree is on the default branch.
+    Main(WorktreeRecord),
+    /// A linked worktree of this workspace is on the default branch and Git
+    /// records it neither locked nor prunable.
+    Linked(WorktreeRecord),
+    /// A linked worktree of this workspace is on the default branch, but Git
+    /// records it as locked (`locked` true) or as missing and prunable.
+    Unusable {
+        record: WorktreeRecord,
+        locked: bool,
+    },
+    /// Another workspace's managed worktree has the default branch.
+    Held(HeldBranch),
+    /// No worktree has the default branch.
+    Vacant,
+}
+
+/// Find who holds `default` in `snapshot`, without running Git.
+///
+/// The main worktree is asked first, then the first linked record on the
+/// branch; bare records are ignored. Another workspace's record is `Held`,
+/// checked before usability, so a foreign worktree is never described as
+/// ours. A linked record Git reports locked or prunable is `Unusable`, never
+/// `Linked`, because reconciliation would refuse to open it. This is the one
+/// reuse check: [`ensure_default_worktree`] and the default-row transition
+/// both call it, so creation and the transition never disagree on who holds
+/// the default branch.
+pub fn find_default_holder(
+    snapshot: &RepositorySnapshot,
+    default: &DefaultBranch,
+    scope: &ManagedScope,
+) -> DefaultHolder {
+    let on_default = |record: &&WorktreeRecord| {
+        !record.bare && record.branch.as_deref() == Some(default.local_ref.as_str())
+    };
+    if let Some(main) = snapshot.worktrees.first().filter(on_default) {
+        return DefaultHolder::Main(main.clone());
+    }
+    let Some(linked) = snapshot.worktrees.iter().skip(1).find(on_default) else {
+        return DefaultHolder::Vacant;
+    };
+    if let Some(held) = scope.held_elsewhere(&default.local_branch, &linked.path) {
+        return DefaultHolder::Held(held);
+    }
+    if linked.locked || linked.prunable {
+        return DefaultHolder::Unusable {
+            record: linked.clone(),
+            locked: linked.locked,
+        };
+    }
+    DefaultHolder::Linked(linked.clone())
+}
+
 /// Reuse or create the exact verified default checkout without changing the main checkout.
+///
+/// Once `git worktree add` has succeeded, any later failure removes that
+/// worktree again with plain `git worktree remove` before the error returns;
+/// when that removal fails too, the error is
+/// [`EnsureDefaultWorktreeError::Uncompensated`] naming the path, so no error
+/// path leaves an unreported worktree behind.
 ///
 /// A linked worktree on the default branch that another workspace manages is
 /// refused, never reused: `scope` says which managed directories are not ours.
+/// One of ours that Git records as locked or prunable is refused too, as
+/// [`EnsureDefaultWorktreeError::HolderUnavailable`].
 pub fn ensure_default_worktree(
     snapshot: &RepositorySnapshot,
     default: &DefaultBranch,
     managed_path: &Path,
     scope: &ManagedScope,
 ) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
-    if let Some(main) = snapshot.worktrees.first() {
-        if main.branch.as_deref() == Some(default.local_ref.as_str()) {
-            return Ok(DefaultWorktreeOutcome::Main(main.clone()));
+    ensure_default_worktree_with_post_add_hook(snapshot, default, managed_path, scope, |_| Ok(()))
+}
+
+/// [`ensure_default_worktree`] with `after_add` run right after a successful
+/// `git worktree add`, with the managed path. Its error is treated like a
+/// verification failure. The test seam for compensation at the add boundary.
+pub(crate) fn ensure_default_worktree_with_post_add_hook(
+    snapshot: &RepositorySnapshot,
+    default: &DefaultBranch,
+    managed_path: &Path,
+    scope: &ManagedScope,
+    after_add: impl FnOnce(&Path) -> std::result::Result<(), EnsureDefaultWorktreeError>,
+) -> std::result::Result<DefaultWorktreeOutcome, EnsureDefaultWorktreeError> {
+    match find_default_holder(snapshot, default, scope) {
+        DefaultHolder::Main(record) => return Ok(DefaultWorktreeOutcome::Main(record)),
+        DefaultHolder::Linked(record) => {
+            return Ok(DefaultWorktreeOutcome::ExistingLinked(record));
         }
-    }
-    if let Some(linked) = snapshot
-        .worktrees
-        .iter()
-        .skip(1)
-        .find(|record| record.branch.as_deref() == Some(default.local_ref.as_str()))
-    {
-        if let Some(held) = scope.held_elsewhere(&default.local_branch, &linked.path) {
+        DefaultHolder::Unusable { record, locked } => {
+            return Err(EnsureDefaultWorktreeError::HolderUnavailable {
+                path: record.path,
+                locked,
+            });
+        }
+        DefaultHolder::Held(held) => {
             return Err(EnsureDefaultWorktreeError::HeldByOtherWorkspace(held));
         }
-        return Ok(DefaultWorktreeOutcome::ExistingLinked(linked.clone()));
+        DefaultHolder::Vacant => {}
     }
     if managed_path.exists() {
         return Err(EnsureDefaultWorktreeError::PathCollision(
@@ -2843,34 +3071,53 @@ pub fn ensure_default_worktree(
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-
-    let fresh = discover_repository(managed_path).map_err(EnsureDefaultWorktreeError::Discovery)?;
-    let canonical_managed =
-        managed_path
-            .canonicalize()
-            .map_err(|source| EnsureDefaultWorktreeError::CreateParent {
+    // Git add is the commit boundary (review 24-03 HIGH), as in
+    // activate_branch_worktree: every later failure, discovery,
+    // canonicalization or verification, removes the worktree just added with
+    // plain `git worktree remove`, never forced and never deleting a branch,
+    // before the error returns.
+    let verified = (|| {
+        after_add(managed_path)?;
+        let fresh =
+            discover_repository(managed_path).map_err(EnsureDefaultWorktreeError::Discovery)?;
+        let canonical_managed = managed_path.canonicalize().map_err(|source| {
+            EnsureDefaultWorktreeError::CreateParent {
                 path: managed_path.to_path_buf(),
                 source,
-            })?;
-    if fresh.common_dir != snapshot.common_dir {
-        return Err(EnsureDefaultWorktreeError::Verification(
-            "repository common directory changed".into(),
-        ));
+            }
+        })?;
+        if fresh.common_dir != snapshot.common_dir {
+            return Err(EnsureDefaultWorktreeError::Verification(
+                "repository common directory changed".into(),
+            ));
+        }
+        if fresh.selected_worktree.path != canonical_managed {
+            return Err(EnsureDefaultWorktreeError::Verification(
+                "selected path does not match the managed allocation".into(),
+            ));
+        }
+        if fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str()) {
+            return Err(EnsureDefaultWorktreeError::Verification(format!(
+                "expected branch {}, observed {:?}",
+                default.local_ref, fresh.selected_worktree.branch
+            )));
+        }
+        Ok(fresh)
+    })();
+    match verified {
+        Ok(fresh) => Ok(DefaultWorktreeOutcome::CreatedManaged(
+            fresh.selected_worktree,
+        )),
+        Err(error) => {
+            if remove_added_worktree(&snapshot.main_worktree, managed_path).is_err() {
+                return Err(EnsureDefaultWorktreeError::Uncompensated {
+                    path: managed_path.to_path_buf(),
+                    detail: error.to_string(),
+                });
+            }
+            Err(error)
+        }
     }
-    if fresh.selected_worktree.path != canonical_managed {
-        return Err(EnsureDefaultWorktreeError::Verification(
-            "selected path does not match the managed allocation".into(),
-        ));
-    }
-    if fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str()) {
-        return Err(EnsureDefaultWorktreeError::Verification(format!(
-            "expected branch {}, observed {:?}",
-            default.local_ref, fresh.selected_worktree.branch
-        )));
-    }
-    Ok(DefaultWorktreeOutcome::CreatedManaged(
-        fresh.selected_worktree,
-    ))
 }
 
 /// Git-verified classification of one literal local branch request.
@@ -5364,10 +5611,11 @@ mod tests {
         RepositoryDiscoveryError, RepositorySnapshot,
     };
     use super::{
-        apply_default_branch_proposal, exact_tracking_ref, observe_head, parse_git_version,
-        propose_remote_default_branch, record_remote_head, repository_identity,
-        supports_symref_update, valid_remote_branch, DefaultBranchSource, ObservedHead,
-        RemoteQuery, RemoteSilence, TrackingRef, BETWEEN_HEAD_READS,
+        apply_default_branch_proposal, ensure_default_worktree_with_post_add_hook,
+        exact_tracking_ref, observe_head, parse_git_version, propose_remote_default_branch,
+        record_remote_head, repository_identity, supports_symref_update, valid_remote_branch,
+        DefaultBranchSource, ObservedHead, RemoteQuery, RemoteSilence, TrackingRef,
+        BETWEEN_HEAD_READS,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -5729,19 +5977,173 @@ mod tests {
     mod default_branch {
         use super::*;
 
+        /// Phase 23's order, the main branch's upstream remote before origin,
+        /// read with "the main branch" as the repository's default local
+        /// branch, the one origin's recorded HEAD names, never as whatever
+        /// the main checkout has checked out (review 24-03 HIGH). Inverted
+        /// from `main_upstream_remote_wins_and_slash_branch_is_preserved`,
+        /// which set the upstream on the checked-out `topic`.
         #[test]
-        fn main_upstream_remote_wins_and_slash_branch_is_preserved() {
+        fn default_branch_upstream_remote_wins_and_slash_branch_is_preserved() {
             let fixture = GitFixture::new();
             let repo = fixture.repo("preferred");
             fixture.remote_head(&repo, "origin", "origin-default");
             fixture.remote_head(&repo, "upstream", "team/default");
-            fixture.set_main_upstream_remote(&repo, "upstream");
+            git_run(&repo, &["branch", "origin-default"]);
+            fixture.set_branch_upstream(&repo, "origin-default", "upstream", "team/default");
 
             let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
             assert_eq!(default.remote, "upstream");
             assert_eq!(default.local_branch, "team/default");
             assert_eq!(default.local_ref, "refs/heads/team/default");
             assert_eq!(default.remote_ref, "refs/remotes/upstream/team/default");
+
+            // The checked-out branch's upstream alone no longer decides.
+            let topic_only = fixture.repo("topic upstream only");
+            fixture.remote_head(&topic_only, "origin", "origin-default");
+            fixture.remote_head(&topic_only, "upstream", "team/default");
+            fixture.set_main_upstream_remote(&topic_only, "upstream");
+            let default =
+                resolve_default_branch(&discover_repository(&topic_only).unwrap()).unwrap();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "origin-default");
+        }
+
+        /// A real clone of an upstream on `main`, built under `name`.
+        fn clone_fixture(fixture: &GitFixture, name: &str) -> crate::testing::DefaultRowRepo {
+            let root = fixture.root.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            crate::testing::default_row_clone(&root)
+        }
+
+        /// A bare repository `<root>/<remote>.git` whose HEAD names `head`,
+        /// holding the clone's HEAD commit as `head` and as each of `also`,
+        /// added to `clone` as `remote`, fetched, and recorded as
+        /// `refs/remotes/<remote>/HEAD`, so this remote records its own
+        /// default beside origin's.
+        fn second_remote(root: &Path, clone: &Path, remote: &str, head: &str, also: &[&str]) {
+            let bare = root.join(format!("{remote}.git"));
+            std::fs::create_dir_all(&bare).unwrap();
+            git_run(&bare, &["init", "--bare", "-q", "-b", head]);
+            let url = bare.to_str().unwrap();
+            for branch in std::iter::once(&head).chain(also) {
+                let refspec = format!("HEAD:refs/heads/{branch}");
+                git_run(clone, &["push", "-q", url, &refspec]);
+            }
+            git_run(clone, &["remote", "add", remote, url]);
+            git_run(clone, &["fetch", "-q", remote]);
+            git_run(clone, &["remote", "set-head", remote, head]);
+            let recorded = format!("refs/remotes/{remote}/{head}");
+            assert_eq!(recorded_remote_head(clone, remote), (Some(0), recorded));
+        }
+
+        /// Both contacts resolve `remote`/`branch` in `repo`.
+        fn assert_resolves(repo: &Path, remote: &str, branch: &str, label: &str) {
+            for result in both_contacts(repo) {
+                let default = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(
+                    (default.remote.as_str(), default.local_branch.as_str()),
+                    (remote, branch),
+                    "{label}"
+                );
+            }
+        }
+
+        /// Two remotes whose recorded HEADs name different branches. No
+        /// checkout's HEAD decides which remote is asked, so switching the
+        /// main checkout to a branch that tracks the other remote, or
+        /// detaching it, leaves the default on origin's `main`, offline and
+        /// online (review 24-03 HIGH).
+        #[test]
+        fn remote_authority_ignores_the_main_checkout_head() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "two remotes");
+            second_remote(&repo.root, &repo.clone, "fork", "develop", &[]);
+            assert_eq!(
+                recorded_remote_head(&repo.clone, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
+
+            assert_resolves(&repo.clone, "origin", "main", "on main");
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "topic", "--track", "fork/develop"],
+            );
+            assert_eq!(
+                git_read(
+                    &repo.clone,
+                    &[
+                        "for-each-ref",
+                        "--format=%(upstream:remotename)",
+                        "refs/heads/topic"
+                    ]
+                ),
+                (Some(0), "fork".to_owned())
+            );
+            assert_resolves(&repo.clone, "origin", "main", "on a branch tracking fork");
+            git_run(&repo.clone, &["switch", "-q", "--detach"]);
+            assert_resolves(&repo.clone, "origin", "main", "detached");
+        }
+
+        /// The fork workflow: origin's recorded HEAD names `main`, the local
+        /// `main` tracks `upstream`, and upstream's recorded HEAD names
+        /// `trunk`. Phase 23's order asks the default branch's upstream
+        /// remote first, so the default is upstream's `trunk`, and it stays
+        /// there when the main checkout moves to a branch tracking origin or
+        /// detaches.
+        #[test]
+        fn remote_authority_prefers_the_default_branch_upstream() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "fork workflow");
+            second_remote(&repo.root, &repo.clone, "upstream", "trunk", &["main"]);
+            git_run(
+                &repo.clone,
+                &["branch", "-q", "--set-upstream-to", "upstream/main", "main"],
+            );
+
+            assert_resolves(&repo.clone, "upstream", "trunk", "on main");
+            git_run(
+                &repo.clone,
+                &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+            );
+            git_run(&repo.clone, &["fetch", "-q", "origin"]);
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "feature", "--track", "origin/feature"],
+            );
+            assert_resolves(
+                &repo.clone,
+                "upstream",
+                "trunk",
+                "on a branch tracking origin",
+            );
+            git_run(&repo.clone, &["switch", "-q", "--detach"]);
+            assert_resolves(&repo.clone, "upstream", "trunk", "detached");
+        }
+
+        /// RESEARCH Pitfall 7: the main checkout switching to a branch that
+        /// tracks origin leaves the resolved default exactly as it was.
+        #[test]
+        fn default_branch_survives_main_switch_to_a_tracking_branch() {
+            let fixture = GitFixture::new();
+            let repo = clone_fixture(&fixture, "tracking switch");
+            git_run(
+                &repo.clone,
+                &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+            );
+            git_run(&repo.clone, &["fetch", "-q", "origin"]);
+            let before =
+                resolve_default_branch(&discover_repository(&repo.clone).unwrap()).unwrap();
+            assert_eq!(
+                (before.remote.as_str(), before.local_branch.as_str()),
+                ("origin", "main")
+            );
+            git_run(
+                &repo.clone,
+                &["switch", "-q", "-c", "feature", "--track", "origin/feature"],
+            );
+            let after = resolve_default_branch(&discover_repository(&repo.clone).unwrap()).unwrap();
+            assert_eq!(after, before);
         }
 
         #[test]
@@ -6107,8 +6509,10 @@ mod tests {
             }
         }
 
-        /// Adjacency edge: the main branch's upstream remote is origin, so the
-        /// two candidate entries merge and origin is listed and asked once.
+        /// Adjacency edge: origin is listed and asked once. The checked-out
+        /// `topic` tracking origin no longer feeds the order (review 24-03
+        /// HIGH), and origin names no candidate branch here, so the list is
+        /// the anchor alone; the expectation is the same as before.
         #[test]
         fn origin_is_asked_once_when_it_is_also_the_upstream() {
             let fixture = GitFixture::new();
@@ -6410,16 +6814,34 @@ mod tests {
             ));
         }
 
+        /// A detached main checkout counts as off the default branch (phase 24
+        /// CONTEXT, Detached-main), so it no longer blocks resolution: with
+        /// a remote it resolves like an attached one, and without one it
+        /// gives the same NoCandidate an attached checkout gets. Inverted
+        /// from `detached_unborn_and_no_remote_are_unavailable`.
         #[test]
-        fn detached_unborn_and_no_remote_are_unavailable() {
+        fn unborn_and_no_remote_are_unavailable_and_detached_resolves() {
             let fixture = GitFixture::new();
 
             let detached = fixture.repo("detached");
             git_ok(&detached, &[OsStr::new("checkout"), OsStr::new("--detach")]);
             assert!(matches!(
                 resolve_default_branch(&discover_repository(&detached).unwrap()),
-                Err(DefaultBranchUnavailable::DetachedMainHead)
+                Err(DefaultBranchUnavailable::NoCandidate { .. })
             ));
+
+            let detached_with_remote = fixture.repo("detached with remote");
+            fixture.remote_head(&detached_with_remote, "origin", "trunk");
+            git_ok(
+                &detached_with_remote,
+                &[OsStr::new("checkout"), OsStr::new("--detach")],
+            );
+            let default =
+                resolve_default_branch(&discover_repository(&detached_with_remote).unwrap())
+                    .unwrap();
+            assert_eq!(default.remote, "origin");
+            assert_eq!(default.local_branch, "trunk");
+            assert_eq!(default.source, DefaultBranchSource::Recorded);
 
             let unborn = fixture.unborn_repo("unborn");
             assert!(matches!(
@@ -6707,24 +7129,37 @@ mod tests {
 
         /// A fresh repository for one row and one contact, in its own fixture
         /// directory, whose main branch's upstream remote is `upstream`.
+        ///
+        /// "The main branch" is the repository's default local branch, the
+        /// one origin's evidence names, never the checked-out `topic` (review
+        /// 24-03 HIGH). Every row's origin records or tracks `main`, so a
+        /// local `main` tracking `upstream` puts upstream first; the main
+        /// checkout stays on `topic`, whose upstream no longer counts.
         fn build_row(fixture: &GitFixture, row: &PrecedenceRow, contact: &str) -> PathBuf {
             let dir = format!("{}-{contact}", row.name);
             let repo = fixture.repo(format!("{dir}/repo"));
             let bare_dir = fixture.root.join(format!("{dir}/remotes"));
             build_remote(&repo, &bare_dir, "upstream", &row.upstream);
             build_remote(&repo, &bare_dir, "origin", &row.origin);
-            fixture.set_main_upstream_remote(&repo, "upstream");
+            git_run(&repo, &["branch", "main"]);
+            fixture.set_branch_upstream(&repo, "main", "upstream", "main");
             assert_eq!(
                 git_read(
                     &repo,
                     &[
                         "for-each-ref",
                         "--format=%(upstream:remotename)",
-                        "refs/heads/topic"
+                        "refs/heads/main"
                     ]
                 ),
                 (Some(0), "upstream".to_owned()),
-                "{}: the main branch's upstream remote must be upstream",
+                "{}: the default local branch's upstream remote must be upstream",
+                row.name
+            );
+            assert!(
+                row.origin.tracking.contains(&"main")
+                    || matches!(row.origin.recorded, Recorded::Verified("main")),
+                "{}: origin must name main for the local main to be the default branch",
                 row.name
             );
             for (remote, setup) in [("upstream", &row.upstream), ("origin", &row.origin)] {
@@ -7637,22 +8072,31 @@ mod tests {
             assert_eq!(recorded_remote_head(&repo, "origin").0, Some(1));
         }
 
-        /// Explicit Phase 23 exceptions: Phase 24 decides the detached case.
+        /// Phase 24 decides the detached case: a detached main checkout
+        /// resolves offline and online with the same remote order, and the
+        /// online answer is recorded. The unborn refusal is unchanged.
+        /// Inverted from `online_resolve_keeps_the_detached_and_unborn_main_refusals`.
         #[test]
-        fn online_resolve_keeps_the_detached_and_unborn_main_refusals() {
+        fn online_resolve_resolves_a_detached_main_and_keeps_the_unborn_refusal() {
             let fixture = GitFixture::new();
             let (detached, _) = fixture.pushed("detached online", "main");
             git_run(&detached, &["checkout", "-q", "--detach"]);
             let snapshot = discover_repository(&detached).unwrap();
+            let offline = resolve_default_branch(&snapshot).unwrap();
             assert_eq!(
-                resolve_default_branch(&snapshot),
-                Err(DefaultBranchUnavailable::DetachedMainHead)
+                (offline.remote.as_str(), offline.local_branch.as_str()),
+                ("origin", "main")
             );
+            let online = ask_and_apply(&snapshot, BOUND).unwrap();
             assert_eq!(
-                propose_remote_default_branch(&snapshot, &RemoteQuery::within(BOUND)).unwrap_err(),
-                DefaultBranchUnavailable::DetachedMainHead
+                (online.remote.as_str(), online.local_branch.as_str()),
+                ("origin", "main")
             );
-            assert_eq!(recorded_remote_head(&detached, "origin").0, Some(1));
+            assert_eq!(online.source, DefaultBranchSource::Remote);
+            assert_eq!(
+                recorded_remote_head(&detached, "origin"),
+                (Some(0), "refs/remotes/origin/main".to_owned())
+            );
 
             let unborn = fixture.unborn_repo("unborn online");
             let snapshot = discover_repository(&unborn).unwrap();
@@ -9331,6 +9775,98 @@ mod tests {
 
     mod default_worktree {
         use super::*;
+
+        /// A repository whose resolved default `main` is a local branch no
+        /// worktree holds: the main checkout stays on `topic`.
+        fn vacant_main_default(fixture: &GitFixture, name: &str) -> (PathBuf, DefaultBranch) {
+            let repo = fixture.repo(name);
+            git_ok(&repo, &[OsStr::new("branch"), OsStr::new("main")]);
+            fixture.remote_head(&repo, "origin", "main");
+            let default = resolve_default_branch(&discover_repository(&repo).unwrap()).unwrap();
+            assert_eq!(default.local_ref, "refs/heads/main");
+            (repo, default)
+        }
+
+        /// Review 24-03 HIGH: compensation starts at the add boundary. A
+        /// failure injected after `git worktree add` succeeded, before the
+        /// helper returns, removes that worktree with plain `git worktree
+        /// remove` and returns the injected error.
+        #[test]
+        fn ensure_default_compensates_a_failure_inside_the_helper() {
+            let fixture = GitFixture::new();
+            let (repo, default) = vacant_main_default(&fixture, "inner compensation");
+            let snapshot = discover_repository(&repo).unwrap();
+            let managed = fixture.root.join("inner-managed/primary-1");
+            let before = crate::testing::worktree_porcelain(&repo);
+
+            let error = ensure_default_worktree_with_post_add_hook(
+                &snapshot,
+                &default,
+                &managed,
+                &unscoped(),
+                |path| {
+                    assert!(path.is_dir(), "the hook runs after the add");
+                    Err(EnsureDefaultWorktreeError::Verification(
+                        "injected after add".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, EnsureDefaultWorktreeError::Verification(detail)
+                    if detail == "injected after add"),
+                "{error:?}"
+            );
+            assert!(!managed.exists(), "no worktree is left at the managed path");
+            assert_eq!(crate::testing::worktree_porcelain(&repo), before);
+            git_ok(
+                &repo,
+                &[
+                    OsStr::new("rev-parse"),
+                    OsStr::new("--verify"),
+                    OsStr::new("refs/heads/main^{commit}"),
+                ],
+            );
+        }
+
+        /// When the compensating plain removal fails too, here because the
+        /// new worktree holds an untracked file, the helper says so with
+        /// `Uncompensated` naming the managed path, and the worktree stays.
+        #[test]
+        fn ensure_default_compensates_reports_an_uncompensated_worktree() {
+            let fixture = GitFixture::new();
+            let (repo, default) = vacant_main_default(&fixture, "inner uncompensated");
+            let snapshot = discover_repository(&repo).unwrap();
+            let managed = fixture.root.join("inner-stranded/primary-1");
+
+            let error = ensure_default_worktree_with_post_add_hook(
+                &snapshot,
+                &default,
+                &managed,
+                &unscoped(),
+                |path| {
+                    std::fs::write(path.join("untracked"), b"retain me\n").unwrap();
+                    Err(EnsureDefaultWorktreeError::Verification(
+                        "injected after add".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, EnsureDefaultWorktreeError::Uncompensated { path, .. }
+                    if path == &managed),
+                "{error:?}"
+            );
+            let canonical = managed.canonicalize().unwrap();
+            assert!(discover_repository(&repo)
+                .unwrap()
+                .worktrees
+                .iter()
+                .any(|record| record.path == canonical));
+            assert!(managed.join("untracked").is_file());
+        }
 
         #[test]
         fn reuses_main_then_existing_linked_worktree() {

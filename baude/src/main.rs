@@ -618,8 +618,7 @@ fn main() -> Result<()> {
 
     let result = run(&mut terminal, &mut app, &mut timing);
 
-    app.save();
-    app.kill_all();
+    shut_down(&mut app);
     restore_terminal();
 
     // Print timing output if enabled
@@ -629,6 +628,14 @@ fn main() -> Result<()> {
     }
 
     result
+}
+
+/// What `main` does with the App once the loop has returned, by `q` or by
+/// an error: the last save, then every child stopped. The tests call it so
+/// a loop that failed is checked on this same path.
+pub(crate) fn shut_down(app: &mut App) {
+    app.save();
+    app.kill_all();
 }
 
 /// Result of one iteration of the main loop.
@@ -798,6 +805,12 @@ pub(crate) fn step_with<B: ratatui::backend::Backend>(
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    // Until restore has run, memory holds no loaded state, so no save may
+    // write it, including the exit save after a failed first draw (review
+    // 25 WR-02). A test that marks the first frame drawn by hand skips this.
+    if !*restore_started && !app.first_frame_drawn {
+        app.await_restore();
+    }
     app.tick();
 
     let area = terminal.get_frame().area();
@@ -809,6 +822,9 @@ where
     // This reduces CPU/battery use by gating terminal writes.
     if app.dirty {
         terminal.draw(|frame| ui::draw(frame, app))?;
+        // The only place a drawn frame is known: start the front status
+        // notice's time from it.
+        app.note_frame_drawn();
         app.dirty = false;
         drew = true;
 
@@ -2583,6 +2599,99 @@ mod keyboard_negotiation_tests {
             "a process of a runtime this test started outlived the test: {survivors:?} \
              in the sessions its runtimes led, {led:?}"
         );
+    }
+
+    /// Review 24-04 HIGH: a quiet `git switch` in the main checkout sets no
+    /// message, so only the default-row check can ask for a redraw. Drive the
+    /// real loop body until the app is idle, switch, and require a real
+    /// second frame that shows the new branch.
+    #[test]
+    fn default_row_tick_quiet_switch_draws_a_second_frame() {
+        use baude_core::testing::TestRedirect;
+        let tmp = baude_core::testing::FixtureRoot::new("baude-test-default-frame");
+        let _redirect = TestRedirect::new(&tmp);
+        let _identity = baude_core::workspace::override_for_test(
+            &baude_core::persist::Config {
+                workspace: Some("default-frame".to_string()),
+                ..baude_core::persist::Config::default()
+            },
+            None,
+        );
+        let repo = baude_core::testing::default_row_clone(&tmp);
+        let mut app = App::new(repo.clone.clone());
+        app.remote = None;
+        app.set_agent_cmd_for_test("sh -c 'trap \"\" HUP; sleep 30; true'");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(400, 40))
+            .expect("test terminal");
+        let (mut started, mut finished) = (false, false);
+        let first = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+            .expect("first step");
+        assert!(first.drew, "the first step draws");
+        assert!(
+            !app.sessions.is_empty(),
+            "restore admitted the launch directory"
+        );
+        // A waiting row's 1 Hz timer redraws on its own, and an archived
+        // one does not, so the running session is archived and the archive
+        // shown: its row still renders its live session's branch, and only
+        // the check can draw again.
+        app.show_archived = true;
+        for session in &mut app.sessions {
+            session.archived = true;
+            session.archived_by_user = true;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut quiet = 0;
+        while quiet < 5 {
+            if quiet == 0 {
+                // A message left to expire would draw a frame of its own.
+                app.message = None;
+            }
+            let s = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+                .expect("settle step");
+            quiet = if s.drew { 0 } else { quiet + 1 };
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup never settled"
+            );
+        }
+
+        baude_core::testing::git_in(&repo.clone, &["switch", "-q", "-c", "feature"]);
+        app.last_default_check_ms = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = step_with(&mut terminal, &mut app, &mut started, &mut finished, false)
+                .expect("step after the switch");
+            if s.drew {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a quiet main-checkout switch never drew a second frame"
+            );
+        }
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The status line names the selected row's live session branch; the
+        // sidebar is too narrow for it (CONTEXT Discretion-notice).
+        assert!(
+            rendered.contains("⎇ feature"),
+            "the second frame shows the main row on feature:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("main · "),
+            "the row is labelled as the main row:\n{rendered}"
+        );
+        crate::app::kill_all_and_reap(&mut app);
     }
 
     /// The sessions the agent and shell runtimes of `app` lead. A PTY child

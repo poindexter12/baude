@@ -1877,6 +1877,7 @@ mod tests {
                 path: PathBuf::from("/src/baude"),
             }],
             clearing_failures: Vec::new(),
+            primary_suppressed: Vec::new(),
         }
     }
 
@@ -2244,6 +2245,61 @@ mod tests {
         assert!(sparse.repositories[0].checkouts.is_empty());
         assert!(sparse.standalone.is_empty());
         assert_eq!(RemoteRows::default(), RemoteRows::default());
+    }
+
+    /// Phase 24 adds `repositories[].default` to `GET /rows`: the daemon's
+    /// `DefaultRowView`, null or a flat object in one of five states. This
+    /// client reads no part of it, and the additive field must not break the
+    /// parse it does do, in any state.
+    #[test]
+    fn remote_rows_parse_the_default_object() {
+        use baude_core::default_row::DefaultState;
+
+        let state = |value: DefaultState| serde_json::to_value(value).expect("a core state");
+        let defaults = [
+            serde_json::json!({"state": state(DefaultState::Checkout), "checkout_key": 10,
+                "branch": "main", "path": "/src/baude", "reason": null}),
+            serde_json::json!({"state": state(DefaultState::NotCreated), "checkout_key": null,
+                "branch": "main", "path": "/src/.baude-worktrees/main-12", "reason": null}),
+            serde_json::json!({"state": state(DefaultState::Held), "checkout_key": null,
+                "branch": "main", "path": null,
+                "reason": "branch main is checked out in workspace other's worktree /x"}),
+            serde_json::json!({"state": state(DefaultState::Unresolved), "checkout_key": 10,
+                "branch": null, "path": "/src/baude",
+                "reason": "no default branch: run git remote set-head origin -a"}),
+            serde_json::json!({"state": state(DefaultState::Removed), "checkout_key": null,
+                "branch": "main", "path": "/src/.baude-worktrees/main-12", "reason": null}),
+            serde_json::Value::Null,
+        ];
+        assert_eq!(
+            defaults[..5]
+                .iter()
+                .map(|default| default["state"].as_str().expect("a state name"))
+                .collect::<Vec<_>>(),
+            ["checkout", "not_created", "held", "unresolved", "removed"],
+            "the five states as GET /rows names them"
+        );
+
+        // The pinned body without its other unknown key, so `default` is the
+        // only field this client does not model.
+        let mut base: serde_json::Value =
+            serde_json::from_str(&rows_body()).expect("the pinned /rows body");
+        base["repositories"][0]
+            .as_object_mut()
+            .expect("a repository object")
+            .remove("not_yet_invented");
+        let expected: RemoteRows =
+            serde_json::from_value(base.clone()).expect("the pinned /rows body parses");
+        assert_eq!(expected.repositories[0].checkouts[0].session_id, Some(7));
+        for default in defaults {
+            let mut body = base.clone();
+            body["repositories"][0]["default"] = default.clone();
+            let rows: RemoteRows = serde_json::from_str(&body.to_string())
+                .unwrap_or_else(|error| panic!("/rows with default {default} parses: {error}"));
+            assert_eq!(rows, expected, "default {default}");
+            assert_eq!(rows.repositories[0].checkouts.len(), 2, "default {default}");
+            assert_eq!(rows.standalone.len(), 1, "default {default}");
+        }
     }
 
     #[test]

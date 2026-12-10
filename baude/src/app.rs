@@ -10,6 +10,10 @@ use ratatui::layout::Rect;
 
 use baude_core::backend;
 use baude_core::breadcrumbs::{FolderContext, LastSelected};
+use baude_core::default_row::{
+    self, DefaultDescription, DefaultFacts, DefaultOutcome, DefaultRow, DefaultState,
+    DefaultTransitionError, HeadFingerprint,
+};
 use baude_core::git;
 use baude_core::lifecycle::{self, LifecycleOutcome, RepositoryReservations};
 use baude_core::meta::{now_unix_ms, ClaudeMeta, RateWindow};
@@ -155,17 +159,6 @@ pub(crate) enum RestoreSite {
     LaunchDirectory,
 }
 
-fn require_same_checkout_path(checkout: &SavedCheckout, observed: &Path) -> Result<()> {
-    if checkout.observed_path.to_path_buf() != observed {
-        anyhow::bail!(
-            "refusing to transfer checkout ownership from {} to {}",
-            checkout.observed_path.to_path_buf().display(),
-            observed.display()
-        );
-    }
-    Ok(())
-}
-
 fn checkout_for_runtime(
     runtime_checkouts: &HashMap<CheckoutKey, u64>,
     runtime_id: u64,
@@ -291,7 +284,18 @@ pub enum SelId {
     Checkout(CheckoutKey),
     Standalone(StandaloneKey),
     Remote(u64),
+    /// A repository's pending default line (plan 24-05).
+    PendingDefault(RepositoryKey),
 }
+
+/// The plan 24-05 test seam run on a default worktree Enter just created.
+#[cfg(test)]
+type CreatedDefaultHook = Box<dyn FnOnce(&Path)>;
+
+/// The review 24 iteration 2 IN-01 test seam run on the state right before
+/// a failed restore write reverts what restore staged.
+#[cfg(test)]
+type RestoreRevertHook = Box<dyn FnOnce(&mut RepositoryState)>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SidebarRefusal {
@@ -318,6 +322,9 @@ enum SidebarRefusal {
     RemoteShell,
     RemoteEditor,
     RemoteGsd,
+    /// D or X on a pending default: there is no worktree to remove yet
+    /// (CONTEXT FU-4).
+    PendingDefaultRemove,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -373,6 +380,9 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         // A remote row takes the same action: the daemon that owns the row
         // previews and performs the removal (D-12).
         return match view.kind {
+            ActionKind::PendingDefault => {
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            }
             ActionKind::Remote
             | ActionKind::Repository
             | ActionKind::Main
@@ -399,11 +409,17 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
             ActionKind::Unavailable => SidebarAction::Refuse(SidebarRefusal::UnavailableRemove),
             ActionKind::Remote => SidebarAction::None,
             ActionKind::Managed => SidebarAction::Refuse(SidebarRefusal::UnmanagedRemove),
+            ActionKind::PendingDefault => {
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            }
         };
     }
     match key.code {
         KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteOpen,
+            // Creates a not-created default, or explains a held or
+            // unresolved one; `open_local_target` dispatches on its state.
+            ActionKind::PendingDefault => SidebarAction::Open,
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
             {
@@ -413,7 +429,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
             _ => SidebarAction::Open,
         },
         KeyCode::Char('w') => match view.kind {
-            ActionKind::Remote => SidebarAction::None,
+            ActionKind::Remote | ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Standalone => SidebarAction::Refuse(SidebarRefusal::StandaloneBranch),
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
@@ -425,6 +441,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('x') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteClose,
+            ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryClose),
             ActionKind::Unavailable
                 if view.capability == Some(lifecycle::LifecycleCapability::RetryRecovery) =>
@@ -437,6 +454,7 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('r') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteRestart,
+            ActionKind::PendingDefault => SidebarAction::None,
             _ if view.repository_parent => SidebarAction::RefreshDefault,
             _ => match view.capability {
                 Some(lifecycle::LifecycleCapability::RetryReopen) => SidebarAction::RetryReopen,
@@ -446,25 +464,29 @@ fn sidebar_action(view: ActionView, key: KeyEvent) -> SidebarAction {
         },
         KeyCode::Char('t') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteShell),
+            ActionKind::PendingDefault => SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryShell),
             _ if view.has_runtime => SidebarAction::Shell,
             _ => SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
         },
         KeyCode::Char('e') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteEditor),
+            ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Editor,
         },
         KeyCode::Char('i') => SidebarAction::Info,
         KeyCode::Char('v') => match view.kind {
-            ActionKind::Repository => SidebarAction::None,
+            ActionKind::Repository | ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Activity,
         },
         KeyCode::Char('g') => match view.kind {
             ActionKind::Remote => SidebarAction::Refuse(SidebarRefusal::RemoteGsd),
+            ActionKind::PendingDefault => SidebarAction::None,
             _ => SidebarAction::Gsd,
         },
         KeyCode::Char('a') => match view.kind {
             ActionKind::Remote => SidebarAction::RemoteArchive,
+            ActionKind::PendingDefault => SidebarAction::None,
             ActionKind::Repository => SidebarAction::Refuse(SidebarRefusal::RepositoryArchive),
             ActionKind::Unavailable => SidebarAction::Refuse(SidebarRefusal::UnavailableArchive),
             _ => SidebarAction::Archive,
@@ -590,13 +612,163 @@ enum PrimaryOpen {
     SaveOnly,
 }
 
-/// Which default branch `App::admit_with` derives the default row from.
+/// How `App::admit_with` came by the default branch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DefaultChoice {
-    /// Resolve offline: recorded HEAD, then main, then master; writes nothing.
+    /// Resolve offline: recorded HEAD, then main, then master; writes
+    /// nothing. A refusal makes the repository unavailable.
     Offline,
-    /// The default an online add just applied; admission takes it as is and
-    /// never resolves a second time.
-    Resolved(git::DefaultBranch),
+    /// An online add or the refresh repair has just recorded the remote's
+    /// answer. Admission resolves offline over the refs as recorded, never
+    /// from the online answer, so the TUI and the daemon converge (review
+    /// 24-03 cycle 2 HIGH); an offline failure then is an Unresolved default.
+    Recorded,
+}
+
+/// One repository's published default row: what the last transition
+/// decided, the fingerprint it was decided under, and when, in Unix
+/// milliseconds. A failure memo keeps the previous `row` and records the
+/// new fingerprint, so the same fingerprint is not gathered again until it
+/// changes or `default_row::DEFAULT_RECHECK_MS` passes.
+#[derive(Clone, Debug)]
+struct DefaultCacheEntry {
+    fingerprint: HeadFingerprint,
+    row: Option<DefaultRow>,
+    checked_at_ms: u64,
+}
+
+/// The default-row fields of one row as they were before a transition
+/// staged under restore's deferred write changed them, with the whole row
+/// before and right after, so the lifecycle the verified re-check lifted is
+/// reverted too (review 24 WR-06).
+#[derive(Clone, Debug)]
+struct StagedRowFields {
+    key: CheckoutKey,
+    role: CheckoutRole,
+    observed_branch: Option<String>,
+    session_branch: Option<String>,
+    before: Box<SavedCheckout>,
+    after: Box<SavedCheckout>,
+}
+
+/// A transition restore Phase A staged: published by
+/// `finish_restore_phase_a` only after its write succeeds, or dropped and
+/// reverted when that write fails for good (review 24-04 cycle 3 HIGH).
+#[derive(Clone, Debug)]
+struct DeferredDefault {
+    repository: RepositoryKey,
+    entry: DefaultCacheEntry,
+    messages: Vec<String>,
+    staged: Vec<StagedRowFields>,
+    adopted: Vec<CheckoutKey>,
+}
+
+/// Why a default-row transition was not applied. Every variant leaves the
+/// state and the live session branches as they were before it.
+#[derive(Debug)]
+enum DefaultApplyError {
+    /// The facts could not be gathered, the identity check included.
+    Gather(default_row::GatherDefaultError),
+    /// The transition or its verified re-check was refused by validation.
+    Transition(DefaultTransitionError),
+    /// The transition changed state and its save failed before replacement,
+    /// so memory was rolled back.
+    Save(persist::SaveError),
+}
+
+impl std::fmt::Display for DefaultApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gather(error) => write!(f, "{error}"),
+            Self::Transition(error) => write!(f, "{error}"),
+            Self::Save(error) => write!(f, "state not saved: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DefaultApplyError {}
+
+/// An applied transition and whether it changed the repository state.
+struct DefaultApplied {
+    outcome: DefaultOutcome,
+    changed: bool,
+}
+
+/// The rows of `repository` whose default-row fields, lifecycle, active
+/// intent or health differ between `before` and `after`, with their
+/// `before` values. `after` is the state once the verified re-check is
+/// recorded, so a row only that record touched is covered too.
+fn staged_default_fields(
+    before: &RepositoryState,
+    after: &RepositoryState,
+    repository: RepositoryKey,
+) -> Vec<StagedRowFields> {
+    before
+        .checkouts
+        .iter()
+        .filter(|old| old.repository_key == repository)
+        .filter_map(|old| {
+            let new = after.checkouts.iter().find(|row| row.key == old.key)?;
+            (new.role != old.role
+                || new.observed_branch != old.observed_branch
+                || new.session.branch != old.session.branch
+                || new.lifecycle() != old.lifecycle()
+                || new.active_intent() != old.active_intent()
+                || new.health() != old.health())
+            .then(|| StagedRowFields {
+                key: old.key,
+                role: old.role,
+                observed_branch: old.observed_branch.clone(),
+                session_branch: old.session.branch.clone(),
+                before: Box::new(old.clone()),
+                after: Box::new(new.clone()),
+            })
+        })
+        .collect()
+}
+
+/// Put row `staged.key` in `state` back to what it was before its staging,
+/// field group by field group, and only the groups the staging changed: the
+/// role, the branch (observed and session), and the lifecycle, active intent
+/// and health the verified re-check records together. A group the staging
+/// did not change keeps whatever the row holds now.
+///
+/// Returns false, having changed nothing for that row, when the row is gone
+/// or no longer holds what the staging left in a group the staging changed,
+/// because something else wrote over it since (review 24 iteration 3 WR-01).
+fn revert_staged_row(state: &mut RepositoryState, staged: &StagedRowFields) -> bool {
+    let (before, after) = (&*staged.before, &*staged.after);
+    let role_changed = before.role != after.role;
+    let branch_changed = before.observed_branch != after.observed_branch
+        || before.session.branch != after.session.branch;
+    let lift_changed = before.lifecycle() != after.lifecycle()
+        || before.active_intent() != after.active_intent()
+        || before.health() != after.health();
+    let Some(row) = state.checkouts.iter().find(|row| row.key == staged.key) else {
+        return false;
+    };
+    if (role_changed && row.role != after.role)
+        || (branch_changed
+            && (row.observed_branch != after.observed_branch
+                || row.session.branch != after.session.branch))
+    {
+        return false;
+    }
+    // Checks the lift group against `after` and puts it back in one step.
+    if lift_changed && !default_row::revert_reverified_lifecycle(state, staged.key, before, after) {
+        return false;
+    }
+    let Some(row) = state.checkouts.iter_mut().find(|row| row.key == staged.key) else {
+        return false;
+    };
+    if role_changed {
+        row.role = staged.role;
+    }
+    if branch_changed {
+        row.observed_branch = staged.observed_branch.clone();
+        row.session.branch = staged.session_branch.clone();
+    }
+    true
 }
 
 pub enum Modal {
@@ -738,11 +910,6 @@ impl RemoteRemovalWait {
     }
 }
 
-/// The footer a refreshed confirmation gets when the row set changed between
-/// the preview and the confirm. The local recheck says the same words.
-const REMOVAL_RECHECK_NOTICE: &str =
-    "rows changed since the preview; review the refreshed confirmation";
-
 /// One remote removal round trip in flight; polled from `tick`.
 struct PendingRemoteRemoval {
     wait: RemoteRemovalWait,
@@ -786,6 +953,11 @@ pub(crate) enum RemoveProjectError {
     /// The core refused or failed before any row dropped; every handle is
     /// back in the registry.
     Removal(baude_core::removal::RemovalError),
+    /// The confirm-time default-row transition changed the roles and its
+    /// save failed before replacement, so memory was rolled back and the
+    /// row would read as the default again: nothing is deleted or
+    /// suppressed (review 24-04 cycle 3 HIGH).
+    Persistence(String),
 }
 
 impl std::fmt::Display for RemoveProjectError {
@@ -793,6 +965,9 @@ impl std::fmt::Display for RemoveProjectError {
         match self {
             Self::Reservation(detail) => write!(f, "repository is busy: {detail}"),
             Self::Removal(error) => write!(f, "{error}"),
+            Self::Persistence(error) => {
+                write!(f, "state not saved: {error}; {PERSISTENCE_ACTION_REFUSAL}")
+            }
         }
     }
 }
@@ -853,6 +1028,37 @@ pub struct App {
     sidebar_key_gate: SidebarKeyGate,
     pub modal: Modal,
     pub message: Option<(String, u64)>,
+    /// The v3 migration's announcement, `MigrationReport::message()`
+    /// verbatim, held from `restore()` until restore has finished, Phase A's
+    /// write and Phase B's last release included, then queued once by
+    /// `queue_restore_notices` (D-ANNOUNCE).
+    migration_message: Option<String>,
+    /// The latest restore error, kept apart from progress, so a later
+    /// successful release's `restoring k/N` cannot hide it and it is drawn
+    /// ahead of the announcement. Written only by `note_restore_error`
+    /// (review L88@fdd35d1, L85@2c4a1bd).
+    restore_error: Option<String>,
+    /// Notices drawn on the status row ahead of `message`, front first.
+    ///
+    /// The announcement has a slot of its own because the one message slot
+    /// has many writers: `step_with` runs `tick` and `sync_sizes` before
+    /// each draw and handles events after it, and each can call
+    /// `set_message`, so a text put there can be replaced before any frame
+    /// shows it. A notice instead holds the row for `MESSAGE_TTL_MS`
+    /// counted from the first frame that actually drew it, which only
+    /// `step_with` knows and reports through `note_frame_drawn`. A message
+    /// written meanwhile is kept and shown afterwards with a fresh TTL
+    /// (review L82@fdd35d1).
+    status_notices: std::collections::VecDeque<String>,
+    /// When the front notice was first drawn, from `note_frame_drawn`;
+    /// `None` until a frame shows it.
+    status_notice_drawn_at: Option<u64>,
+    /// Set by `age_status_notice_for_test`: the front notice's time is up.
+    /// A flag rather than moving `status_notice_drawn_at` back, because
+    /// `now_ms` counts from process start and early in a test process
+    /// there is no earlier time to move it to.
+    #[cfg(test)]
+    status_notice_aged_for_test: bool,
     pub should_quit: bool,
     pub launch_dir: PathBuf,
     config: Config,
@@ -938,12 +1144,42 @@ pub struct App {
     /// the one-shot status line that named the cause has expired (#71).
     persistence_block_reason: Option<String>,
     persistence_dirty: bool,
+    /// Set by the main loop until `restore()` has installed the loaded
+    /// state. Until then memory holds an empty state, and a save would
+    /// replace the user's file with it, at schema 4 with no migration or
+    /// backup, so every save is refused (review 25 WR-02).
+    awaiting_restore: bool,
     #[cfg(test)]
     persistence_root_for_test: Option<PathBuf>,
     #[cfg(test)]
     save_attempts_for_test: std::cell::Cell<usize>,
     #[cfg(test)]
     atomic_failure_for_test: Option<persist::AtomicFailure>,
+    /// Fails only the v3 migration's write, so a test can fail it and
+    /// Phase A's write independently (plan 25-04).
+    #[cfg(test)]
+    migration_failure_for_test: Option<persist::AtomicFailure>,
+    /// Fails the Phase B release of the session with this name, exactly as
+    /// a failed PTY gate write is handled: the session is killed and the
+    /// release reports `injected release failure`. A release fails only when
+    /// that gate write fails, which no fixture can provoke reliably.
+    #[cfg(test)]
+    fail_release_for_test: Option<String>,
+    /// Runs on the path of a default worktree Enter just created, between
+    /// its creation and the save (plan 24-05 compensation-failure seam).
+    #[cfg(test)]
+    created_default_hook_for_test: Option<CreatedDefaultHook>,
+    /// Runs once, right after admission or a refresh has read the Git facts
+    /// its default-row transition decides from, so a test can land a
+    /// `git switch` after the facts were read (review 24 WR-04 seam).
+    #[cfg(test)]
+    after_default_facts_hook_for_test: Option<Box<dyn FnOnce()>>,
+    /// Runs once on the state, right before a failed restore write reverts
+    /// what restore staged, so a test can change a staged row in between
+    /// the way a runtime attaching to it would (review 24 iteration 2 IN-01
+    /// seam).
+    #[cfg(test)]
+    before_restore_revert_hook_for_test: Option<RestoreRevertHook>,
     #[cfg(test)]
     spawn_error_for_test: Option<String>,
     #[cfg(test)]
@@ -971,6 +1207,27 @@ pub struct App {
     restore_total: usize,
     restore_released: usize,
     restore_releasing: bool,
+    /// Sessions whose Phase B release failed. A failed gate write leaves the
+    /// PTY marked gated after the kill, so without this the next step would
+    /// find the same session first again, restore would never finish and
+    /// no later session would be released.
+    restore_release_failed: Vec<u64>,
+    /// When the last default-row check ran, in Unix milliseconds. Tests
+    /// reset it to 0 so the next tick checks at once.
+    pub(crate) last_default_check_ms: u64,
+    /// Each repository's published default row (plan 24-04). An entry is
+    /// written only by `publish_default`, or as a failure memo.
+    default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
+    /// Where the next default-row check starts in `first_seen_order`.
+    default_check_cursor: usize,
+    /// Transitions restore Phase A staged, published after its write.
+    deferred_default_publications: Vec<DeferredDefault>,
+    /// Why the v3 migration demoted or left each repository, the kind the
+    /// core reported and its reason, so `i` can show them on the
+    /// repository's own row even when no default line exists (MIGR-03,
+    /// review L93@82942f6, D-IN01). Cleared for a repository when a
+    /// published default differs from the cached one.
+    migration_notes: HashMap<RepositoryKey, (baude_core::migration::MigrationNoteKind, String)>,
 }
 
 /// Outer (bordered) rects for the claude pane and optional shell pane.
@@ -1196,6 +1453,12 @@ impl App {
             sidebar_key_gate: SidebarKeyGate::Idle,
             modal: Modal::None,
             message: None,
+            migration_message: None,
+            restore_error: None,
+            status_notices: std::collections::VecDeque::new(),
+            status_notice_drawn_at: None,
+            #[cfg(test)]
+            status_notice_aged_for_test: false,
             should_quit: false,
             launch_dir,
             auto_archive_ms: config.auto_archive_ms(),
@@ -1238,12 +1501,23 @@ impl App {
             persistence_blocked: false,
             persistence_block_reason: None,
             persistence_dirty: false,
+            awaiting_restore: false,
             #[cfg(test)]
             persistence_root_for_test: None,
             #[cfg(test)]
             save_attempts_for_test: std::cell::Cell::new(0),
             #[cfg(test)]
             atomic_failure_for_test: None,
+            #[cfg(test)]
+            migration_failure_for_test: None,
+            #[cfg(test)]
+            fail_release_for_test: None,
+            #[cfg(test)]
+            created_default_hook_for_test: None,
+            #[cfg(test)]
+            after_default_facts_hook_for_test: None,
+            #[cfg(test)]
+            before_restore_revert_hook_for_test: None,
             #[cfg(test)]
             spawn_error_for_test: None,
             #[cfg(test)]
@@ -1260,6 +1534,12 @@ impl App {
             restore_total: 0,
             restore_released: 0,
             restore_releasing: false,
+            restore_release_failed: Vec::new(),
+            last_default_check_ms: 0,
+            default_rows: HashMap::new(),
+            default_check_cursor: 0,
+            deferred_default_publications: Vec::new(),
+            migration_notes: HashMap::new(),
         }
     }
 
@@ -1287,6 +1567,12 @@ impl App {
     /// does not, and every refused action after it needs the cause on screen.
     pub fn persistence_blocked(&self) -> bool {
         self.persistence_blocked
+    }
+
+    /// Called by the main loop before restore has run: refuse every save
+    /// until `restore()` has installed the loaded state.
+    pub(crate) fn await_restore(&mut self) {
+        self.awaiting_restore = true;
     }
 
     pub fn hierarchy_rows(&self) -> Vec<LocalRow> {
@@ -1326,16 +1612,47 @@ impl App {
                 ))
             })
             .collect();
+        let defaults: HashMap<RepositoryKey, DefaultRow> = self
+            .default_rows
+            .iter()
+            .filter_map(|(key, entry)| entry.row.clone().map(|row| (*key, row)))
+            .collect();
         hierarchy::project_local_with_standalones(
             &self.repository_state,
             &decorations,
             &standalone_decorations,
+            &defaults,
         )
     }
 
     /// The rows the sidebar presents: `hierarchy_rows` minus archived
     /// children while the `z` reveal is off, minus rows outside the launch
     /// folder's context while the `f` reveal is off.
+    /// The default row the last published transition named for
+    /// `repository`, if any.
+    pub(crate) fn default_row(&self, repository: RepositoryKey) -> Option<&DefaultRow> {
+        self.default_rows
+            .get(&repository)
+            .and_then(|entry| entry.row.as_ref())
+    }
+
+    /// Make `repository`'s cached default due, so the next check gathers it
+    /// again, while keeping the row last decided for it, so the sidebar
+    /// never falls back to an unverified role in between (review 24 WR-02).
+    /// A repository no longer in state loses its entry.
+    pub(crate) fn forget_default_row(&mut self, repository: RepositoryKey) {
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if !known {
+            self.default_rows.remove(&repository);
+        } else if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = 0;
+        }
+    }
+
     pub fn visible_hierarchy_rows(&self) -> Vec<LocalRow> {
         hierarchy::scoped_rows(
             &self.hierarchy_rows(),
@@ -1351,7 +1668,7 @@ impl App {
             .hierarchy_rows()
             .iter()
             .filter(|row| match row {
-                LocalRow::Repository(_) => false,
+                LocalRow::Repository(_) | LocalRow::PendingDefault(_) => false,
                 LocalRow::Checkout(child) => child.status == hierarchy::LocalStatus::Archived,
                 LocalRow::Standalone(standalone) => {
                     standalone.status == hierarchy::LocalStatus::Archived
@@ -1383,6 +1700,14 @@ impl App {
                 }
                 _ => None,
             }),
+            SelId::PendingDefault(key) => {
+                self.hierarchy_rows().into_iter().find_map(|row| match row {
+                    LocalRow::PendingDefault(pending) if pending.repository_key == key => {
+                        Some(pending.actions)
+                    }
+                    _ => None,
+                })
+            }
             SelId::Remote(_) => Some(hierarchy::action_view(
                 hierarchy::ActionSelection::Remote,
                 true,
@@ -1393,7 +1718,7 @@ impl App {
 
     pub(crate) fn selected_repository(&self) -> Option<&SavedRepository> {
         let key = match self.selected_id? {
-            SelId::Repository(key) => key,
+            SelId::Repository(key) | SelId::PendingDefault(key) => key,
             SelId::Checkout(key) => {
                 self.repository_state
                     .checkouts
@@ -1623,6 +1948,9 @@ impl App {
                 "remote session — folder lives on the daemon host".into()
             }
             SidebarRefusal::RemoteGsd => "GSD view is for local sessions".into(),
+            SidebarRefusal::PendingDefaultRemove => format!(
+                "Cannot remove the default worktree of “{repository}”: it is not created yet, so there is nothing to remove. Press enter to create it."
+            ),
         };
         self.set_message(message);
     }
@@ -1632,6 +1960,7 @@ impl App {
             SelId::Repository(key) => SelectionTarget::Local(LocalRowId::Repository(key)),
             SelId::Checkout(key) => SelectionTarget::Local(LocalRowId::Checkout(key)),
             SelId::Standalone(key) => SelectionTarget::Local(LocalRowId::Standalone(key)),
+            SelId::PendingDefault(key) => SelectionTarget::Local(LocalRowId::PendingDefault(key)),
             SelId::Remote(id) => SelectionTarget::Remote(id),
         })
     }
@@ -1641,6 +1970,7 @@ impl App {
             SelectionTarget::Local(LocalRowId::Repository(key)) => SelId::Repository(key),
             SelectionTarget::Local(LocalRowId::Checkout(key)) => SelId::Checkout(key),
             SelectionTarget::Local(LocalRowId::Standalone(key)) => SelId::Standalone(key),
+            SelectionTarget::Local(LocalRowId::PendingDefault(key)) => SelId::PendingDefault(key),
             SelectionTarget::Remote(id) => SelId::Remote(id),
         });
     }
@@ -1665,6 +1995,20 @@ impl App {
     ) {
         self.repository_state = state;
         self.runtime_checkouts = runtime_checkouts;
+    }
+
+    /// Test-only: publish `row` as `repository`'s decided default, the way
+    /// a transition would, with a fingerprint of nothing.
+    #[cfg(test)]
+    pub(crate) fn set_default_row_for_test(&mut self, repository: RepositoryKey, row: DefaultRow) {
+        self.default_rows.insert(
+            repository,
+            DefaultCacheEntry {
+                fingerprint: default_row::head_fingerprint(Path::new("/nonexistent-common-dir")),
+                row: Some(row),
+                checked_at_ms: now_unix_ms(),
+            },
+        );
     }
 
     /// Freshest account rate-limit windows across all sessions (they're
@@ -1741,7 +2085,71 @@ impl App {
             });
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
-            Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
+            Ok(LoadOutcome::Current(state)) => state.state,
+            // A v2 file migrates here, before Phase A defers any save and
+            // before every recovery, so nothing can stamp schema 4 without
+            // the default-row migration (RESEARCH Pitfall 1). The core writes
+            // the staged file itself: a save closure over
+            // save_durable_status could return Ok while only deferring.
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => {
+                #[cfg(test)]
+                let migrated = baude_core::migration::migrate_default_rows_for_test(
+                    &source,
+                    self.migration_failure_for_test.take(),
+                );
+                #[cfg(not(test))]
+                let migrated = baude_core::migration::migrate_default_rows(&source);
+                match migrated {
+                    Ok(report) => {
+                        // The write committed but its durability is not
+                        // confirmed: the dirt refuses lifecycle actions, so
+                        // its reason and the file it names are drawn ahead
+                        // of the announcement (review 25 WR-01).
+                        if let Some(degraded) = &report.degraded {
+                            self.persistence_dirty = true;
+                            self.note_restore_error(format!(
+                                "state migration wrote {} but could not confirm it is durable: \
+                                 {degraded}",
+                                source.state_path().display()
+                            ));
+                        }
+                        // The migration's own facts decide the default rows
+                        // at once, so neither Phase A's reopen nor the next
+                        // check gathers this repository again.
+                        self.seed_migrated_defaults(&report);
+                        self.migration_message = Some(report.message());
+                        report.state
+                    }
+                    Err(error) => {
+                        // Memory keeps the loaded schema 3 rows; nothing saves
+                        // this session and nothing is restored, so no cache
+                        // entry, left reason or announcement is published.
+                        self.repository_state = source.file().state.clone();
+                        // Say the file is still at schema 3 only when that is
+                        // proven, and name the file the loader read: the legacy
+                        // un-suffixed state.json when no per-workspace file
+                        // existed, never a primary file the migration has not
+                        // created. An unconfirmed write says only what is known
+                        // (review L34@fdd35d1, L36@2c4a1bd).
+                        let reason = if error.still_schema3() {
+                            format!(
+                                "persistence is blocked: {error}; {} is still at schema 3 \
+                                 and the next start retries the migration",
+                                source.source_path().display()
+                            )
+                        } else {
+                            format!(
+                                "persistence is blocked: {error}; \
+                                 restart baude to load the state file as it is on disk"
+                            )
+                        };
+                        self.persistence_blocked = true;
+                        self.persistence_block_reason = Some(reason.clone());
+                        self.set_message(reason);
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 // A held lock is a live neighbour, not a damaged file: say so,
                 // and never send the user off to repair healthy state (#71).
@@ -1764,21 +2172,25 @@ impl App {
                 return;
             }
         };
+        // The loaded state is installed, so saves may write it.
+        self.awaiting_restore = false;
         // Restore Phase A begins: every save below is deferred into one write.
         self.deferring_saves = true;
+        // Every restore error from here on goes through `note_restore_error`,
+        // so the queue that clears the message slot cannot erase it.
         if let Err(error) = self.reconcile_teardown_recoveries() {
-            self.set_message(format!("teardown recovery: {error}"));
+            self.note_restore_error(format!("teardown recovery: {error}"));
         }
         if let Err(error) = self.reconcile_activation_recoveries() {
-            self.set_message(format!("activation recovery: {error}"));
+            self.note_restore_error(format!("activation recovery: {error}"));
         }
         if let Err(error) = self.restore_standalones() {
-            self.set_message(format!("standalone recovery: {error}"));
+            self.note_restore_error(format!("standalone recovery: {error}"));
         }
         let active = active_restore_checkouts(&self.repository_state);
         for key in active {
             if let Err(error) = self.ensure_primary(key) {
-                self.set_message(format!("restore primary: {error}"));
+                self.note_restore_error(format!("restore primary: {error}"));
             }
         }
         // Load this folder's breadcrumbs before admission so the launch
@@ -1807,7 +2219,7 @@ impl App {
                 now_ms(),
             );
             if let Some(note) = context.take_load_note() {
-                self.set_message(note);
+                self.note_restore_error(note);
             }
             self.folder_context = Some(context);
         }
@@ -1821,6 +2233,7 @@ impl App {
             // rather than taken into Phase A's one write where it stopped
             // every saved session with it (#92).
             let before = self.repository_state.clone();
+            let deferred_before = self.deferred_default_publications.clone();
             let admitted_before: Vec<u64> = self.sessions.iter().map(|s| s.id).collect();
             self.open_repo_session_via(launch.clone(), LocalAdmissionRoute::LaunchDirectory);
             if let Some(row) = self.contradiction_for_test(RestoreSite::LaunchDirectory) {
@@ -1833,7 +2246,9 @@ impl App {
             if let Err(refused) = keep_restore_transition(&mut self.repository_state, &row, before)
             {
                 self.stop_sessions_added_since(&admitted_before);
-                self.set_message(refused.to_string());
+                // The admission's staged defaults went with its state.
+                self.deferred_default_publications = deferred_before;
+                self.note_restore_error(refused.to_string());
             }
         }
         // Selection: the session last used from this folder when it is still
@@ -1860,7 +2275,13 @@ impl App {
     fn finish_restore_phase_a(&mut self) {
         self.deferring_saves = false;
         if self.deferred_save_pending.replace(false) {
-            if let Err(error) = self.save_durable_status() {
+            // Every Phase A caller took the deferred `Ok` as a landed write
+            // and cleared the dirt, a degraded migration's included. Only
+            // this write lands, so its outcome decides the flag (review 25
+            // WR-04).
+            let saved = self.save_durable_status();
+            self.persistence_dirty = saved.is_err();
+            if let Err(error) = saved {
                 // BL-07 backstop: a refusal that names one row costs that row.
                 // Stop it, disown its runtime record so the retry writes a
                 // state the save will take, and release the rest. A refusal
@@ -1877,11 +2298,13 @@ impl App {
                     }
                     if self.save_durable_status().is_err() {
                         isolated = None;
+                    } else {
+                        self.persistence_dirty = false;
                     }
                 }
                 match isolated {
                     Some(row) => {
-                        self.set_message(format!(
+                        self.note_restore_error(format!(
                             "restore save failed: {error}; {row} was stopped and the rest were restored"
                         ));
                         self.dirty = true;
@@ -1891,10 +2314,24 @@ impl App {
                         for session in self.sessions.iter_mut().filter(|s| s.is_gated()) {
                             session.kill();
                         }
+                        // Nothing staged here was written: drop the memo and
+                        // revert the default-row fields it staged, so no
+                        // cache entry or role names a default that is not
+                        // on disk (review 24-04 cycle 3 HIGH).
+                        #[cfg(test)]
+                        if let Some(hook) = self.before_restore_revert_hook_for_test.take() {
+                            hook(&mut self.repository_state);
+                        }
+                        // The migration's seeded entries are not in the memo,
+                        // so this leaves them alone: its write is on disk.
+                        // `migration_message` is kept too and is queued behind
+                        // this error, because no later migration would ever
+                        // announce a committed one (review L93@82942f6).
+                        self.revert_deferred_defaults();
                         self.restore_total = 0;
                         self.restore_released = 0;
                         self.restore_releasing = false;
-                        self.set_message(format!(
+                        self.note_restore_error(format!(
                             "restore save failed: {error}; {stopped} restored session(s) were stopped and none was released"
                         ));
                         self.dirty = true;
@@ -1903,9 +2340,13 @@ impl App {
                 }
             }
         }
+        // The one write, or its isolated retry, succeeded, or nothing was
+        // owed: publish what restore staged.
+        self.publish_deferred_defaults();
         let gated = self.sessions.iter().filter(|s| s.is_gated()).count();
         self.restore_total = gated;
         self.restore_released = 0;
+        self.restore_release_failed.clear();
         self.restore_releasing = gated > 0;
         // Phase B reports `restoring k/N` as it releases; with nothing gated
         // there is nothing new to draw, so leave `dirty` alone.
@@ -2007,21 +2448,44 @@ impl App {
             return false;
         }
         let mut failure = None;
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.is_gated()) {
-            if let Err(error) = session.release_gates() {
-                failure = Some((session.name.clone(), error.to_string()));
+        #[cfg(test)]
+        let injected = self.fail_release_for_test.clone();
+        let failed = &self.restore_release_failed;
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.is_gated() && !failed.contains(&s.id))
+        {
+            #[cfg(test)]
+            let released = if injected.as_deref() == Some(session.name.as_str()) {
+                Err(anyhow::anyhow!("injected release failure"))
+            } else {
+                session.release_gates()
+            };
+            #[cfg(not(test))]
+            let released = session.release_gates();
+            if let Err(error) = released {
+                failure = Some((session.id, session.name.clone(), error.to_string()));
                 session.kill();
             }
             self.restore_released += 1;
         }
+        if let Some((id, _, _)) = &failure {
+            self.restore_release_failed.push(*id);
+        }
         let (released, total) = (self.restore_released, self.restore_total);
         match failure {
-            Some((name, error)) => self.set_message(format!(
+            Some((_, name, error)) => self.note_restore_error(format!(
                 "restoring {released}/{total}: could not start {name}: {error}"
             )),
+            // Progress goes to the message slot alone and never touches
+            // `restore_error`, so it cannot hide an earlier failure.
             None => self.set_message(format!("restoring {released}/{total}")),
         }
-        self.restore_releasing = self.sessions.iter().any(|s| s.is_gated());
+        self.restore_releasing = self
+            .sessions
+            .iter()
+            .any(|s| s.is_gated() && !self.restore_release_failed.contains(&s.id));
         self.dirty = true;
         self.restore_releasing
     }
@@ -2106,7 +2570,7 @@ impl App {
         hierarchy::visible_rows(&self.hierarchy_rows(), self.show_archived)
             .iter()
             .filter(|row| match row {
-                LocalRow::Repository(_) => false,
+                LocalRow::Repository(_) | LocalRow::PendingDefault(_) => false,
                 LocalRow::Checkout(child) => !context.contains(&LocalRowId::Checkout(child.key)),
                 LocalRow::Standalone(standalone) => {
                     !context.contains(&LocalRowId::Standalone(standalone.key))
@@ -2179,7 +2643,7 @@ impl App {
                     context.record_standalone(&saved.canonical_path, now_ms());
                 }
             }
-            SelId::Repository(_) | SelId::Remote(_) => {}
+            SelId::Repository(_) | SelId::Remote(_) | SelId::PendingDefault(_) => {}
         }
     }
 
@@ -2265,6 +2729,11 @@ impl App {
                 self.persistence_block_reason.clone().unwrap_or_else(|| {
                     "persistence is blocked after a state load failure".into()
                 })
+            )));
+        }
+        if self.awaiting_restore {
+            return Err(persist::SaveError::before_replacement(anyhow::anyhow!(
+                "state was never loaded, so nothing was saved"
             )));
         }
         if self.deferring_saves {
@@ -2684,8 +3153,19 @@ impl App {
     /// of an admission or a launch (D-09).
     fn lift_suppression(&mut self, path: &Path) {
         let key_path = suppression::lift_key(path);
-        if let Err(error) = suppression::lift(&persist::config_dir(), &key_path) {
-            self.set_message(format!("suppression lift failed: {error}"));
+        match suppression::lift(&persist::config_dir(), &key_path) {
+            // The entry recorded its repository by common directory, which
+            // this App does not read back, so every cached default is made
+            // due, each keeping its decided row: a lift is rare, and each
+            // repository is gathered again on its turn (review 24-03 MEDIUM,
+            // review 24 WR-02).
+            Ok(true) => {
+                for entry in self.default_rows.values_mut() {
+                    entry.checked_at_ms = 0;
+                }
+            }
+            Ok(false) => {}
+            Err(error) => self.set_message(format!("suppression lift failed: {error}")),
         }
     }
 
@@ -2701,7 +3181,9 @@ impl App {
         // derivation, so naming a removed primary's own folder derives it
         // again here.
         self.lift_suppression(path);
-        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen)
+        // The common directory is known only once `snapshot` is read, so no
+        // fingerprint can predate it; admission publishes its entry due.
+        self.admit_with(snapshot, DefaultChoice::Offline, PrimaryOpen::Reopen, None)
     }
 
     /// The repository row for `snapshot`'s common dir, pushed with health
@@ -2754,21 +3236,59 @@ impl App {
         }
     }
 
-    /// Admit an already discovered, already validated `snapshot` and derive
-    /// its default row from `default`. It never discovers again: the online
-    /// add passes the snapshot that passed its identity check (review 23-04).
-    /// Callers lift suppression first, so the lift still precedes the
-    /// removed-primary consult below.
+    /// Admit an already discovered, already validated `snapshot`: record its
+    /// repository row, sweep its existing worktrees, run the shared
+    /// default-row transition with its verified re-check, save once, then
+    /// open a row. It never discovers again: the online add passes the
+    /// snapshot that passed its identity check (review 23-04). Callers lift
+    /// suppression first.
+    ///
+    /// Admission never creates a worktree (CONTEXT Creation, Placement): an
+    /// existing worktree on the default branch is reused, otherwise the
+    /// default is not created until the user opens it (plan 24-05).
+    ///
+    /// The transition's default is the offline resolution over the refs as
+    /// recorded at this moment. An online add or the refresh repair passes
+    /// `DefaultChoice::Recorded` once it has recorded the remote's answer;
+    /// the transition resolves offline over those refs, so the TUI and the
+    /// daemon converge (review 24-03 cycle 2 HIGH, orchestrator ruling).
+    ///
+    /// The one baseline is the state before `ensure_repository_row`, so a
+    /// save that fails before replacement rolls a new parent back too (review
+    /// 24-04 cycle 2 HIGH). The repository reservation is held from the sweep
+    /// to the save and dropped before the open rule, whose `ensure_primary`
+    /// reserves for reopen (review 24-04 HIGH); `PrimaryOpen::SaveOnly`, the
+    /// refresh repair, runs under the caller's reservation and opens nothing.
+    ///
+    /// Open rule (CONTEXT FU-1): the default row when it is the main path's
+    /// row; otherwise the admitted path's row; otherwise the default row when
+    /// it names a checkout; otherwise nothing, with a message. A removed
+    /// default follows the same rule and also shows the removed message;
+    /// opening a sibling lifts no suppression.
+    ///
+    /// `fingerprint` is the repository's [`default_row::head_fingerprint`]
+    /// as the caller took it before it discovered `snapshot`, when it knew
+    /// the common directory beforehand. The published entry must never
+    /// claim a fingerprint taken after the facts it decided, or a switch in
+    /// between would read as already seen (review 24 WR-04). With none, the
+    /// fingerprint is taken here and the entry is published already due, so
+    /// the next check or reopen gathers once more.
     fn admit_with(
         &mut self,
         snapshot: git::RepositorySnapshot,
         default: DefaultChoice,
         open: PrimaryOpen,
+        fingerprint: Option<HeadFingerprint>,
     ) -> Result<Option<u64>> {
-        // What a failed save-only save rolls back to.
         let state_before = self.repository_state.clone();
         let common = PersistedPath::from_path(&snapshot.common_dir);
-        let (repository_key, _) = self.ensure_repository_row(&snapshot)?;
+        let (repository_key, created) = match self.ensure_repository_row(&snapshot) {
+            Ok(row) => row,
+            Err(error) => {
+                self.repository_state = state_before;
+                return Err(error);
+            }
+        };
         self.cache_repository_origin(repository_key, &snapshot);
         if let Some(repository) = self
             .repository_state
@@ -2781,13 +3301,9 @@ impl App {
             repository.health = RepositoryHealth::Available;
         }
 
-        let resolved = match default {
-            DefaultChoice::Resolved(default) => Ok(default),
-            DefaultChoice::Offline => git::resolve_default_branch(&snapshot),
-        };
-        let default = match resolved {
-            Ok(default) => default,
-            Err(error) => {
+        let transition_default = git::resolve_default_branch(&snapshot);
+        if default == DefaultChoice::Offline {
+            if let Err(error) = &transition_default {
                 if let Some(repository) = self
                     .repository_state
                     .repositories
@@ -2799,258 +3315,123 @@ impl App {
                     ));
                 }
                 self.save_durable()?;
-                self.set_message(default_unavailable_message(&error));
+                self.set_message(default_unavailable_message(error));
                 return Ok(None);
+            }
+        }
+
+        let name = repository_display_name(&snapshot.main_worktree);
+        let reservation = match open {
+            PrimaryOpen::Reopen => match self.repository_reservations.reserve(repository_key) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => {
+                    self.repository_state = state_before;
+                    anyhow::bail!("{name} is busy; try again");
+                }
+            },
+            PrimaryOpen::SaveOnly => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.after_default_facts_hook_for_test.take() {
+            hook();
+        }
+        let (fingerprint, due_at_once) = match fingerprint {
+            Some(fingerprint) => (fingerprint, false),
+            None => (default_row::head_fingerprint(&snapshot.common_dir), true),
+        };
+        let live_before = self.live_branches(repository_key);
+        if let Err(error) = self.admit_existing_worktrees(repository_key, &snapshot) {
+            self.repository_state = state_before;
+            return Err(error);
+        }
+        let main_path = PersistedPath::from_path(&snapshot.main_worktree);
+        let selected_path = PersistedPath::from_path(&snapshot.selected_worktree.path);
+        let facts = DefaultFacts::read_verified(snapshot, transition_default);
+        let removed = facts.removed_primary.clone();
+        let applied = match self.commit_default_transition(
+            repository_key,
+            &facts,
+            fingerprint,
+            due_at_once,
+            state_before,
+            live_before,
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                if created {
+                    // The repository row was rolled back with the rest.
+                    self.forget_default_row(repository_key);
+                }
+                return Err(anyhow::Error::new(error));
             }
         };
+        drop(reservation);
 
-        let existing_key = self
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| {
-                checkout.repository_key == repository_key
-                    && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| checkout.key);
-        if let Some(existing_key) = existing_key {
-            if !self.reconcile_primary(existing_key) {
-                self.save_durable()?;
-                self.set_message(
-                    "persisted primary changed externally; retained unavailable without transferring ownership"
-                        .into(),
-                );
-                return Ok(None);
-            }
-            // Every primary FOLLOWS its branch (`lifecycle::branch_binding`),
-            // the default worktree baude made included, so after a `git switch`
-            // the row names the branch the user chose.
-            // It stays the primary: re-deriving the default below would add a
-            // managed default worktree the user never asked for and then refuse
-            // it for not being the recorded path.
-            if let Some(existing) = self
-                .repository_state
+        let default_key = match &applied.outcome.default_row {
+            DefaultRow::Checkout(key) => Some(*key),
+            _ => None,
+        };
+        let path_of = |app: &Self, key: CheckoutKey| {
+            app.repository_state
                 .checkouts
                 .iter()
-                .find(|checkout| checkout.key == existing_key)
-            {
-                if lifecycle::branch_binding(existing) == lifecycle::BranchBinding::Follows
-                    && existing.observed_branch.as_deref() != Some(default.local_ref.as_str())
-                {
-                    self.admit_existing_worktrees(repository_key, &snapshot)?;
-                    self.repository_state.validate()?;
-                    return match open {
-                        PrimaryOpen::Reopen => self.ensure_primary(existing_key),
-                        PrimaryOpen::SaveOnly => self.save_admission_only(state_before, None),
-                    };
-                }
-            }
-        }
-        // The suppression store is advisory and can only stop this
-        // derivation, never cause one. A primary the user removed stays
-        // removed while its entry stands: no key is allocated and no
-        // `git worktree add` runs for an admission that named a sibling. The
-        // entry goes away only when an explicit admission of exactly that
-        // path lifts it, above, or when the repository row is removed (D-12).
-        let removed_primary = match existing_key {
-            Some(_) => None,
-            None => suppression::removed_primary(&persist::config_dir(), &snapshot.common_dir),
+                .find(|checkout| checkout.key == key)
+                .map(|checkout| checkout.observed_path.clone())
         };
-        if let Some(removed) = removed_primary {
-            self.admit_existing_worktrees(repository_key, &snapshot)?;
-            self.repository_state.validate()?;
-            self.save_durable()?;
-            self.set_message(if removed.is_dir() {
-                format!(
+        let default_is_main =
+            default_key.is_some_and(|key| path_of(self, key) == Some(main_path.clone()));
+        let target = if default_is_main {
+            default_key
+        } else {
+            self.best_row_at(repository_key, &selected_path)
+                .or(default_key)
+        };
+        match &applied.outcome.default_row {
+            DefaultRow::Removed => self.set_message(match &removed {
+                Some(removed) if removed.is_dir() => format!(
                     "default checkout {} was removed; open that folder to bring it back",
                     removed.display()
-                )
-            } else {
-                "default checkout was removed with its folder; remove this repository and open it again to bring it back"
-                    .to_string()
-            });
-            return Ok(None);
+                ),
+                _ => "default checkout was removed with its folder; remove this repository and open it again to bring it back"
+                    .to_string(),
+            }),
+            DefaultRow::NotCreated { branch } if target.is_none() => self.set_message(format!(
+                "{name}: the default checkout on {branch} is not created yet"
+            )),
+            // Held and unresolved are shown whatever opens: the user has to
+            // act on them before the default can be used.
+            DefaultRow::Held { branch, reason, .. } => self.set_message(format!(
+                "{name}: the default branch {branch} is held: {reason}"
+            )),
+            DefaultRow::Unresolved { reason } => self.set_message(format!(
+                "{name}: the default branch cannot be resolved: {reason}"
+            )),
+            _ => {}
         }
-        // Review 23 WR-01: everything from here to the save can fail after
-        // memory changed (health set Available above, keys allocated, rows
-        // pushed) and after a managed worktree was created. On the save-only
-        // path nothing is saved yet, so a failure rolls all of it back.
-        let mut created = None;
-        let derived = self.derive_primary_row(
-            &snapshot,
-            repository_key,
-            existing_key,
-            default,
-            open,
-            &mut created,
-        );
-        match (open, derived) {
-            (PrimaryOpen::Reopen, derived) => self.ensure_primary(derived?),
-            (PrimaryOpen::SaveOnly, Ok(_)) => self.save_admission_only(state_before, created),
-            (PrimaryOpen::SaveOnly, Err(error)) => {
-                Err(self.abandon_save_only_derivation(state_before, created, error))
-            }
+        match (open, target) {
+            (PrimaryOpen::Reopen, Some(key)) => self.ensure_primary(key),
+            _ => Ok(None),
         }
     }
 
-    /// Derive the default row of `repository_key` from `default`: ensure
-    /// the default checkout exists, verify it against fresh Git topology,
-    /// and record it with the repository's other usable worktrees. Returns
-    /// the row's key. `created` is set as soon as this call has created a
-    /// managed default worktree, so a caller can remove it again when a
-    /// later step fails.
-    fn derive_primary_row(
-        &mut self,
-        snapshot: &git::RepositorySnapshot,
-        repository_key: RepositoryKey,
-        existing_key: Option<CheckoutKey>,
-        default: git::DefaultBranch,
-        open: PrimaryOpen,
-        created: &mut Option<(PathBuf, PathBuf)>,
-    ) -> Result<CheckoutKey> {
-        let checkout_key = match existing_key {
-            Some(key) => key,
-            None => self.repository_state.allocate_checkout_key()?,
-        };
-        let physical_key = self
-            .repository_state
-            .physical_key(repository_key)
-            .ok_or_else(|| anyhow::anyhow!("Repository key not found in state"))?;
-        let managed_path = git::managed_default_worktree_path(physical_key, checkout_key.get());
-        let outcome = git::ensure_default_worktree(
-            snapshot,
-            &default,
-            &managed_path,
-            &git::ManagedScope::active(),
-        )?;
-        let (record, managed_by_baude) = match outcome {
-            git::DefaultWorktreeOutcome::Main(record)
-            | git::DefaultWorktreeOutcome::ExistingLinked(record) => (record, false),
-            git::DefaultWorktreeOutcome::CreatedManaged(record) => (record, true),
-        };
-        // Only a worktree this admission created is compensated.
-        *created = managed_by_baude.then(|| (snapshot.main_worktree.clone(), record.path.clone()));
-        let fresh = git::discover_repository(&record.path)?;
-        if fresh.common_dir != snapshot.common_dir
-            || fresh.selected_worktree.path != record.path
-            || fresh.selected_worktree.branch.as_deref() != Some(default.local_ref.as_str())
-        {
-            anyhow::bail!("fresh Git topology did not verify the primary checkout");
-        }
-
-        let is_worktree = record.path != fresh.main_worktree;
-        if let Some(index) = self
-            .repository_state
+    /// The row of `repository` at `path`, best first: `PrimaryDefault`, then
+    /// `Main`, then the lowest `(first_seen_order, key)`.
+    fn best_row_at(&self, repository: RepositoryKey, path: &PersistedPath) -> Option<CheckoutKey> {
+        self.repository_state
             .checkouts
-            .iter_mut()
-            .position(|checkout| checkout.key == checkout_key)
-        {
-            let checkout = &mut self.repository_state.checkouts[index];
-            require_same_checkout_path(checkout, &record.path)?;
-            checkout.observed_branch = Some(default.local_ref.clone());
-            checkout.session.cwd = PersistedPath::from_path(&record.path);
-            checkout.session.branch = Some(default.local_branch.clone());
-            checkout.session.is_worktree = is_worktree;
-        } else {
-            let first_seen_order = self.repository_state.allocate_first_seen_order()?;
-            let name = snapshot
-                .main_worktree
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| snapshot.main_worktree.display().to_string());
-            self.repository_state.checkouts.push(SavedCheckout::new(
-                checkout_key,
-                repository_key,
-                CheckoutRole::PrimaryDefault,
-                managed_by_baude,
-                PersistedPath::from_path(&record.path),
-                Some(default.local_ref.clone()),
-                first_seen_order,
-                // Save-only rows are closed: only Inactive grants RetryReopen,
-                // which Enter needs, and restore launches Active rows.
-                match open {
-                    PrimaryOpen::Reopen => CheckoutLifecycle::Active,
-                    PrimaryOpen::SaveOnly => CheckoutLifecycle::Inactive,
-                },
-                RetainedSessionState {
-                    name,
-                    cwd: PersistedPath::from_path(&record.path),
-                    repo_root: PersistedPath::from_path(&fresh.main_worktree),
-                    branch: Some(default.local_branch),
-                    is_worktree,
-                    shell_open: false,
-                    archived: false,
-                    archived_by_user: false,
-                    resume_id: None,
-                },
-            ));
-        }
-        self.admit_existing_worktrees(repository_key, &fresh)?;
-        self.repository_state.validate()?;
-        Ok(checkout_key)
-    }
-
-    /// A save-only derivation that failed before its save. Nothing reached
-    /// the state file, so memory rolls back to `before`, which still holds
-    /// the repository's saved health; otherwise the next unrelated save
-    /// would write the Available health and any half-made rows this
-    /// admission left (review 23 WR-01). A default worktree this admission
-    /// created is removed again first, as a failed save removes it, so a
-    /// retry creates it anew as baude-managed instead of finding it
-    /// registered and saving it `ExistingLinked`. When that removal fails
-    /// too, memory still rolls back, since the row may never have been
-    /// made, and the error names the worktree left behind.
-    fn abandon_save_only_derivation(
-        &mut self,
-        before: RepositoryState,
-        created: Option<(PathBuf, PathBuf)>,
-        error: anyhow::Error,
-    ) -> anyhow::Error {
-        self.repository_state = before;
-        if let Some((main_worktree, path)) = created {
-            if let Err(compensation) =
-                git::compensate_created_default_worktree(&main_worktree, &path)
-            {
-                return anyhow::anyhow!(
-                    "{error}; the default worktree {} it created could not be removed: {compensation}",
-                    path.display()
-                );
-            }
-        }
-        error
-    }
-
-    /// The save-only end of `admit_with`: save with the checked convention
-    /// and start nothing. On a save that failed before the replacement, a
-    /// default worktree this admission created (`created`: main worktree and
-    /// path) is removed again first, so a retry creates it anew and saves it
-    /// baude-managed; then memory rolls back to `before`. If that removal
-    /// fails, the derived row stays in memory so its ownership is not lost,
-    /// as activation does (review cycle 3, 23-06 MEDIUM).
-    fn save_admission_only(
-        &mut self,
-        before: RepositoryState,
-        created: Option<(PathBuf, PathBuf)>,
-    ) -> Result<Option<u64>> {
-        let Err(save) = self.save_durable_status() else {
-            self.persistence_dirty = false;
-            return Ok(None);
-        };
-        self.persistence_dirty = true;
-        if save.replacement_committed() {
-            anyhow::bail!("state not saved: {save}");
-        }
-        if let Some((main_worktree, path)) = created {
-            if let Err(compensation) =
-                git::compensate_created_default_worktree(&main_worktree, &path)
-            {
-                anyhow::bail!(
-                    "state not saved: {save}; worktree compensation failed: {compensation}"
-                );
-            }
-        }
-        self.repository_state = before;
-        anyhow::bail!("state not saved: {save}")
+            .iter()
+            .filter(|checkout| {
+                checkout.repository_key == repository && checkout.observed_path == *path
+            })
+            .min_by_key(|checkout| {
+                let rank = match checkout.role {
+                    CheckoutRole::PrimaryDefault => 0,
+                    CheckoutRole::Main => 1,
+                    CheckoutRole::ManagedBranch => 2,
+                };
+                (rank, checkout.first_seen_order, checkout.key)
+            })
+            .map(|checkout| checkout.key)
     }
 
     /// Admit every usable existing worktree from the discovered inventory as a
@@ -3075,14 +3456,23 @@ impl App {
         // they belong to that workspace's state, never to this one (#127).
         let scope = git::ManagedScope::active();
         for record in &snapshot.worktrees {
-            if record.bare || record.detached || record.locked || record.prunable {
+            let is_main = record.path == snapshot.main_worktree;
+            // A detached main worktree is still the repository's main
+            // checkout: it is admitted as the Main row with no branch, while
+            // detached linked records stay skipped (CONTEXT Detached-main).
+            if record.bare || (record.detached && !is_main) || record.locked || record.prunable {
                 continue;
             }
             if scope.foreign_workspace(&record.path).is_some() {
                 continue;
             }
-            let Some(branch_ref) = record.branch.as_deref() else {
-                continue;
+            let branch_ref = if record.detached {
+                None
+            } else {
+                match record.branch.as_deref() {
+                    Some(branch_ref) => Some(branch_ref),
+                    None => continue,
+                }
             };
             let path = PersistedPath::from_path(&record.path);
             let owned = self
@@ -3113,10 +3503,18 @@ impl App {
             } else {
                 CheckoutRole::ManagedBranch
             };
-            let branch = branch_ref
-                .strip_prefix("refs/heads/")
-                .unwrap_or(branch_ref)
-                .to_string();
+            let branch = branch_ref.map(|branch_ref| {
+                branch_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch_ref)
+                    .to_string()
+            });
+            // The main checkout's row carries the repository's own name, as
+            // the default row always has; a linked row names its branch.
+            let name = match (&branch, is_main) {
+                (Some(branch), false) => format!("{repository_name}:{branch}"),
+                _ => repository_name.clone(),
+            };
             let key = self.repository_state.allocate_checkout_key()?;
             let first_seen_order = self.repository_state.allocate_first_seen_order()?;
             self.repository_state.checkouts.push(SavedCheckout::new(
@@ -3125,14 +3523,14 @@ impl App {
                 role,
                 false,
                 path.clone(),
-                Some(branch_ref.to_string()),
+                branch_ref.map(str::to_string),
                 first_seen_order,
                 CheckoutLifecycle::Inactive,
                 RetainedSessionState {
-                    name: format!("{repository_name}:{branch}"),
+                    name,
                     cwd: path,
                     repo_root: main_worktree.clone(),
-                    branch: Some(branch),
+                    branch,
                     is_worktree: record.path != snapshot.main_worktree,
                     shell_open: false,
                     archived: false,
@@ -3490,6 +3888,24 @@ impl App {
             Ok(reservation) => reservation,
             Err(outcome) => return Ok(outcome),
         };
+        // Phase 24: the shared transition runs before the reconcile below, so
+        // `BranchBinding::Transitions` never strands a drifted default. Its
+        // facts are gathered under the reopen guard, and only when the
+        // repository's fingerprint changed, its entry is older than
+        // DEFAULT_RECHECK_MS or it has none, so restore does not gather one
+        // repository once per active row (RESEARCH Pitfall 6). A failed save
+        // before replacement refuses the reopen; any other failure is
+        // memoized and the reopen goes on as before.
+        self.transition_default_for_reopen(checkout.repository_key)?;
+        // The transition may have changed the row's role and branch; its key
+        // is unchanged.
+        let checkout = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == checkout_key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("retained checkout is missing"))?;
         let runtime = self.runtime_checkouts.get(&checkout_key).and_then(|id| {
             self.session(*id)
                 .map(|session| (*id, session.claude.is_exited()))
@@ -3702,6 +4118,7 @@ impl App {
                 LocalRowId::Repository(key) => SelId::Repository(key),
                 LocalRowId::Checkout(key) => SelId::Checkout(key),
                 LocalRowId::Standalone(key) => SelId::Standalone(key),
+                LocalRowId::PendingDefault(key) => SelId::PendingDefault(key),
             })
             .chain(active_remote.into_iter().map(|(_, id)| id))
             .chain(archived_remote.into_iter().map(|(_, id)| id))
@@ -3710,7 +4127,7 @@ impl App {
 
     pub fn is_archived(&self, id: SelId) -> bool {
         match id {
-            SelId::Repository(_) => false,
+            SelId::Repository(_) | SelId::PendingDefault(_) => false,
             SelId::Checkout(key) => self
                 .runtime_checkouts
                 .get(&key)
@@ -3785,7 +4202,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|a| a.remote_id == id && !a.is_closed());
             }
-            SelId::Repository(_) => return false,
+            SelId::Repository(_) | SelId::PendingDefault(_) => return false,
         };
         runtime
             .and_then(|id| self.session(*id))
@@ -4370,7 +4787,8 @@ impl App {
             SelId::Repository(key) => Some(RemovalTarget::Repository(key)),
             SelId::Checkout(key) => Some(RemovalTarget::Checkout(key)),
             SelId::Standalone(key) => Some(RemovalTarget::Standalone(key)),
-            SelId::Remote(_) => None,
+            // Nothing exists to remove yet (CONTEXT FU-4).
+            SelId::Remote(_) | SelId::PendingDefault(_) => None,
         }
     }
 
@@ -4413,6 +4831,12 @@ impl App {
         // A remote row is previewed and removed by its daemon, never here.
         if let Some(SelId::Remote(id)) = self.selected_id {
             self.open_remote_remove(id);
+            return;
+        }
+        // A local removal saves this file, and after a failed load or
+        // migration that save would stamp schema 4 over it (review 25 CR-01).
+        if self.persistence_blocked {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
             return;
         }
         let Some(target) = self.removal_target_for_selection() else {
@@ -4708,6 +5132,8 @@ impl App {
             }
             // D-14: the daemon removed nothing and sent its fresh preview.
             RemovalReply::Drift(fresh) => {
+                // The footer the local recheck sets for the same change.
+                let notice = fresh.recheck_notice(&previewed);
                 self.install_remote_confirmation(
                     target,
                     fresh,
@@ -4718,7 +5144,7 @@ impl App {
                         unknown_outcome: false,
                     },
                 );
-                self.set_message(REMOVAL_RECHECK_NOTICE.into());
+                self.set_message(notice.into());
             }
             // D-15: the daemon's own words, and the same report held for a
             // retry on Enter.
@@ -4833,23 +5259,46 @@ impl App {
         previewed: &baude_core::removal::RemovalReport,
     ) -> std::result::Result<RemoveProjectOutcome, RemoveProjectError> {
         use baude_core::removal::{self, PersistenceOutcome, RemovalTarget, RowKey};
+        // The save closure below writes the file directly, past
+        // `save_durable_status`, so it refuses here the way that function
+        // and the daemon's `begin_removal` do (review 25 CR-01).
+        if self.persistence_blocked {
+            return Err(RemoveProjectError::Persistence(
+                self.persistence_block_reason
+                    .clone()
+                    .unwrap_or_else(|| "persistence is blocked after a state load failure".into()),
+            ));
+        }
         let rows_before = self.visible_hierarchy_rows();
         let parent = match target {
             RemovalTarget::Checkout(_) => self.removal_target_repository(target),
             RemovalTarget::Repository(_) | RemovalTarget::Standalone(_) => None,
         };
         let _reservation = self.reserve_removal_target(target)?;
+        // Review 24-04 cycle 2 HIGH: a checkout's roles are brought up to date
+        // under this guard before the report is recomputed, so a baude-made
+        // default switched away with no tick in between is removed as the
+        // managed branch row it now is, never with `suppress_primary`. The
+        // D-08 comparison alone cannot see that change, because both roles
+        // delete the same path; any state change asks again instead.
+        if let (RemovalTarget::Checkout(_), Some(repository)) = (target, parent) {
+            if let Some(changed) = self.transition_before_removal(repository)? {
+                if changed {
+                    let fresh = removal::preview_removal(&self.repository_state, target)?;
+                    return Ok(RemoveProjectOutcome::Recheck(fresh));
+                }
+            }
+        }
         // D-08: the report is recomputed at confirm time; a difference in
         // what the run would do (the rows, the runtimes it kills, the paths
-        // it deletes) refreshes the modal instead of removing, so the
-        // confirmation never promises less than the run performs (D-05).
-        // `cleared` and `already_removed` are filesystem probes that would
-        // make the recheck flap on advisory state, so they are not compared.
+        // it deletes, the removed primaries it records) refreshes the modal
+        // instead of removing, so the confirmation never promises less than
+        // the run performs (D-05). The removed primaries catch a role a
+        // tick changed between D and this confirm, which the transition
+        // above cannot see because it changes nothing more (review 24
+        // WR-01).
         let fresh = removal::preview_removal(&self.repository_state, target)?;
-        let action_changed = fresh.rows_removed != previewed.rows_removed
-            || fresh.runtimes_killed != previewed.runtimes_killed
-            || fresh.paths_deleted != previewed.paths_deleted;
-        if action_changed {
+        if !fresh.same_action(previewed) {
             return Ok(RemoveProjectOutcome::Recheck(fresh));
         }
         let mut runtimes = self.collect_row_runtimes(&fresh);
@@ -4906,9 +5355,51 @@ impl App {
         self.restore_row_runtimes(runtimes);
         self.persistence_dirty =
             matches!(report.persistence, PersistenceOutcome::SavedDegraded { .. });
+        // A committed removal writes suppression entries and drops rows, so
+        // the repository's cached default is gathered again on its turn.
+        match target {
+            RemovalTarget::Repository(key) => self.forget_default_row(key),
+            RemovalTarget::Checkout(_) => {
+                if let Some(key) = parent {
+                    self.forget_default_row(key);
+                }
+            }
+            RemovalTarget::Standalone(_) => {}
+        }
         self.select_after_removal(&rows_before, target, parent);
         self.focus = Focus::Sidebar;
         Ok(RemoveProjectOutcome::Removed(report))
+    }
+
+    /// The default-row transition `confirm_remove_project` runs under the
+    /// removal's own repository guard. `Some(true)` when it changed the
+    /// state, whose save wrote or failed after replacement; `Some(false)`
+    /// when it changed nothing; `None` when the facts could not be gathered
+    /// or validation refused the transition, which changed nothing either,
+    /// so a broken repository can still be removed. A save that failed
+    /// before replacement rolled back and refuses the removal.
+    fn transition_before_removal(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<Option<bool>, RemoveProjectError> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(None);
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, DefaultApplyError::Gather(error));
+                return Ok(None);
+            }
+        };
+        match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+            Ok(applied) => Ok(Some(applied.changed)),
+            Err(DefaultApplyError::Save(error)) => {
+                Err(RemoveProjectError::Persistence(error.to_string()))
+            }
+            Err(DefaultApplyError::Gather(_) | DefaultApplyError::Transition(_)) => Ok(None),
+        }
     }
 
     /// The footer line for a completed removal: counts of what the committed
@@ -5003,6 +5494,7 @@ impl App {
                 LocalRowId::Repository(key) => SelId::Repository(*key),
                 LocalRowId::Checkout(key) => SelId::Checkout(*key),
                 LocalRowId::Standalone(key) => SelId::Standalone(*key),
+                LocalRowId::PendingDefault(key) => SelId::PendingDefault(*key),
             })
             .or_else(|| {
                 self.remote_snap
@@ -5432,6 +5924,99 @@ impl App {
         self.dirty = true;
     }
 
+    /// Record a restore error: the one writer of `restore_error`, which also
+    /// shows the text in the message slot at once. Progress never comes
+    /// through here.
+    ///
+    /// Every restore error must come through here: `queue_restore_notices`
+    /// clears the message slot, so an error written any other way is erased
+    /// before the first frame after restore whenever no gated release
+    /// follows it (review L85@2c4a1bd). The load-error arm and the
+    /// migration's own error arm keep `set_message`, because each returns
+    /// before Phase A and no announcement is ever queued behind it.
+    fn note_restore_error(&mut self, text: String) {
+        self.restore_error = Some(text.clone());
+        self.set_message(text);
+    }
+
+    /// Once restore has finished with an announcement pending, queue the
+    /// latest restore error and then the announcement as status notices,
+    /// and clear the message slot, whose progress text they replace. Only
+    /// `restore()` sets `migration_message`, so nothing is queued before
+    /// restore has run.
+    fn queue_restore_notices(&mut self) {
+        if self.migration_message.is_none() || self.restore_in_progress() || self.deferring_saves {
+            return;
+        }
+        if let Some(error) = self.restore_error.take() {
+            self.status_notices.push_back(error);
+        }
+        if let Some(announcement) = self.migration_message.take() {
+            self.status_notices.push_back(announcement);
+        }
+        self.message = None;
+        self.dirty = true;
+    }
+
+    /// Advance the status notices: the front one gives way once it has held
+    /// the row for `MESSAGE_TTL_MS` from its first drawn frame. When the
+    /// last one goes, a message written while it showed gets a fresh TTL,
+    /// because nobody has seen it yet.
+    fn advance_status_notices(&mut self) {
+        let Some(drawn_at) = self.status_notice_drawn_at else {
+            return;
+        };
+        #[cfg(test)]
+        let aged = std::mem::take(&mut self.status_notice_aged_for_test);
+        #[cfg(not(test))]
+        let aged = false;
+        if !aged && now_ms().saturating_sub(drawn_at) < MESSAGE_TTL_MS {
+            return;
+        }
+        self.status_notices.pop_front();
+        self.status_notice_drawn_at = None;
+        self.dirty = true;
+        if self.status_notices.is_empty() {
+            if let Some((_, expiry)) = &mut self.message {
+                *expiry = now_ms() + MESSAGE_TTL_MS;
+            }
+        }
+    }
+
+    /// Whether the v3 migration demoted `repository` or left it as it was,
+    /// and why, until a published default differs from the cached one.
+    pub(crate) fn migration_note(
+        &self,
+        repository: RepositoryKey,
+    ) -> Option<(baude_core::migration::MigrationNoteKind, &str)> {
+        self.migration_notes
+            .get(&repository)
+            .map(|(kind, reason)| (*kind, reason.as_str()))
+    }
+
+    /// What the status row shows: the front notice, else the message.
+    pub(crate) fn status_text(&self) -> Option<&str> {
+        self.status_notices
+            .front()
+            .map(String::as_str)
+            .or_else(|| self.message.as_ref().map(|(text, _)| text.as_str()))
+    }
+
+    /// `step_with` drew a frame: the front notice's TTL starts at the first
+    /// frame that showed it.
+    pub(crate) fn note_frame_drawn(&mut self) {
+        if !self.status_notices.is_empty() && self.status_notice_drawn_at.is_none() {
+            self.status_notice_drawn_at = Some(now_ms());
+        }
+    }
+
+    /// Make the front notice's time run out, so the next tick advances the
+    /// queue.
+    #[cfg(test)]
+    fn age_status_notice_for_test(&mut self) {
+        self.status_notice_aged_for_test = self.status_notice_drawn_at.is_some();
+    }
+
     /// Returns the bounded wait needed to settle a sidebar key, if one is
     /// pending. The main loop otherwise keeps its normal 50 ms idle poll.
     pub fn sidebar_settle_timeout(&self) -> Option<std::time::Duration> {
@@ -5643,14 +6228,20 @@ impl App {
     pub fn tick(&mut self) {
         self.flush_sidebar_key_gate_at(now_ms());
         self.reconcile_early_targeted_resume_exits();
-        if let Some((_, expiry)) = &self.message {
-            if now_ms() > *expiry {
-                self.message = None;
-                self.dirty = true;
+        self.queue_restore_notices();
+        self.advance_status_notices();
+        // A message hidden behind a notice cannot expire unseen.
+        if self.status_notices.is_empty() {
+            if let Some((_, expiry)) = &self.message {
+                if now_ms() > *expiry {
+                    self.message = None;
+                    self.dirty = true;
+                }
             }
         }
         self.poll_pending_clones();
         self.poll_default_resolutions();
+        self.check_default_rows();
         // The first tick always polls so the first frame is followed by fresh
         // metadata immediately; afterwards polls are spaced by META_POLL_MS.
         if !self.polled_meta_once || now_ms().saturating_sub(self.last_meta_poll) >= META_POLL_MS {
@@ -6161,31 +6752,20 @@ impl App {
                     self.modal = Modal::ConfirmCloseWorktree { id };
                 }
             }
-            Some(SelId::Repository(_)) => {}
+            Some(SelId::Repository(_) | SelId::PendingDefault(_)) => {}
             None => {}
         }
     }
 
+    /// The checkout a usable default names, and only that: the
+    /// description's checkout when its state is Checkout. A missing default
+    /// never falls back to the Main row, and a retained Held or Unresolved
+    /// checkout is never handed to a parent action (assumption-delta
+    /// decision recorded in plan 24-01; review 24-05 cycle 2 MEDIUM).
     fn default_checkout(&self, repository: RepositoryKey) -> Option<CheckoutKey> {
-        self.repository_state
-            .checkouts
-            .iter()
-            .filter(|checkout| {
-                checkout.repository_key == repository
-                    && matches!(
-                        checkout.role,
-                        CheckoutRole::PrimaryDefault | CheckoutRole::Main
-                    )
-            })
-            .min_by_key(|checkout| {
-                let priority = match checkout.role {
-                    CheckoutRole::PrimaryDefault => 0,
-                    CheckoutRole::Main => 1,
-                    CheckoutRole::ManagedBranch => 2,
-                };
-                (priority, checkout.first_seen_order, checkout.key)
-            })
-            .map(|checkout| checkout.key)
+        self.default_description(repository)
+            .filter(|description| description.state == DefaultState::Checkout)
+            .and_then(|description| description.checkout)
     }
 
     fn action_checkout(&self) -> Option<CheckoutKey> {
@@ -6194,6 +6774,7 @@ impl App {
             SelId::Repository(repository) => self.default_checkout(repository),
             SelId::Standalone(_) => None,
             SelId::Remote(_) => None,
+            SelId::PendingDefault(_) => None,
         }
     }
 
@@ -6210,6 +6791,21 @@ impl App {
                 )),
             }
             return;
+        }
+        // A repository's default slot dispatches on the description's state
+        // before any checkout key or runtime focus is used, from the pending
+        // row and from the repository parent alike (review 24-05 cycle 2
+        // MEDIUM): only a usable default checkout continues below.
+        let slot = match self.selected_id {
+            Some(SelId::PendingDefault(repository) | SelId::Repository(repository)) => {
+                Some(repository)
+            }
+            _ => None,
+        };
+        if let Some(repository) = slot {
+            if !self.open_default_slot(repository) {
+                return;
+            }
         }
         let Some(checkout) = self.action_checkout() else {
             let repository = self.selected_target_label();
@@ -6558,7 +7154,7 @@ impl App {
                                     self.set_message(format!("standalone close blocked: {error}"));
                                 }
                             }
-                            SelId::Repository(_) => {}
+                            SelId::Repository(_) | SelId::PendingDefault(_) => {}
                             SelId::Remote(id) => self.remove_remote(id),
                         }
                     }
@@ -6646,6 +7242,10 @@ impl App {
                                     self.set_message(Self::removal_notice(&report));
                                 }
                                 Ok(RemoveProjectOutcome::Recheck(fresh)) => {
+                                    // Says why the confirmation came back,
+                                    // the default it now removes first
+                                    // (review 24 iteration 2 WR-01).
+                                    let notice = fresh.recheck_notice(&report);
                                     self.modal = Modal::ConfirmRemove {
                                         target,
                                         report: fresh,
@@ -6653,10 +7253,7 @@ impl App {
                                         error: None,
                                         origin: RemovalOrigin::Local,
                                     };
-                                    self.set_message(
-                                    "rows changed since the preview; review the refreshed confirmation"
-                                        .into(),
-                                );
+                                    self.set_message(notice.into());
                                 }
                                 Err(error) => {
                                     // D-09: rows and handles are intact; keep the
@@ -7135,6 +7732,9 @@ impl App {
         // selects the new checkout and restores pane focus before it returns,
         // so selection and focus are captured before anything can move them.
         let (prev_sel, prev_focus) = (self.selected_id, self.focus);
+        // Before discovery, so the admission's entry never claims to have
+        // seen a switch that landed after its facts (review 24 WR-04).
+        let fingerprint = default_row::head_fingerprint(identity.common_dir());
         let fresh = match git::discover_repository(&path) {
             Ok(fresh)
                 if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
@@ -7172,7 +7772,12 @@ impl App {
                 };
                 self.lift_suppression(&path);
                 self.set_message(format!("{name}: {}", default.summary()));
-                self.admit_with(fresh, DefaultChoice::Resolved(default), PrimaryOpen::Reopen)
+                self.admit_with(
+                    fresh,
+                    DefaultChoice::Recorded,
+                    PrimaryOpen::Reopen,
+                    Some(fingerprint),
+                )
             }
             Err(error) => {
                 self.refuse_add(&path, &fresh, &name, &error);
@@ -7370,6 +7975,11 @@ impl App {
                 return;
             }
         };
+        // Before discovery, never after: the published entry must not claim
+        // to have seen a switch that lands once the facts are read (review 24
+        // WR-04). The proposal written below changes it too, so the next
+        // check regathers once over the recorded refs.
+        let fingerprint = default_row::head_fingerprint(identity.common_dir());
         let fresh = match git::discover_repository(&main_worktree) {
             Ok(fresh)
                 if git::repository_identity(&fresh).is_ok_and(|current| current == identity) =>
@@ -7383,6 +7993,46 @@ impl App {
                 return;
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = self.after_default_facts_hook_for_test.take() {
+            hook();
+        }
+        // A proposal Git refuses to apply, for example over a stale
+        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
+        // the same arm: the default checkout is checked again and a
+        // removed-primary repository is cleared whatever the remote or the
+        // local write answered (review 23 WR-01, iteration 3).
+        let result =
+            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
+        let removed = suppression::removed_primary(&persist::config_dir(), &fresh.common_dir);
+        let has_rows = self
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|checkout| checkout.repository_key == repository);
+        // Phase 24: with rows in state, the shared transition runs first,
+        // under this reservation, over the refs as just recorded and resolved
+        // offline, never from the applied online answer, so its default row
+        // is the one the daemon's next pass resolves from the same refs
+        // (review 24-03 cycle 2 HIGH, orchestrator ruling). A refresh drops
+        // the cached default; the apply publishes the fresh one.
+        let mut transitioned = None;
+        if has_rows {
+            self.forget_default_row(repository);
+            let offline = git::resolve_default_branch(&fresh);
+            let facts = DefaultFacts::read_verified(fresh.clone(), offline);
+            match self.apply_default_facts_reserved(repository, &facts, fingerprint.clone()) {
+                Ok(applied) => transitioned = Some((applied.outcome.default_row, facts.default)),
+                Err(error) => {
+                    let prefix = match &result {
+                        Ok(default) => format!("{name}: {}", default.summary()),
+                        Err(refusal) => format!("{name}: {}", refusal.public_message()),
+                    };
+                    self.set_message(format!("{prefix}; {error}"));
+                    return;
+                }
+            }
+        }
         let primary = self
             .repository_state
             .checkouts
@@ -7392,24 +8042,15 @@ impl App {
                     && checkout.role == CheckoutRole::PrimaryDefault
             })
             .map(|checkout| checkout.key);
-        // A proposal Git refuses to apply, for example over a stale
-        // `HEAD.lock`, is a refusal like one the remote gave, so it takes
-        // the same arm: the default checkout is checked again and a
-        // removed-primary repository is cleared whatever the remote or the
-        // local write answered (review 23 WR-01, iteration 3).
-        let result =
-            result.and_then(|proposal| git::apply_default_branch_proposal(&fresh, &proposal));
         match result {
             Ok(default) => {
                 let summary = format!("{name}: {}", default.summary());
-                let Some(existing) = primary else {
-                    // No default row. A default checkout the user removed
-                    // stays removed: `r` refreshes metadata and is not an
+                let Some((row, offline)) = transitioned else {
+                    // No rows. A default checkout the user removed stays
+                    // removed: `r` refreshes metadata and is not an
                     // admission of a path, so it lifts no suppression
                     // (review 23-06 MEDIUM).
-                    if let Some(removed) =
-                        suppression::removed_primary(&persist::config_dir(), &fresh.common_dir)
-                    {
+                    if let Some(removed) = removed {
                         // With no default row, a refresh resets the
                         // repository's health to Available, as admission
                         // does (review 23 IN-09).
@@ -7417,42 +8058,96 @@ impl App {
                             self.set_message(format!("{summary}; {save}"));
                             return;
                         }
-                        self.set_message(if removed.is_dir() {
-                            format!(
-                                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
-                            )
-                        } else {
-                            format!(
-                                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
-                            )
-                        });
+                        self.set_message(Self::removed_default_message(&summary, &removed));
                         return;
                     }
-                    // The failed-add repair: derive the default row from the
-                    // applied default and the identity-checked snapshot
-                    // through the save-only admission, still under this one
-                    // reservation. It saves the row Inactive and starts no
-                    // session; Enter opens it.
+                    // The failed-add repair: admit the identity-checked
+                    // snapshot through the save-only admission, still under
+                    // this one reservation. It saves the rows Inactive,
+                    // starts no session and creates no worktree (CONTEXT
+                    // Creation); the transition resolves offline over the
+                    // refs just recorded.
+                    let offline = git::resolve_default_branch(&fresh);
                     if let Err(error) = self.admit_with(
                         fresh,
-                        DefaultChoice::Resolved(default),
+                        DefaultChoice::Recorded,
                         PrimaryOpen::SaveOnly,
+                        Some(fingerprint),
                     ) {
                         self.set_message(format!("{summary}; {error}"));
                         return;
                     }
-                    let derived = self.repository_state.checkouts.iter().any(|checkout| {
-                        checkout.repository_key == repository
-                            && checkout.role == CheckoutRole::PrimaryDefault
-                    });
-                    if derived {
-                        self.set_message(format!(
-                            "{summary}; default checkout ready, press enter to open it"
-                        ));
-                    }
+                    let summary = Self::follows_summary(summary, offline.as_ref().ok(), &default);
+                    let message = match self.default_row(repository) {
+                        Some(DefaultRow::Checkout(_)) => {
+                            format!("{summary}; default checkout ready, press enter to open it")
+                        }
+                        Some(DefaultRow::NotCreated { branch }) => {
+                            format!(
+                                "{summary}; the default checkout on {branch} is not created yet"
+                            )
+                        }
+                        Some(DefaultRow::Held { branch, reason, .. }) => {
+                            format!("{summary}; the default branch {branch} is held: {reason}")
+                        }
+                        Some(DefaultRow::Unresolved { reason }) => {
+                            format!("{summary}; the default branch cannot be resolved: {reason}")
+                        }
+                        Some(DefaultRow::Removed) | None => summary,
+                    };
+                    self.set_message(message);
                     return;
                 };
-                self.recheck_refreshed_primary(repository, existing, summary);
+                let summary = Self::follows_summary(summary, offline.as_ref().ok(), &default);
+                match row {
+                    DefaultRow::Checkout(key) => {
+                        self.recheck_refreshed_primary(repository, key, summary)
+                    }
+                    DefaultRow::Removed => {
+                        if let Err(save) = self.clear_removed_primary_health(repository) {
+                            self.set_message(format!("{summary}; {save}"));
+                            return;
+                        }
+                        match &removed {
+                            Some(removed) => {
+                                self.set_message(Self::removed_default_message(&summary, removed))
+                            }
+                            None => self.set_message(summary),
+                        }
+                    }
+                    // A PrimaryDefault the transition retained, a missing
+                    // or unusable one, is checked again as before.
+                    DefaultRow::Held { .. } | DefaultRow::Unresolved { .. }
+                        if primary.is_some() =>
+                    {
+                        self.recheck_refreshed_primary(
+                            repository,
+                            primary.expect("checked above"),
+                            summary,
+                        )
+                    }
+                    other => {
+                        // No default checkout: health comes from no row, so
+                        // a refresh resets it to Available, as admission
+                        // does (review 23 IN-09).
+                        if let Err(save) = self.clear_removed_primary_health(repository) {
+                            self.set_message(format!("{summary}; {save}"));
+                            return;
+                        }
+                        self.set_message(match other {
+                            DefaultRow::NotCreated { branch } => format!(
+                                "{summary}; the default checkout on {branch} is not created yet"
+                            ),
+                            DefaultRow::Held { branch, reason, .. } => {
+                                format!("{summary}; the default branch {branch} is held: {reason}")
+                            }
+                            DefaultRow::Unresolved { reason } => format!(
+                                "{summary}; the default branch cannot be resolved: {reason}"
+                            ),
+                            _ => summary,
+                        });
+                    }
+                }
             }
             Err(error) => {
                 if let Some(existing) = primary {
@@ -7518,6 +8213,36 @@ impl App {
                 }
                 self.set_message(default_unavailable_message(&error));
             }
+        }
+    }
+
+    /// `summary` and, when the offline default the transition used differs
+    /// from the remote's answer, the branch the default row follows and its
+    /// remote, so the user sees why (review 24-03 cycle 2 HIGH).
+    fn follows_summary(
+        summary: String,
+        offline: Option<&git::DefaultBranch>,
+        online: &git::DefaultBranch,
+    ) -> String {
+        match offline {
+            Some(offline) if offline.local_branch != online.local_branch => format!(
+                "{summary}; the default row follows {} from {}",
+                offline.local_branch, offline.remote
+            ),
+            _ => summary,
+        }
+    }
+
+    /// The refresh message for a default checkout the user removed.
+    fn removed_default_message(summary: &str, removed: &Path) -> String {
+        if removed.is_dir() {
+            format!(
+                "{summary}; the default checkout was removed, so it stays removed; open that folder to bring it back"
+            )
+        } else {
+            format!(
+                "{summary}; the default checkout was removed with its folder, so it stays removed; remove this repository and open it again to bring it back"
+            )
         }
     }
 
@@ -7885,7 +8610,7 @@ impl App {
                     Err(e) => self.set_message(format!("archive: {e}")),
                 }
             }
-            Some(SelId::Repository(_)) => {}
+            Some(SelId::Repository(_) | SelId::PendingDefault(_)) => {}
             None => {}
         }
     }
@@ -9437,6 +10162,735 @@ mod link_open {
     }
 }
 
+// ---- Phase 24: the default row (plan 24-04) ----
+impl App {
+    /// The saved main worktree and common directory of `repository`.
+    fn repository_paths(&self, repository: RepositoryKey) -> Option<(PathBuf, PathBuf)> {
+        self.repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .map(|saved| {
+                (
+                    saved.observed_main_worktree.to_path_buf(),
+                    saved.observed_common_dir.to_path_buf(),
+                )
+            })
+    }
+
+    /// Enter on a repository's default slot, from its pending row or its
+    /// parent, by the description's state. Returns true only for a usable
+    /// default checkout, which the caller opens on the ordinary path. A
+    /// not-created default is created and opened; held, unresolved and
+    /// removed defaults say why and create nothing. With no cached entry, or
+    /// one that names a row a removal has since dropped, the transition runs
+    /// first, so the answer is never a guess (review 24 iteration 2 WR-02).
+    fn open_default_slot(&mut self, repository: RepositoryKey) -> bool {
+        let stale = self.default_row(repository).is_none_or(|cached| {
+            default_row::names_a_missing_row(&self.repository_state, repository, cached)
+        });
+        if stale {
+            // Errors are memoized and shown by `refuse_default`.
+            let _ = self.transition_default(repository);
+        }
+        let name = self.repository_name(repository);
+        let Some(description) = self.default_description(repository) else {
+            // Nothing is known about the slot: the existing refusal below.
+            return true;
+        };
+        match description.state {
+            DefaultState::Checkout => true,
+            DefaultState::NotCreated => {
+                if let Err(error) = self.open_pending_default(repository) {
+                    self.set_message(format!(
+                        "{name}: the default worktree was created but its session did not start: {error}"
+                    ));
+                }
+                false
+            }
+            DefaultState::Held | DefaultState::Unresolved => {
+                let reason = description.reason.unwrap_or_default();
+                self.set_message(format!("{name}: {reason}; nothing was created"));
+                false
+            }
+            DefaultState::Removed => {
+                self.set_message(format!(
+                    "{name}: the default checkout was removed from baude; open its folder to bring it back, nothing was created"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Create `repository`'s not-created default worktree and open it, the
+    /// TUI half of PIN-02's creation on open (plan 24-05).
+    ///
+    /// Refused before any Git command while persistence is blocked or dirty,
+    /// a restore is deferring its saves or an activation is pending, with
+    /// the persistence refusal message (review 24-05 HIGH). Otherwise, under
+    /// the repository reservation: gather the facts, run core's
+    /// `open_default_worktree`, sync the live session branches it
+    /// re-observed, run the verified re-check, then save once. Nothing is
+    /// published, cached or broadcast until that save has written.
+    ///
+    /// A save failure before replacement rolls memory and the live branches
+    /// back for every outcome, a created worktree, one another actor made
+    /// and this adopted, or the main checkout that returned to the default
+    /// branch, and starts no session. Only a worktree this call created is
+    /// removed again, with plain `git worktree remove`; when that removal
+    /// fails the row stays in memory so baude keeps owning the worktree,
+    /// and persistence is marked dirty. A failure after replacement keeps
+    /// memory, marks persistence dirty, publishes the entry and starts no
+    /// session (review 24-05 cycle 2 HIGH).
+    ///
+    /// The reservation is dropped before `ensure_primary`, whose reopen
+    /// reservation would otherwise meet it and return Busy.
+    pub(crate) fn open_pending_default(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> Result<Option<u64>> {
+        if self.persistence_blocked
+            || self.persistence_dirty
+            || self.deferring_saves
+            || self.repository_state.has_pending_activation()
+        {
+            self.set_message(PERSISTENCE_ACTION_REFUSAL.into());
+            return Ok(None);
+        }
+        let name = self.repository_name(repository);
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            self.set_message(format!("{name}: the repository is no longer known"));
+            return Ok(None);
+        };
+        let checkout = {
+            let Ok(_reservation) = self.repository_reservations.reserve(repository) else {
+                self.set_message(format!(
+                    "{name}: the repository is busy; press enter again in a moment"
+                ));
+                return Ok(None);
+            };
+            // Taken before the facts, never after them, so a switch that
+            // lands once they are read leaves the published entry due
+            // (review 24 WR-04).
+            let fingerprint = default_row::head_fingerprint(&common_dir);
+            let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    self.set_message(format!("{name}: {error}; nothing was created"));
+                    return Ok(None);
+                }
+            };
+            let state_before = self.repository_state.clone();
+            let live_before = self.live_branches(repository);
+            let opened = match default_row::open_default_worktree(
+                &mut self.repository_state,
+                repository,
+                &facts,
+            ) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    self.set_message(format!("{name}: {error}"));
+                    return Ok(None);
+                }
+            };
+            #[cfg(test)]
+            if let (Some(hook), Some(created)) = (
+                self.created_default_hook_for_test.take(),
+                opened.created.as_ref(),
+            ) {
+                hook(&created.path);
+            }
+            // `save_durable_status` writes each live session's branch over
+            // its row, so a stale live branch would overwrite the one the
+            // transition re-observed (review 24-05 cycle 3 HIGH).
+            for (key, branch) in &opened.outcome.reobserved {
+                if let Some(id) = self.runtime_checkouts.get(key).copied() {
+                    if let Some(session) = self.session_mut(id) {
+                        session.branch = branch.clone();
+                    }
+                }
+            }
+            let results = default_row::reverify_transitioned_rows(
+                &self.repository_state,
+                repository,
+                &opened.outcome,
+            );
+            let staged = default_row::record_reverified_rows(&mut self.repository_state, &results)
+                .map_err(|error| error.to_string());
+            let saved = match staged {
+                Err(error) => Err(error),
+                Ok(_) if self.repository_state == state_before => Ok(()),
+                Ok(_) => match self.save_durable_status() {
+                    Ok(()) => {
+                        self.persistence_dirty = false;
+                        Ok(())
+                    }
+                    Err(error) if error.replacement_committed() => {
+                        // The durable file holds the new state.
+                        self.persistence_dirty = true;
+                        self.publish_opened_default(
+                            repository,
+                            fingerprint.clone(),
+                            &opened.outcome,
+                        );
+                        self.set_message(format!(
+                            "{name}: the default worktree was saved but the state file may not be durable: {error}; repair persistence, then press enter to open it"
+                        ));
+                        return Ok(None);
+                    }
+                    Err(error) => Err(format!("state not saved: {error}")),
+                },
+            };
+            if let Err(error) = saved {
+                if let Some(created) = &opened.created {
+                    if git::compensate_created_default_worktree(
+                        &created.main_worktree,
+                        &created.path,
+                    )
+                    .is_err()
+                    {
+                        // Keep the row so baude keeps owning the worktree.
+                        self.persistence_dirty = true;
+                        self.set_message(format!(
+                            "{name}: {error}; the default worktree at {} could not be removed again and is kept, repair persistence and save",
+                            created.path.display()
+                        ));
+                        return Ok(None);
+                    }
+                }
+                self.repository_state = state_before;
+                self.restore_live_branches(live_before);
+                self.set_message(format!(
+                    "{name}: {error}; the default worktree was not opened"
+                ));
+                return Ok(None);
+            }
+            self.publish_opened_default(repository, fingerprint.clone(), &opened.outcome);
+            opened.checkout
+        };
+        let runtime = self.ensure_primary(checkout)?;
+        self.selected_id = Some(SelId::Checkout(checkout));
+        self.record_context_use(SelId::Checkout(checkout));
+        Ok(runtime)
+    }
+
+    /// Publish what `open_pending_default` saved, through the one
+    /// publication point, under the `fingerprint` taken before its facts
+    /// were gathered. A worktree it created changes the fingerprint, so the
+    /// next check regathers once and sees any switch that landed meanwhile
+    /// (review 24 WR-04).
+    fn publish_opened_default(
+        &mut self,
+        repository: RepositoryKey,
+        fingerprint: HeadFingerprint,
+        outcome: &DefaultOutcome,
+    ) {
+        let name = self.repository_name(repository);
+        let messages = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.message(&name))
+            .collect();
+        self.publish_default(
+            repository,
+            DefaultCacheEntry {
+                fingerprint,
+                row: Some(outcome.default_row.clone()),
+                checked_at_ms: now_unix_ms(),
+            },
+            messages,
+        );
+    }
+
+    /// `repository`'s default as every surface describes it: the shared
+    /// `describe_default` over this App's state and its published cache.
+    pub(crate) fn default_description(
+        &self,
+        repository: RepositoryKey,
+    ) -> Option<DefaultDescription> {
+        default_row::describe_default(
+            &self.repository_state,
+            repository,
+            self.default_row(repository),
+        )
+    }
+
+    /// The name messages use for `repository`: its main worktree's folder.
+    fn repository_name(&self, repository: RepositoryKey) -> String {
+        self.repository_paths(repository)
+            .map(|(main, _)| repository_display_name(&main))
+            .unwrap_or_else(|| format!("repository {}", repository.get()))
+    }
+
+    /// The branch of every live session that runs a row of `repository`.
+    fn live_branches(&self, repository: RepositoryKey) -> Vec<(u64, Option<String>)> {
+        self.repository_state
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == repository)
+            .filter_map(|checkout| self.runtime_checkouts.get(&checkout.key).copied())
+            .filter_map(|id| self.session(id).map(|session| (id, session.branch.clone())))
+            .collect()
+    }
+
+    fn restore_live_branches(&mut self, saved: Vec<(u64, Option<String>)>) {
+        for (id, branch) in saved {
+            if let Some(session) = self.session_mut(id) {
+                session.branch = branch;
+            }
+        }
+    }
+
+    /// Apply the shared transition to memory and keep each re-observed
+    /// row's live session branch in step with Git, because
+    /// `save_durable_status` writes a live session's branch over its row's.
+    /// Neither saves nor touches the cache.
+    fn apply_default_in_memory(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+    ) -> std::result::Result<DefaultOutcome, DefaultTransitionError> {
+        let outcome =
+            default_row::apply_default_transition(&mut self.repository_state, repository, facts)?;
+        for (key, branch) in &outcome.reobserved {
+            if let Some(id) = self.runtime_checkouts.get(key).copied() {
+                if let Some(session) = self.session_mut(id) {
+                    session.branch = branch.clone();
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Record a failure memo for `repository`: the previous row is kept and
+    /// the new fingerprint and time are recorded, so the same fingerprint is
+    /// not gathered again until it changes or DEFAULT_RECHECK_MS passes. The
+    /// error is shown once per new fingerprint, naming the repository.
+    fn refuse_default(
+        &mut self,
+        repository: RepositoryKey,
+        fingerprint: HeadFingerprint,
+        error: DefaultApplyError,
+    ) -> DefaultApplyError {
+        let previous = self.default_rows.get(&repository);
+        let new = previous.is_none_or(|entry| entry.fingerprint != fingerprint);
+        let row = previous.and_then(|entry| entry.row.clone());
+        self.default_rows.insert(
+            repository,
+            DefaultCacheEntry {
+                fingerprint,
+                row,
+                checked_at_ms: now_unix_ms(),
+            },
+        );
+        if new {
+            let name = self.repository_name(repository);
+            self.set_message(format!("{name}: {error}"));
+        }
+        error
+    }
+
+    /// The one place a cache entry and its notices become visible. A
+    /// changed row asks for a redraw, because a quiet main-checkout switch
+    /// sets no message (review 24-04 HIGH).
+    fn publish_default(
+        &mut self,
+        repository: RepositoryKey,
+        entry: DefaultCacheEntry,
+        messages: Vec<String>,
+    ) {
+        let previous = self.default_rows.get(&repository).map(|entry| &entry.row);
+        let changed = previous != Some(&entry.row);
+        if changed {
+            self.dirty = true;
+        }
+        // A newly decided default supersedes what the migration found. An
+        // unchanged recheck decided nothing new, so the note stays until
+        // the row really changes (review 26-02 MEDIUM).
+        if changed && self.migration_notes.remove(&repository).is_some() {
+            self.dirty = true;
+        }
+        self.default_rows.insert(repository, entry);
+        for message in messages {
+            self.set_message(message);
+        }
+    }
+
+    /// Stage a restore-time outcome in the memo, the latest entry for a
+    /// repository replacing an earlier one and keeping its staging records.
+    fn defer_default(&mut self, mut deferred: DeferredDefault) {
+        if let Some(index) = self
+            .deferred_default_publications
+            .iter()
+            .position(|earlier| earlier.repository == deferred.repository)
+        {
+            let earlier = self.deferred_default_publications.remove(index);
+            let mut staged = earlier.staged;
+            staged.append(&mut deferred.staged);
+            deferred.staged = staged;
+            let mut adopted = earlier.adopted;
+            adopted.append(&mut deferred.adopted);
+            deferred.adopted = adopted;
+        }
+        self.deferred_default_publications.push(deferred);
+    }
+
+    /// Seed the default cache from a migration that was written: one entry
+    /// per repository it looked at, with the fingerprint taken before its
+    /// gather and the row it decided, `None` for a left repository with no
+    /// row. Sets no message; the report's one message is held by the caller.
+    /// Called only on `Ok`, so a migration that returned an error publishes
+    /// nothing.
+    fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
+        let checked_at_ms = now_unix_ms();
+        for migrated in &report.repositories {
+            if let Some((kind, reason)) = migrated.outcome.note() {
+                self.migration_notes
+                    .insert(migrated.repository, (kind, reason.to_owned()));
+            }
+            self.default_rows.insert(
+                migrated.repository,
+                DefaultCacheEntry {
+                    fingerprint: migrated.fingerprint.clone(),
+                    row: migrated.outcome.row().cloned(),
+                    checked_at_ms,
+                },
+            );
+        }
+        self.dirty = true;
+    }
+
+    /// Restore Phase A wrote: publish every staged default.
+    fn publish_deferred_defaults(&mut self) {
+        for deferred in std::mem::take(&mut self.deferred_default_publications) {
+            self.publish_default(deferred.repository, deferred.entry, deferred.messages);
+        }
+    }
+
+    /// Restore Phase A's write failed for good: drop the memo and revert, in
+    /// reverse order, the default-row fields it staged, the protection lifts
+    /// its verified re-checks recorded, and the rows it adopted, so memory
+    /// matches the file again (review 24 WR-06).
+    ///
+    /// Each repository's staged change is reverted whole or not at all
+    /// (review 24 iteration 2 IN-01, iteration 3 WR-01). One transition can
+    /// demote one row and promote another, so reverting row by row could put
+    /// the demoted row back as `PrimaryDefault` while the promoted one kept
+    /// the role, two defaults that validation refuses. The revert is worked
+    /// out on a copy of the state, every staged row in reverse order, and
+    /// taken only when every row still holds what its staging left in each
+    /// field group that staging changed: the role, the branch, the lifted
+    /// protection. A change since to a group the staging did not touch does
+    /// not count and is kept. When any row fails the check, or is gone, the
+    /// whole staged change stays, adopted rows included, because putting
+    /// part of it back could pair an old default with a newer lifecycle or
+    /// leave two defaults, and persistence is marked dirty so the next save
+    /// writes it as a deliberate decision.
+    fn revert_deferred_defaults(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_default_publications);
+        for memo in deferred.into_iter().rev() {
+            let mut reverted = self.repository_state.clone();
+            let whole = memo
+                .staged
+                .iter()
+                .rev()
+                .all(|staged| revert_staged_row(&mut reverted, staged));
+            if !whole {
+                self.persistence_dirty = true;
+                continue;
+            }
+            reverted
+                .checkouts
+                .retain(|row| !memo.adopted.contains(&row.key));
+            self.repository_state = reverted;
+            // The live session branch follows its row's branch group: put
+            // back exactly where `revert_staged_row` put the row's back.
+            for staged in memo.staged.into_iter().rev() {
+                if staged.before.observed_branch == staged.after.observed_branch
+                    && staged.before.session.branch == staged.after.session.branch
+                {
+                    continue;
+                }
+                if let Some(id) = self.runtime_checkouts.get(&staged.key).copied() {
+                    if let Some(session) = self.session_mut(id) {
+                        session.branch = staged.session_branch;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply `facts` for `repository`, whose reservation the caller holds:
+    /// the transition, the verified re-check, then one save, published only
+    /// by the rule below (reviews 24-02 cycle 2 and 24-04 cycles 1 to 3).
+    ///
+    /// Nothing is published, cached or broadcast until the single final save
+    /// for that transition, including the protection lift, has written. The
+    /// save runs whenever the state differs from the baseline taken here,
+    /// whatever the outcome's role changes say. The entry and notices are
+    /// published when the state is unchanged and no save is deferred, when
+    /// the save wrote, or when it failed after replacement, which marks
+    /// persistence dirty. A failure before replacement rolls the state and
+    /// the live session branches back, marks persistence dirty, publishes
+    /// nothing and leaves the previous entry, old fingerprint included, so
+    /// the next turn retries. While restore defers saves every outcome goes
+    /// to the restore memo instead.
+    fn apply_default_facts_reserved(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+        fingerprint: HeadFingerprint,
+    ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
+        let baseline = self.repository_state.clone();
+        let live_before = self.live_branches(repository);
+        self.commit_default_transition(repository, facts, fingerprint, false, baseline, live_before)
+    }
+
+    /// [`App::apply_default_facts_reserved`] against a `baseline` the caller
+    /// took earlier: admission passes the state from before
+    /// `ensure_repository_row`, so its new parent, its swept rows and the
+    /// transition are saved, or rolled back, together (review 24-04 cycle 2
+    /// HIGH). A refusal or a failed save restores `baseline` and
+    /// `live_before`.
+    ///
+    /// `due_at_once` publishes the entry already due, for a caller whose
+    /// `fingerprint` could only be taken after its facts were read.
+    fn commit_default_transition(
+        &mut self,
+        repository: RepositoryKey,
+        facts: &DefaultFacts,
+        fingerprint: HeadFingerprint,
+        due_at_once: bool,
+        baseline: RepositoryState,
+        live_before: Vec<(u64, Option<String>)>,
+    ) -> std::result::Result<DefaultApplied, DefaultApplyError> {
+        let outcome = match self.apply_default_in_memory(repository, facts) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.repository_state = baseline;
+                self.restore_live_branches(live_before);
+                return Err(self.refuse_default(
+                    repository,
+                    fingerprint,
+                    DefaultApplyError::Transition(error),
+                ));
+            }
+        };
+        // Review 24-02 cycle 2 HIGH: a demoted row whose stale protection the
+        // verified reconcile lifts is lifted under this same reservation, and
+        // the save below covers it.
+        let results =
+            default_row::reverify_transitioned_rows(&self.repository_state, repository, &outcome);
+        if let Err(error) =
+            default_row::record_reverified_rows(&mut self.repository_state, &results)
+        {
+            self.repository_state = baseline;
+            self.restore_live_branches(live_before);
+            return Err(self.refuse_default(
+                repository,
+                fingerprint,
+                DefaultApplyError::Transition(error),
+            ));
+        }
+        let changed = self.repository_state != baseline;
+        let name = self.repository_name(repository);
+        let entry = DefaultCacheEntry {
+            fingerprint,
+            row: Some(outcome.default_row.clone()),
+            checked_at_ms: if due_at_once { 0 } else { now_unix_ms() },
+        };
+        let messages: Vec<String> = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.message(&name))
+            .collect();
+        if self.deferring_saves {
+            // Even a no-op here may have been computed over another active
+            // row's staged, unwritten change (review 24-04 cycle 3 HIGH).
+            if changed {
+                // Marks restore's one deferred write as owed.
+                let _ = self.save_durable_status();
+                self.dirty = true;
+            }
+            let staged = staged_default_fields(&baseline, &self.repository_state, repository);
+            self.defer_default(DeferredDefault {
+                repository,
+                entry,
+                messages,
+                staged,
+                adopted: outcome.adopted.into_iter().collect(),
+            });
+            return Ok(DefaultApplied { outcome, changed });
+        }
+        if !changed {
+            self.publish_default(repository, entry, messages);
+            return Ok(DefaultApplied { outcome, changed });
+        }
+        let mut degraded = None;
+        match self.save_durable_status() {
+            Ok(()) => self.persistence_dirty = false,
+            Err(error) if error.replacement_committed() => {
+                // The durable file holds the new state.
+                self.persistence_dirty = true;
+                degraded = Some(error);
+            }
+            Err(error) => {
+                self.repository_state = baseline;
+                self.restore_live_branches(live_before);
+                self.persistence_dirty = true;
+                self.set_message(format!(
+                    "{name}: the default row change was not saved: {error}"
+                ));
+                return Err(DefaultApplyError::Save(error));
+            }
+        }
+        self.dirty = true;
+        let quiet = messages.is_empty();
+        self.publish_default(repository, entry, messages);
+        if let (Some(error), true) = (degraded, quiet) {
+            self.set_message(format!("{name}: state not saved: {error}"));
+        }
+        Ok(DefaultApplied { outcome, changed })
+    }
+
+    /// Run the transition for `repository`: reserve it, then gather its
+    /// facts under the reservation, never before (review 24-06 HIGH), then
+    /// apply. A busy repository returns `Ok(None)` with the cache unchanged
+    /// (CONTEXT Concurrency). A gather error, IdentityChanged included,
+    /// applies nothing and is memoized like any failure.
+    fn transition_default(
+        &mut self,
+        repository: RepositoryKey,
+    ) -> std::result::Result<Option<DefaultApplied>, DefaultApplyError> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(None);
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let Ok(_reservation) = self.repository_reservations.reserve(repository) else {
+            return Ok(None);
+        };
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                return Err(self.refuse_default(
+                    repository,
+                    fingerprint,
+                    DefaultApplyError::Gather(error),
+                ))
+            }
+        };
+        self.apply_default_facts_reserved(repository, &facts, fingerprint)
+            .map(Some)
+    }
+
+    /// The reopen half of [`App::reopen_checkout`]'s transition, run under
+    /// the caller's reopen guard. Restore's staged memo counts as an entry,
+    /// so a second active row of the same repository does not gather again.
+    fn transition_default_for_reopen(&mut self, repository: RepositoryKey) -> Result<()> {
+        let Some((main_worktree, common_dir)) = self.repository_paths(repository) else {
+            return Ok(());
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let staged = self
+            .deferred_default_publications
+            .iter()
+            .find(|deferred| deferred.repository == repository)
+            .is_some_and(|deferred| deferred.entry.fingerprint == fingerprint);
+        if staged || !self.default_row_due(repository, &fingerprint) {
+            return Ok(());
+        }
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, DefaultApplyError::Gather(error));
+                return Ok(());
+            }
+        };
+        match self.apply_default_facts_reserved(repository, &facts, fingerprint) {
+            Err(DefaultApplyError::Save(error)) => Err(anyhow::Error::new(error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `repository`'s cached default is due for a fresh gather:
+    /// no entry, a changed fingerprint, or an entry older than
+    /// DEFAULT_RECHECK_MS.
+    fn default_row_due(&self, repository: RepositoryKey, fingerprint: &HeadFingerprint) -> bool {
+        match self.default_rows.get(&repository) {
+            None => true,
+            Some(entry) => {
+                entry.fingerprint != *fingerprint
+                    || now_unix_ms().saturating_sub(entry.checked_at_ms)
+                        >= default_row::DEFAULT_RECHECK_MS
+            }
+        }
+    }
+
+    /// The tick's default-row check (CONTEXT FU-5, RESEARCH Pitfall 6).
+    ///
+    /// Runs at most once per META_POLL_MS, only after the first frame, never
+    /// during restore and never while persistence is blocked, because
+    /// nothing it decides could be saved. It walks repositories in
+    /// `first_seen_order` from a round-robin cursor, skipping any with an
+    /// online add or refresh pending, and stats each with `head_fingerprint`.
+    /// The first that is due gets `transition_default` and the walk stops,
+    /// so at most one repository's facts are gathered per check. The cursor
+    /// moves just past that repository whatever the result, applied, busy or
+    /// failed, so a failing repository never starves the rest (review 24-04
+    /// HIGH).
+    ///
+    /// DEFAULT_RECHECK_MS is an eligibility threshold here, counted in
+    /// completed checks: with N eligible repositories, one is gathered
+    /// within N completed checks in which it is not busy. No wall-clock
+    /// bound is promised, because each check runs its Git work
+    /// synchronously on the UI loop and a busy repository waits for a later
+    /// turn (review 24-04 cycles 2 and 3 MEDIUM).
+    fn check_default_rows(&mut self) {
+        if !self.first_frame_drawn
+            || self.restore_in_progress()
+            || self.deferring_saves
+            || self.persistence_blocked
+        {
+            return;
+        }
+        let now = now_unix_ms();
+        if now.saturating_sub(self.last_default_check_ms) < META_POLL_MS {
+            return;
+        }
+        self.last_default_check_ms = now;
+        let mut order: Vec<(u64, RepositoryKey, PathBuf)> = self
+            .repository_state
+            .repositories
+            .iter()
+            .map(|saved| {
+                (
+                    saved.first_seen_order,
+                    saved.key,
+                    saved.observed_common_dir.to_path_buf(),
+                )
+            })
+            .collect();
+        order.sort_by_key(|(order, key, _)| (*order, *key));
+        let count = order.len();
+        for step in 0..count {
+            let index = (self.default_check_cursor + step) % count;
+            let (_, repository, common_dir) = &order[index];
+            if self.default_resolution_pending(*repository) || self.default_add_pending(common_dir)
+            {
+                continue;
+            }
+            let fingerprint = default_row::head_fingerprint(common_dir);
+            if !self.default_row_due(*repository, &fingerprint) {
+                continue;
+            }
+            self.default_check_cursor = (index + 1) % count;
+            // Errors are memoized and shown by `refuse_default`.
+            let _ = self.transition_default(*repository);
+            return;
+        }
+    }
+}
+
 /// Stop every runtime `app` lists and reap what each one leaves behind.
 /// Test-only, shared by the app tests and the loop tests in `main.rs`.
 ///
@@ -9480,14 +10934,14 @@ pub(crate) fn session_reapers(
 mod tests {
     use super::{
         active_restore_checkouts, checkout_for_runtime, kill_all_and_reap, local_admission_route,
-        require_same_checkout_path, session_reapers, App, Focus, LocalAdmissionRoute, Modal,
-        RestoreSite, SelId,
+        session_reapers, App, Focus, LocalAdmissionRoute, Modal, RestoreSite, SelId,
     };
     use crate::hierarchy::LocalRow;
     use baude_core::lifecycle::{
         canonical_lifecycle_contract_vectors, canonical_lifecycle_trace, normalize_lifecycle_trace,
         LifecycleOutcome, RepositoryReservations,
     };
+    use baude_core::migration::MigrationNoteKind;
     use baude_core::persist;
     use baude_core::repository::{
         CheckoutHealth, CheckoutKey, CheckoutLifecycle, CheckoutRole, PersistedPath,
@@ -10065,6 +11519,15 @@ mod tests {
     #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
                   to a named local that outlives the test body"]
     fn admission_repo(name: &str) -> AdmissionRepo {
+        admission_repo_on(name, "main")
+    }
+
+    /// [`admission_repo`] with the repository, its bare origin and the
+    /// pushed branch all on `branch`, so the `git init` shape can start on
+    /// `master` the way an older Git's default leaves it.
+    #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
+                  to a named local that outlives the test body"]
+    fn admission_repo_on(name: &str, branch: &str) -> AdmissionRepo {
         let (root, owned_root) = match std::env::var_os("BAUDE_TEST_FIXTURE_ROOT") {
             Some(root) => {
                 let root = PathBuf::from(root);
@@ -10110,7 +11573,7 @@ mod tests {
             &origin,
             &repo,
             &baude_core::testing::CommittedRepo {
-                branch: Some("main"),
+                branch: Some(branch),
                 file: "file",
                 contents: b"one",
                 name: "Test",
@@ -10132,9 +11595,22 @@ mod tests {
     #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
                   to a named local that outlives the test body"]
     fn admission_repo_cloned(name: &str) -> AdmissionRepo {
-        let pushed = admission_repo(name);
+        admission_repo_cloned_on(name, "main")
+    }
+
+    /// [`admission_repo_cloned`] with the pushed repository on `branch` and
+    /// the bare origin's HEAD pointed at it first, so the clone checks
+    /// `branch` out and records `origin/HEAD` as `origin/<branch>`.
+    #[must_use = "the returned AdmissionRepo owns the redirect that contains this fixture; bind it \
+                  to a named local that outlives the test body"]
+    fn admission_repo_cloned_on(name: &str, branch: &str) -> AdmissionRepo {
+        let pushed = admission_repo_on(name, branch);
         let root = pushed.root().to_path_buf();
         let origin = root.join("origin.git");
+        git(
+            &origin,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        );
         let clone = root.join("clone");
         let _ = std::fs::remove_dir_all(&clone);
         git(
@@ -10756,6 +12232,48 @@ mod tests {
                     SidebarAction::Activity,
                     SidebarAction::Gsd,
                     SidebarAction::Refuse(SidebarRefusal::UnavailableArchive),
+                ],
+            ),
+            (
+                "pending default",
+                action_view(
+                    ActionSelection::PendingDefault { creatable: true },
+                    false,
+                    None,
+                ),
+                [
+                    SidebarAction::Open,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove),
+                    SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
+                    SidebarAction::None,
+                    SidebarAction::Info,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                ],
+            ),
+            (
+                "held default",
+                action_view(
+                    ActionSelection::PendingDefault { creatable: false },
+                    false,
+                    None,
+                ),
+                [
+                    SidebarAction::Open,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove),
+                    SidebarAction::Refuse(SidebarRefusal::NoLiveRuntime),
+                    SidebarAction::None,
+                    SidebarAction::Info,
+                    SidebarAction::None,
+                    SidebarAction::None,
+                    SidebarAction::None,
                 ],
             ),
             (
@@ -11414,35 +12932,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_checkout_ownership_cannot_move_to_an_external_path() {
-        let mut state = RepositoryState::default();
-        let repository_key = state.allocate_repository_key().unwrap();
-        let order = state.allocate_first_seen_order().unwrap();
-        let path = PersistedPath::from_path(Path::new("/managed/default"));
-        state.repositories.push(SavedRepository {
-            key: repository_key,
-            observed_common_dir: path.clone(),
-            observed_main_worktree: path,
-            first_seen_order: order,
-            health: RepositoryHealth::Available,
-            physical_key: repository_key.get().to_string(),
-        });
-        add_checkout(&mut state, CheckoutRole::PrimaryDefault, true);
-        state.checkouts[0].managed_by_baude = true;
-        state.checkouts[0].observed_path = PersistedPath::from_path(Path::new("/managed/default"));
-
-        assert!(
-            require_same_checkout_path(&state.checkouts[0], Path::new("/external/default"))
-                .is_err()
-        );
-        assert!(state.checkouts[0].managed_by_baude);
-        assert_eq!(
-            state.checkouts[0].observed_path.to_path_buf(),
-            PathBuf::from("/managed/default")
-        );
-    }
-
-    #[test]
     fn manual_restart_resolves_managed_runtime_for_reconciliation() {
         let mut state = RepositoryState::default();
         let repository_key = state.allocate_repository_key().unwrap();
@@ -11464,8 +12953,12 @@ mod tests {
         assert_eq!(checkout_for_runtime(&runtimes, 99), None);
     }
 
+    /// Phase 24: admission saves its rows once against the baseline taken
+    /// before the repository row, so a failed save rolls everything back and
+    /// starts nothing. Restated from
+    /// `production_admission_retains_intent_without_runtime_on_save_failure`.
     #[test]
-    fn production_admission_retains_intent_without_runtime_on_save_failure() {
+    fn production_admission_rolls_back_without_runtime_on_save_failure() {
         let fixture = admission_repo("save-failure");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
@@ -11482,8 +12975,8 @@ mod tests {
         assert_eq!(app.spawn_attempts_for_test, 0);
         assert!(app.sessions.is_empty());
         assert!(app.runtime_checkouts.is_empty());
-        assert_eq!(app.repository_state.checkouts.len(), 1);
-        assert!(app.repository_state.checkouts[0].active_intent());
+        assert!(app.repository_state.checkouts.is_empty());
+        assert!(app.repository_state.repositories.is_empty());
         assert_eq!(std::fs::read(&blocked_root).unwrap(), b"not a directory");
     }
 
@@ -11502,7 +12995,8 @@ mod tests {
         let error = app.admit_repository(&repo).unwrap_err().to_string();
 
         assert!(error.contains("pty unavailable"), "got: {error}");
-        assert_eq!(app.save_attempts_for_test.get(), 1);
+        // Admission's own save, then the activation's.
+        assert_eq!(app.save_attempts_for_test.get(), 2);
         assert_eq!(app.spawn_attempts_for_test, 1);
         assert!(app.sessions.is_empty());
         assert!(app.runtime_checkouts.is_empty());
@@ -11572,48 +13066,25 @@ mod tests {
     /// workspace creates a managed default worktree on `main`. Git's inventory is
     /// shared, so this workspace then sees `main` checked out there. It must refuse
     /// the repository, naming the workspace, and keep no row pointing into it.
+    /// #149 under Phase 24: a default branch held by another workspace's
+    /// managed worktree is never this workspace's default. Admission opens
+    /// the admitted main row, shows the held reason naming that workspace,
+    /// and no row points into it. Restated from
+    /// `admit_repository_refuses_a_default_held_by_another_workspace`, which
+    /// expected the admission itself to be refused.
     #[test]
-    fn admit_repository_refuses_a_default_held_by_another_workspace() {
+    fn admit_repository_reports_a_default_held_by_another_workspace() {
         let fixture = admission_repo_cloned("held-default");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
         git(&repo, &["switch", "-c", "feature/work"]);
 
         let smoke_dir = managed_root().join("smoke");
-        {
-            let _smoke = baude_core::workspace::override_for_test(
-                &baude_core::persist::Config {
-                    workspace: Some("smoke".into()),
-                    ..baude_core::persist::Config::default()
-                },
-                None,
-            );
-            let smoke_state = root.join("smoke-state");
-            std::fs::create_dir_all(&smoke_state).unwrap();
-            let mut smoke = App::new(repo.clone());
-            smoke.remote = None;
-            smoke.config.claude_cmd = Some("sh -c 'sleep 30'".into());
-            smoke.persistence_root_for_test = Some(smoke_state);
-            smoke
-                .admit_repository(&repo)
-                .unwrap()
-                .expect("smoke runtime");
-            let held = smoke
-                .repository_state
-                .checkouts
-                .iter()
-                .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
-                .expect("smoke primary default")
-                .session
-                .cwd
-                .to_path_buf();
-            assert!(
-                held.starts_with(smoke_dir.canonicalize().unwrap()),
-                "smoke must create its default under its own directory: {}",
-                held.display()
-            );
-            kill_all_and_reap(&mut smoke);
-        }
+        let held = smoke_dir.join("repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(&repo, &["worktree", "add", held.to_str().unwrap(), "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
 
         let state_root = root.join("state");
         std::fs::create_dir_all(&state_root).unwrap();
@@ -11621,11 +13092,20 @@ mod tests {
         app.remote = None;
         app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
         app.persistence_root_for_test = Some(state_root);
-        let error = app
+        let runtime = app
             .admit_repository(&repo)
-            .expect_err("a default held by another workspace is refused")
-            .to_string();
-        assert!(error.contains("workspace smoke"), "{error}");
+            .expect("admission opens the main row")
+            .expect("a runtime");
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        assert!(message.contains("workspace smoke"), "{message}");
+        let main_row = row_at_path(&app, &repo).expect("the main row");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(app.runtime_checkouts.get(&main_row.key), Some(&runtime));
+        let repository = repository_key_of(&app, &common_dir_of(&repo)).expect("repository");
+        assert!(matches!(
+            app.default_row(repository),
+            Some(baude_core::default_row::DefaultRow::Held { .. })
+        ));
         let smoke_canonical = smoke_dir.canonicalize().unwrap();
         assert!(
             app.repository_state
@@ -11639,6 +13119,128 @@ mod tests {
             app.repository_state.checkouts
         );
         kill_all_and_reap(&mut app);
+
+        // Criterion 1, P4, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_state_at(&root.join("state"));
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::Main,
+                Some("refs/heads/feature/work".to_owned())
+            )),
+            "the state file holds the main checkout as Main on its branch"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the admission created and removed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the admission moved no ref"
+        );
+    }
+
+    /// Criterion 1, P4, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a default branch held by another
+    /// workspace's managed worktree is never this workspace's default. The
+    /// admission opens the main row and names the holder, the state file read
+    /// back from disk holds the main checkout as `Main` on its branch and no
+    /// `primary_default` row of the repository, and Git is unchanged by the
+    /// admission.
+    #[test]
+    fn e2e_default_held_by_another_workspace_on_an_init_repository() {
+        let fixture = admission_repo("e2e-held-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature/work"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+
+        let smoke_dir = managed_root().join("smoke");
+        let held = smoke_dir.join("repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let (mut app, state_root) = online_add_app(&fixture);
+        let runtime = app
+            .admit_repository(&repo)
+            .expect("admission opens the main row")
+            .expect("a runtime");
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let main_row = row_at_path(&app, &repo).expect("the main row");
+        let opened = app.runtime_checkouts.get(&main_row.key).copied();
+        let common_dir = common_dir_of(&repo);
+        let repository = repository_key_of(&app, &common_dir).expect("repository");
+        let default = app.default_row(repository).cloned();
+        let rows = app.repository_state.checkouts.clone();
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            matches!(
+                default,
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ),
+            "the default is held by another workspace: {default:?}; message: {message}"
+        );
+        assert!(message.contains("workspace smoke"), "{message}");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/feature/work")
+        );
+        assert_eq!(opened, Some(runtime), "the main row is opened");
+        let smoke_canonical = smoke_dir.canonicalize().unwrap();
+        assert!(
+            rows.iter().all(|checkout| !checkout
+                .observed_path
+                .to_path_buf()
+                .starts_with(&smoke_canonical)),
+            "no row may point into another workspace: {rows:?}"
+        );
+
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::Main,
+                Some("refs/heads/feature/work".to_owned())
+            )),
+            "the state file holds the main checkout as Main on its branch"
+        );
+        assert!(
+            saved.checkouts.iter().all(|checkout| !checkout
+                .observed_path
+                .to_path_buf()
+                .starts_with(&smoke_canonical)),
+            "no saved row points into another workspace: {:?}",
+            saved.checkouts
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the admission created and removed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the admission moved no ref"
+        );
     }
 
     /// The admission sweep skips another workspace's managed worktrees, so a
@@ -12463,8 +14065,12 @@ mod tests {
         }
     }
 
+    /// CONTEXT FU-1, review 24-08 LOW: a sibling relaunch leaves the removed
+    /// primary removed and opens the admitted sibling's own row. Inverted from
+    /// `removed_primary_stays_removed_on_sibling_relaunch`, which asserted no
+    /// session started.
     #[test]
-    fn removed_primary_stays_removed_on_sibling_relaunch() {
+    fn removed_primary_stays_removed_and_the_sibling_opens_on_relaunch() {
         let fx = relaunch_fixture("removed-primary-kept");
         let (mut first, removed, primary_path) = remove_primary(&fx);
         let list_before = worktree_list(&fx.repo);
@@ -12481,6 +14087,8 @@ mod tests {
             checkout_row(&restarted, &fx.repo).map(|row| (row.key, row.role, row.first_seen_order));
         let entry_kept = is_suppressed(&fx.repo);
         let folder_kept = fx.repo.is_dir();
+        let sibling_opened = checkout_row(&restarted, &fx.linked)
+            .is_some_and(|row| restarted.runtime_checkouts.contains_key(&row.key));
         let sessions_started = restarted.sessions.len();
         let counter_after = restarted.repository_state.next_checkout_key;
         let valid = restarted
@@ -12529,20 +14137,28 @@ mod tests {
                 .is_some_and(|message| message.contains(&named)),
             "the message names the folder that brings the checkout back: {message:?}"
         );
-        assert_eq!(sessions_started, 0, "a sibling launch starts no session");
+        assert_eq!(sessions_started, 1, "the sibling launch opens its own row");
+        assert!(sibling_opened, "the session is the admitted sibling's");
         assert_eq!(
             counter_after, counter_before,
             "the checkout key allocator did not advance"
         );
     }
 
+    /// CONTEXT FU-1: the managed shape. Inverted from
+    /// `removed_primary_managed_is_not_recreated_on_sibling_relaunch`, which
+    /// asserted no session started: the launch opens the clone's main row.
     #[test]
-    fn removed_primary_managed_is_not_recreated_on_sibling_relaunch() {
+    fn removed_primary_managed_is_not_recreated_and_the_sibling_opens_on_relaunch() {
         let fx = relaunch_fixture("removed-primary-managed");
-        // No worktree holds the default branch, so baude makes its own.
+        // No worktree holds the default branch, so baude makes its own when
+        // the default row is opened, as plan 24-05's Enter does.
         git(&fx.repo, &["switch", "-c", "feature/work"]);
         let mut first = relaunch_app(&fx, fx.repo.clone());
         first.restore();
+        let repository = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+        let primary = open_default_for_test(&mut first, repository);
+        first.ensure_primary(primary).expect("open the default row");
         let primary_managed = first
             .repository_state
             .checkouts
@@ -12615,7 +14231,7 @@ mod tests {
                 .is_some_and(|message| message.contains("remove this repository")),
             "the message says how to bring the checkout back: {message:?}"
         );
-        assert_eq!(sessions_started, 0, "a sibling launch starts no session");
+        assert_eq!(sessions_started, 1, "the launch opens the clone's main row");
         assert_eq!(
             counter_after, counter_before,
             "the checkout key allocator did not advance"
@@ -12735,11 +14351,13 @@ mod tests {
         assert_fresh_primary(&seen, &removed, &fx.repo);
     }
 
-    /// READM-04, the `n` route: after a sibling relaunch left the primary
-    /// removed, opening a sibling changes nothing, and opening the removed
-    /// folder itself brings the primary back.
+    /// READM-04, the `n` route, under CONTEXT FU-1: after a sibling relaunch
+    /// left the primary removed, opening a sibling opens that sibling's row
+    /// and derives no primary, and opening the removed folder itself brings
+    /// the primary back. Inverted from `removed_primary_returns_through_open_route`,
+    /// which asserted the sibling started no session.
     #[test]
-    fn removed_primary_returns_through_open_route() {
+    fn removed_primary_returns_through_open_route_after_the_siblings_open() {
         let fx = relaunch_fixture("removed-primary-open");
         let common_dir = common_dir_of(&fx.repo);
         let (mut first, removed, _primary_path) = remove_primary(&fx);
@@ -12778,7 +14396,10 @@ mod tests {
             Some(fx.repo.clone()),
             "opening a sibling leaves the fact in place"
         );
-        assert_eq!(sibling_sessions, 0, "opening a sibling starts no session");
+        assert_eq!(
+            sibling_sessions, 2,
+            "the relaunch opened the linked sibling and n opened the unmanaged one"
+        );
         assert_eq!(
             sibling_counter, counter_after_removal,
             "opening a sibling spends no checkout key"
@@ -12826,10 +14447,14 @@ mod tests {
     fn remove_managed_primary(
         fx: &RelaunchFixture,
     ) -> (App, RemovedIdentity, PathBuf, Option<String>, Option<bool>) {
-        // No worktree holds the default branch, so baude makes its own.
+        // No worktree holds the default branch, so baude makes its own when
+        // the default row is opened, as plan 24-05's Enter does.
         git(&fx.repo, &["switch", "-c", "feature/work"]);
         let mut app = relaunch_app(fx, fx.repo.clone());
         app.restore();
+        let repository = repository_key_of(&app, &common_dir_of(&fx.repo)).expect("repository");
+        let primary = open_default_for_test(&mut app, repository);
+        app.ensure_primary(primary).expect("open the default row");
         let (default_branch, managed) = app
             .repository_state
             .checkouts
@@ -12918,12 +14543,14 @@ mod tests {
         assert_fresh_primary(&seen, &removed, &primary_path);
     }
 
-    /// READM-04 when the removal deleted the folder, second way back: removing
-    /// the repository row drops its entries and the fact with them, and
-    /// admitting the repository again derives a primary as a first admission
-    /// does, a new managed worktree under a fresh key.
+    /// READM-04 when the removal deleted the folder, second way back, under
+    /// Phase 24: removing the repository row drops its entries and the fact
+    /// with them, and admitting the repository again is a first admission,
+    /// which creates nothing: the default on the default branch is not
+    /// created until the user opens it (CONTEXT Creation). Inverted from
+    /// `removed_primary_managed_returns_after_repository_readmission`.
     #[test]
-    fn removed_primary_managed_returns_after_repository_readmission() {
+    fn removed_primary_managed_is_not_created_again_after_repository_readmission() {
         use baude_core::removal::RemovalTarget;
         let fx = relaunch_fixture("removed-primary-readmit");
         let common_dir = common_dir_of(&fx.repo);
@@ -12942,11 +14569,24 @@ mod tests {
             .find(|row| row.observed_common_dir == PersistedPath::from_path(&common_dir))
             .map(|row| row.key)
             .expect("the relaunch kept the repository row");
+        // The launch opened the clone's main row (CONTEXT FU-1), so the
+        // removal is handed its live session.
+        let live: Vec<(CheckoutKey, u64)> = sibling
+            .runtime_checkouts
+            .iter()
+            .map(|(key, id)| (*key, *id))
+            .collect();
+        let runtimes = live
+            .into_iter()
+            .map(|(key, id)| {
+                row_runtime(&mut sibling, baude_core::removal::RowKey::Checkout(key), id)
+            })
+            .collect();
         remove_row(
             &fx,
             &mut sibling,
             RemovalTarget::Repository(repository_key),
-            Vec::new(),
+            runtimes,
         );
         let fact_after_repository_removal = removed_primary_fact(&common_dir);
         let repositories_after_removal = sibling.repository_state.repositories.len();
@@ -12973,6 +14613,11 @@ mod tests {
             .first()
             .is_some_and(|(_, _, _, path)| path.is_dir());
         let fact_after_return = removed_primary_fact(&common_dir);
+        let returned_default = returned
+            .repository_state
+            .repositories
+            .first()
+            .and_then(|repository| returned.default_row(repository.key).cloned());
         let repositories_after_return = returned.repository_state.repositories.len();
         let valid = returned
             .repository_state
@@ -13001,25 +14646,20 @@ mod tests {
         );
         assert_eq!(repositories_after_removal, 0, "the repository row is gone");
         assert_eq!(
-            primaries.len(),
-            1,
-            "exactly one primary after the repository is admitted again: {primaries:?}, message {message:?}"
+            primaries,
+            Vec::new(),
+            "the admission creates no default; message {message:?}"
         );
-        let (key, first_seen_order, resume_id, _path) = &primaries[0];
-        assert!(
-            *key > removed.max_key && *key != removed.key,
-            "new CheckoutKey: {key:?}"
-        );
-        assert!(
-            *first_seen_order > removed.max_order && *first_seen_order != removed.first_seen_order,
-            "new first_seen_order: {first_seen_order}"
-        );
-        assert_eq!(*resume_id, None, "nothing resumed from the removed row");
-        assert!(primary_on_disk, "the new primary has a folder");
+        let _ = (&removed, primary_on_disk);
         assert_eq!(
             worktree_count(&list_after_return),
-            worktree_count(&list_after_removal) + 1,
-            "exactly one worktree more than after the repository removal:\n{list_after_removal}\n{list_after_return}"
+            worktree_count(&list_after_removal),
+            "no worktree is created:\n{list_after_removal}\n{list_after_return}"
+        );
+        assert_eq!(
+            returned_default,
+            Some(not_created("main")),
+            "the default is not created yet"
         );
         assert_eq!(fact_after_return, None, "the admission writes no fact");
         assert_eq!(repositories_after_return, 1, "one repository row again");
@@ -13252,12 +14892,14 @@ mod tests {
         kill_all_and_reap(&mut app);
     }
 
-    /// SQ-5, end to end: the user runs `git switch` in their own primary
-    /// checkout and reopens the repository. Before, re-admission marked the
-    /// repository "identity changed" and refused its topology; now the
-    /// primary follows the branch and nothing new is created under it.
+    /// SQ-5 under Phase 24 (PIN-02): the user runs `git switch` in their
+    /// own primary checkout and reopens the repository. The same row stays
+    /// the main checkout's row, now Main on the branch the user chose, and
+    /// available; nothing is created under it and the default row, on main,
+    /// is not created yet. Inverted from
+    /// `admit_repository_follows_a_git_switch_in_the_unmanaged_primary`.
     #[test]
-    fn admit_repository_follows_a_git_switch_in_the_unmanaged_primary() {
+    fn admit_repository_keeps_a_switched_main_checkout_as_main_and_moves_the_default() {
         let fixture = admission_repo("primary-follows-switch");
         let repo = fixture.path().to_path_buf();
         let root = repo.parent().unwrap().to_path_buf();
@@ -13296,8 +14938,10 @@ mod tests {
         let rows_before = app.repository_state.checkouts.len();
 
         git(&repo, &["switch", "-q", "-c", "chore/other"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
         app.admit_repository(&repo)
             .expect("re-admission after a git switch is not an error");
+        let repository = app.repository_state.repositories[0].key;
 
         assert_eq!(
             app.repository_state.repositories[0].health,
@@ -13309,7 +14953,8 @@ mod tests {
             .checkouts
             .iter()
             .find(|checkout| checkout.key == primary_key)
-            .expect("the same primary row");
+            .expect("the same row");
+        assert_eq!(primary.role, CheckoutRole::Main, "the main checkout's row");
         assert_eq!(
             primary.observed_branch.as_deref(),
             Some("refs/heads/chore/other")
@@ -13319,8 +14964,14 @@ mod tests {
         assert_eq!(
             app.repository_state.checkouts.len(),
             rows_before,
-            "no managed default worktree is created under the user's primary"
+            "no row is added"
         );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree is created"
+        );
+        assert_eq!(app.default_row(repository), Some(&not_created("main")));
         assert!(app
             .repository_state
             .checkouts
@@ -13384,7 +15035,10 @@ mod tests {
             Some("refs/heads/feature/work")
         );
         assert!(!main_row.managed_by_baude);
-        assert_eq!(main_row.lifecycle(), &CheckoutLifecycle::Inactive);
+        // Phase 24, CONTEXT FU-1: admission opens the admitted path's row,
+        // here the main checkout, not the default worktree.
+        assert!(app.runtime_checkouts.contains_key(&main_row.key));
+        assert_eq!(primary.lifecycle(), &CheckoutLifecycle::Inactive);
         assert!(!main_row.session.is_worktree);
         app.repository_state.validate().unwrap();
         kill_all_and_reap(&mut app);
@@ -13491,12 +15145,26 @@ mod tests {
             .any(|repository| repository.observed_common_dir == common)
     }
 
+    /// The branch the default row is on: the PrimaryDefault row's observed
+    /// branch or, when the default is not created yet (Phase 24), the branch
+    /// it will be created on.
     fn primary_default_branch(app: &App) -> Option<String> {
         app.repository_state
             .checkouts
             .iter()
             .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
             .and_then(|checkout| checkout.observed_branch.clone())
+            .or_else(|| {
+                app.repository_state
+                    .repositories
+                    .iter()
+                    .find_map(|repository| match app.default_row(repository.key) {
+                        Some(baude_core::default_row::DefaultRow::NotCreated { branch }) => {
+                            Some(format!("refs/heads/{branch}"))
+                        }
+                        _ => None,
+                    })
+            })
     }
 
     /// DEFR-02 on add: `n` on a repository new to state returns with nothing
@@ -13506,7 +15174,7 @@ mod tests {
     fn online_add_records_the_remote_default_before_deriving_the_primary() {
         let fixture = admission_repo("online-add");
         let repo = fixture.path().to_path_buf();
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
         let common_dir = common_dir_of(&repo);
 
         app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
@@ -13540,6 +15208,12 @@ mod tests {
             recorded.as_deref(),
             Some("refs/remotes/origin/main"),
             "the remote's answer is recorded as origin/HEAD"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds the default row on main"
         );
     }
 
@@ -13621,6 +15295,49 @@ mod tests {
             .into_iter()
             .map(|repository| repository.observed_common_dir)
             .collect()
+    }
+
+    /// The repository at `common_dir` in `saved`, a state read back from
+    /// disk.
+    fn saved_repository_at<'a>(
+        saved: &'a RepositoryState,
+        common_dir: &Path,
+    ) -> Option<&'a SavedRepository> {
+        let common = PersistedPath::from_path(common_dir);
+        saved
+            .repositories
+            .iter()
+            .find(|repository| repository.observed_common_dir == common)
+    }
+
+    /// The observed branch of every `primary_default` row `saved` holds for
+    /// the repository at `common_dir`.
+    fn saved_primary_branches(saved: &RepositoryState, common_dir: &Path) -> Vec<Option<String>> {
+        let Some(repository) = saved_repository_at(saved, common_dir) else {
+            return Vec::new();
+        };
+        saved
+            .checkouts
+            .iter()
+            .filter(|checkout| {
+                checkout.repository_key == repository.key
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            })
+            .map(|checkout| checkout.observed_branch.clone())
+            .collect()
+    }
+
+    /// The row `saved` holds at `path`, with its role and observed branch.
+    fn saved_role_at(
+        saved: &RepositoryState,
+        path: &Path,
+    ) -> Option<(CheckoutRole, Option<String>)> {
+        let persisted = PersistedPath::from_path(&path.canonicalize().unwrap());
+        saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == persisted)
+            .map(|checkout| (checkout.role, checkout.observed_branch.clone()))
     }
 
     /// Scope the sidebar to `kept`'s default row, so `hidden`'s rows are
@@ -14134,7 +15851,7 @@ mod tests {
         let fixture = admission_repo("online-unreachable");
         let repo = fixture.path().to_path_buf();
         make_origin_unreachable(&fixture, &repo);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -14156,6 +15873,12 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("origin/main")),
             "message: {message:?}"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds the fallback default row on main"
         );
     }
 
@@ -14200,6 +15923,21 @@ mod tests {
         );
         assert!(!has_primary, "no default row");
         assert!(!trunk_default, "trunk is never adopted");
+        let saved = saved_state_at(&state_root);
+        let saved_repository =
+            saved_repository_at(&saved, &common_dir).expect("the refused repository is saved");
+        assert!(
+            matches!(saved_repository.health, RepositoryHealth::Unavailable(_)),
+            "the state file holds the repository unavailable: {:?}",
+            saved_repository.health
+        );
+        assert!(
+            !saved.checkouts.iter().any(|checkout| {
+                checkout.repository_key == saved_repository.key
+                    && checkout.role == CheckoutRole::PrimaryDefault
+            }),
+            "the state file holds no default row of the refused repository"
+        );
         assert!(
             message
                 .as_deref()
@@ -14253,29 +15991,47 @@ mod tests {
         let fixture = admission_repo_cloned("online-feature");
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        // Criterion 1, R7: the feature branch is pushed, so the remote has a
+        // `feature` branch the resolution could wrongly adopt.
+        git(&clone, &["push", "-q", "-u", "origin", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
-        let primary = app
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault)
-            .map(|checkout| {
-                (
-                    checkout.observed_branch.clone(),
-                    checkout.observed_path.clone(),
-                )
-            });
+        let branch = primary_default_branch(&app);
+        let feature_row = row_at_path(&app, &clone).map(|row| row.role);
         let message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
 
-        let (branch, path) = primary.unwrap_or_else(|| panic!("a default row; {message:?}"));
-        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
-        assert_ne!(
-            path,
-            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+        // Criterion 1, R7, on the clone shape: the state file read back from
+        // disk and the recorded HEAD, as the matrix cell claims.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the clone as Main on feature; message: {message:?}"
+        );
+        assert!(
+            !saved_primary_branches(&saved, &common_dir_of(&clone))
+                .contains(&Some("refs/heads/feature".to_owned())),
+            "feature is never the default in the state file"
+        );
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/feature").is_some(),
+            "origin/feature exists"
+        );
+        assert_eq!(
+            recorded_origin_head(&clone).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "message: {message:?}"
+        );
+
+        // Phase 24: the default on main is not created yet, and the feature
+        // checkout is the main row, never the default.
+        assert_eq!(branch.as_deref(), Some("refs/heads/main"), "{message:?}");
+        assert_eq!(
+            feature_row,
+            Some(CheckoutRole::Main),
             "the default row is not the feature checkout"
         );
     }
@@ -14287,7 +16043,7 @@ mod tests {
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
         make_origin_unreachable(&fixture, &clone);
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -14303,6 +16059,19 @@ mod tests {
         assert_eq!(
             recorded_origin_head(&clone).as_deref(),
             Some("refs/remotes/origin/main")
+        );
+        // The default on main is not created, so the file holds the feature
+        // checkout as the main row and no default row.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the main row on feature"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row"
         );
     }
 
@@ -14365,7 +16134,7 @@ mod tests {
                 "origin",
             ],
         );
-        let (mut app, _state_root) = online_add_app(&fixture);
+        let (mut app, state_root) = online_add_app(&fixture);
 
         app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
         drain_default_resolutions(&mut app);
@@ -14386,6 +16155,623 @@ mod tests {
             message.as_deref().is_some_and(|m| m.contains("corrected")),
             "message: {message:?}"
         );
+        // The corrected default on release is not created, so the file holds
+        // the clone as the main row on main and no default row.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((CheckoutRole::Main, Some("refs/heads/main".to_owned()))),
+            "the state file holds the main row on main"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row"
+        );
+    }
+
+    /// Review 26-03 HIGH: make the reachable remote answer `trunk`, a branch
+    /// the name fallback never picks. `repo` switches to a new `trunk` and
+    /// pushes it with `push -u`, and the bare origin's HEAD moves to it, so
+    /// `git ls-remote --symref origin HEAD` answers `trunk` while
+    /// `refs/remotes/origin/main` stays present in `repo`.
+    fn advertise_trunk(fixture: &AdmissionRepo, repo: &Path) {
+        git(repo, &["switch", "-q", "-c", "trunk"]);
+        git(repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(
+            &fixture.root().join("origin.git"),
+            &["symbolic-ref", "HEAD", "refs/heads/trunk"],
+        );
+    }
+
+    /// What an online add of `fixture`'s checkout left: the recorded remote
+    /// HEAD, the default branch in memory, the `primary_default` branches
+    /// in the state file read back from disk, and every ref.
+    struct OnlineAddResult {
+        recorded: Option<String>,
+        primary: Option<String>,
+        saved_primaries: Vec<Option<String>>,
+        heads: String,
+        message: Option<String>,
+    }
+
+    fn online_add_result(fixture: &AdmissionRepo) -> OnlineAddResult {
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(fixture);
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&state_root);
+        OnlineAddResult {
+            recorded: recorded_origin_head(&repo),
+            primary,
+            saved_primaries: saved_primary_branches(&saved, &common_dir_of(&repo)),
+            heads: baude_core::testing::branch_heads(&repo),
+            message,
+        }
+    }
+
+    /// The remote's answer, proven apart from the `origin/main` fallback,
+    /// on `fixture`: a reachable remote advertising `trunk` is recorded and
+    /// the saved default is on trunk, while `origin/main` stays present.
+    fn assert_remote_answer_recorded(fixture: &AdmissionRepo) {
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/trunk"),
+            "the remote's answer is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/trunk"),
+            "the default is on trunk; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/trunk".to_owned())],
+            "the state file holds the default row on trunk"
+        );
+        assert!(
+            added
+                .heads
+                .lines()
+                .any(|line| line.starts_with("refs/remotes/origin/main ")),
+            "origin/main stays present, so the fallback could have chosen main:\n{}",
+            added.heads
+        );
+    }
+
+    /// The control of [`assert_remote_answer_recorded`]: the same shape with
+    /// the remote unreachable falls back to `origin/main` and saves no
+    /// default row on trunk, so only the remote's answer reaches trunk.
+    fn assert_unreachable_falls_back_to_main(fixture: &AdmissionRepo) {
+        make_origin_unreachable(fixture, fixture.path());
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "control: the fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert!(
+            !added
+                .saved_primaries
+                .contains(&Some("refs/heads/trunk".to_owned())),
+            "control: no saved default row on trunk: {:?}",
+            added.saved_primaries
+        );
+    }
+
+    /// Criterion 1, R1, on the `git init` shape: the remote's ls-remote
+    /// answer, not the name fallback, decides the default and is saved.
+    #[test]
+    fn e2e_online_add_records_the_remote_answer_on_an_init_repository() {
+        {
+            let fixture = admission_repo("e2e-r1-init");
+            let repo = fixture.path().to_path_buf();
+            advertise_trunk(&fixture, &repo);
+            assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+            assert_remote_answer_recorded(&fixture);
+        }
+        let control = admission_repo("e2e-r1-init-control");
+        let repo = control.path().to_path_buf();
+        advertise_trunk(&control, &repo);
+        assert_unreachable_falls_back_to_main(&control);
+    }
+
+    /// The clone shape with its recorded HEAD deleted and `trunk` fetched as
+    /// a commit, without the fetch recording the remote's HEAD again.
+    fn clone_without_origin_head_advertising_trunk(fixture: &AdmissionRepo) {
+        let clone = fixture.path().to_path_buf();
+        advertise_trunk(fixture, &clone);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        // Git 2.48 and later write a missing origin/HEAD on fetch unless
+        // followRemoteHEAD says otherwise.
+        git(
+            &clone,
+            &[
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
+                "fetch",
+                "-q",
+                "origin",
+            ],
+        );
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/trunk").is_some(),
+            "origin/trunk is a fetched commit"
+        );
+    }
+
+    /// Criterion 1, R1, on a real clone whose recorded HEAD is gone.
+    #[test]
+    fn e2e_online_add_records_the_remote_answer_on_a_clone_without_origin_head() {
+        {
+            let fixture = admission_repo_cloned("e2e-r1-clone");
+            clone_without_origin_head_advertising_trunk(&fixture);
+            assert_remote_answer_recorded(&fixture);
+        }
+        let control = admission_repo_cloned("e2e-r1-clone-control");
+        clone_without_origin_head_advertising_trunk(&control);
+        assert_unreachable_falls_back_to_main(&control);
+    }
+
+    /// Criterion 1, R4: a `git init` repository whose only branch is
+    /// `master`, its remote unreachable, falls back to `origin/master`,
+    /// records it, and saves the default row on master. Git changes only by
+    /// the recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_master_on_an_init_repository() {
+        let fixture = admission_repo_on("e2e-master", "master");
+        let repo = fixture.path().to_path_buf();
+        make_origin_unreachable(&fixture, &repo);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let (mut app, state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let primary = primary_default_branch(&app);
+        let common_dir = common_dir_of(&repo);
+        let described = repository_key_of(&app, &common_dir)
+            .and_then(|repository| app.default_description(repository))
+            .and_then(|description| description.branch);
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/master"),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/master"),
+            "message: {message:?}"
+        );
+        assert_eq!(described.as_deref(), Some("master"), "message: {message:?}");
+        assert_eq!(
+            saved_primary_branches(&saved_state_at(&state_root), &common_dir),
+            vec![Some("refs/heads/master".to_owned())],
+            "the state file holds the default row on master"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/master")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree changed"
+        );
+        let after: Vec<_> = baude_core::testing::branch_heads(&repo)
+            .lines()
+            .filter(|line| !line.starts_with("refs/remotes/origin/HEAD "))
+            .map(str::to_owned)
+            .collect();
+        let before: Vec<_> = heads.lines().map(str::to_owned).collect();
+        assert_eq!(after, before, "only refs/remotes/origin/HEAD was written");
+    }
+
+    /// Criterion 1, R7, on the `git init` shape: a main checkout tracking a
+    /// pushed feature branch is never made the default.
+    #[test]
+    fn e2e_online_add_of_an_init_repository_on_a_feature_branch_uses_the_default() {
+        let fixture = admission_repo("e2e-r7-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature"]);
+        git(&repo, &["push", "-q", "-u", "origin", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+
+        app.open_repo_session_via(repo.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let common_dir = common_dir_of(&repo);
+        let repository = repository_key_of(&app, &common_dir);
+        let default = repository.and_then(|repository| app.default_row(repository).cloned());
+        let feature_default = app.repository_state.checkouts.iter().any(|checkout| {
+            checkout.role == CheckoutRole::PrimaryDefault
+                && checkout.observed_branch.as_deref() == Some("refs/heads/feature")
+        });
+        let main_row = row_at_path(&app, &repo).map(|row| (row.role, row.observed_branch));
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&state_root);
+
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "message: {message:?}"
+        );
+        assert!(!feature_default, "feature is never the default in memory");
+        assert!(
+            !saved_primary_branches(&saved, &common_dir)
+                .contains(&Some("refs/heads/feature".to_owned())),
+            "feature is never the default in the state file"
+        );
+        assert_eq!(
+            main_row,
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the main checkout is the Main row on feature; message: {message:?}"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((CheckoutRole::Main, Some("refs/heads/feature".to_owned()))),
+            "the state file holds the Main row on feature"
+        );
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+    }
+
+    /// Every line of `heads` except `refs/remotes/origin/HEAD`, the one ref
+    /// a resolution may write.
+    fn heads_without_origin_head(heads: &str) -> Vec<String> {
+        heads
+            .lines()
+            .filter(|line| !line.starts_with("refs/remotes/origin/HEAD "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Criterion 1, R2, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as `origin/trunk`, a branch the name fallback never
+    /// picks, and the main checkout stays on `trunk`. With the remote
+    /// unreachable, the verified recorded HEAD is kept, so the main checkout
+    /// is the default row on trunk in memory and in the state file, and Git
+    /// is unchanged by the add.
+    #[test]
+    fn e2e_online_add_keeps_the_recorded_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r2-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "trunk"]);
+        git(&repo, &["push", "-q", "-u", "origin", "trunk"]);
+        git(&repo, &["remote", "set-head", "origin", "trunk"]);
+        make_origin_unreachable(&fixture, &repo);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        assert!(
+            rev_parse(&repo, "refs/remotes/origin/main").is_some(),
+            "origin/main is present, so the name fallback could pick main"
+        );
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/trunk"),
+            "the recorded HEAD is kept; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/trunk"),
+            "the default is on trunk; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/trunk".to_owned())],
+            "the state file holds one default row, on trunk"
+        );
+        let saved = saved_state_at(&fixture.root().join("state"));
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/trunk".to_owned())
+            )),
+            "the saved default row is the main checkout on trunk"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(added.heads, heads, "the add moved no ref");
+    }
+
+    /// Criterion 1, R6, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as a pushed `old` branch while the remote's own HEAD is
+    /// still `main`. An add with the remote reachable corrects the recorded
+    /// HEAD to `origin/main`, says so, and saves the main checkout, still on
+    /// main, as the default row.
+    #[test]
+    fn e2e_online_add_corrects_a_stale_recorded_head_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r6-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["push", "-q", "origin", "main:old"]);
+        git(&repo, &["remote", "set-head", "origin", "old"]);
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/old"),
+            "the stale recorded HEAD"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the recorded HEAD is corrected; message: {:?}",
+            added.message
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("corrected")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.primary.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        let saved = saved_state_at(&fixture.root().join("state"));
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the main checkout on main"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD changed"
+        );
+    }
+
+    /// Criterion 1, R3, on a real clone whose recorded HEAD is deleted: with
+    /// the remote unreachable, the add falls back to `origin/main`, records
+    /// it, and saves the default row on main. Git changes only by the
+    /// recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_main_on_a_clone_without_origin_head() {
+        let fixture = admission_repo_cloned("e2e-r3-clone");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        make_origin_unreachable(&fixture, &clone);
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/main"),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/main")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD was written"
+        );
+    }
+
+    /// Criterion 1, R4, on a real clone of an origin whose only branch is
+    /// `master`, its recorded HEAD deleted and the remote unreachable: the
+    /// add falls back to `origin/master`, records it, and saves the default
+    /// row on master. Git changes only by the recorded HEAD.
+    #[test]
+    fn e2e_online_add_falls_back_to_master_on_a_clone() {
+        let fixture = admission_repo_cloned_on("e2e-r4-clone", "master");
+        let clone = fixture.path().to_path_buf();
+        assert_eq!(
+            baude_core::testing::head_ref(&clone).as_deref(),
+            Some("refs/heads/master"),
+            "the clone is on master"
+        );
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        make_origin_unreachable(&fixture, &clone);
+        assert_eq!(recorded_origin_head(&clone), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+
+        let added = online_add_result(&fixture);
+        assert_eq!(
+            added.recorded.as_deref(),
+            Some("refs/remotes/origin/master"),
+            "the master fallback is recorded; message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.primary.as_deref(),
+            Some("refs/heads/master"),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(
+            added.saved_primaries,
+            vec![Some("refs/heads/master".to_owned())],
+            "the state file holds one default row, on master"
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("origin/master")),
+            "message: {:?}",
+            added.message
+        );
+        assert!(
+            rev_parse(&clone, "refs/remotes/origin/master").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/main").is_none(),
+            "origin/master exists and origin/main does not:\n{}",
+            added.heads
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the add created no worktree"
+        );
+        assert_eq!(
+            heads_without_origin_head(&added.heads),
+            heads_without_origin_head(&heads),
+            "only refs/remotes/origin/HEAD was written"
+        );
+    }
+
+    /// Criterion 1, R5, on a real clone: the only remote-tracking branch is
+    /// `trunk`, the recorded HEAD is deleted and the remote is unreachable,
+    /// so nothing resolves. The add is refused naming
+    /// `git remote set-head origin -a`, the repository is saved unavailable
+    /// with no default row, nothing is recorded, and no ref moves.
+    #[test]
+    fn e2e_online_add_refuses_a_clone_with_no_resolvable_default() {
+        let fixture = admission_repo_cloned("e2e-r5-clone");
+        let clone = fixture.path().to_path_buf();
+        make_refusal_shape(&fixture, &clone);
+        git(&clone, &["remote", "set-head", "origin", "-d"]);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let common_dir = common_dir_of(&clone);
+
+        let added = online_add_result(&fixture);
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("git remote set-head origin -a")
+                    && m.ends_with("fix it, then press r on the repository row")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.recorded, None, "nothing is recorded");
+        assert_eq!(added.primary, None, "no default in memory");
+        let saved = saved_state_at(&fixture.root().join("state"));
+        let saved_repository =
+            saved_repository_at(&saved, &common_dir).expect("the refused repository is saved");
+        assert!(
+            matches!(saved_repository.health, RepositoryHealth::Unavailable(_)),
+            "the state file holds the repository unavailable: {:?}",
+            saved_repository.health
+        );
+        assert_eq!(
+            added.saved_primaries,
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the refused repository"
+        );
+        assert!(
+            rev_parse(&clone, "refs/heads/trunk").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/trunk").is_some()
+                && rev_parse(&clone, "refs/remotes/origin/main").is_none(),
+            "only trunk is there to adopt:\n{}",
+            added.heads
+        );
+        assert_eq!(added.heads, heads, "the refusal moved no ref");
+    }
+
+    /// An online add of `fixture`'s checkout while the bare origin's HEAD
+    /// names `moved`, a branch the checkout has never fetched, and nothing is
+    /// recorded: the add is refused naming `git fetch origin`, nothing is
+    /// recorded, no default row is saved and no ref moves.
+    fn assert_unfetched_remote_default_refused(fixture: &AdmissionRepo) {
+        let repo = fixture.path().to_path_buf();
+        move_origin_to_unfetched(fixture);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        assert_eq!(
+            rev_parse(&repo, "refs/remotes/origin/moved"),
+            None,
+            "origin/moved is not fetched"
+        );
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let added = online_add_result(fixture);
+        assert_eq!(
+            added.primary, None,
+            "no default resolves; message: {:?}",
+            added.message
+        );
+        assert!(
+            added
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {:?}",
+            added.message
+        );
+        assert_eq!(added.recorded, None, "nothing is recorded");
+        assert_eq!(
+            added.saved_primaries,
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        assert_eq!(added.heads, heads, "the refusal moved no ref");
+    }
+
+    /// Criterion 1, R8a, on the `git init` shape: an unfetched remote default
+    /// with nothing recorded is refused naming `git fetch origin`.
+    #[test]
+    fn e2e_online_add_refuses_an_unfetched_remote_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r8a-init");
+        assert_unfetched_remote_default_refused(&fixture);
+    }
+
+    /// Criterion 1, R8a, on a real clone whose recorded HEAD is deleted.
+    #[test]
+    fn e2e_online_add_refuses_an_unfetched_remote_default_on_a_clone_without_origin_head() {
+        let fixture = admission_repo_cloned("e2e-r8a-clone");
+        git(fixture.path(), &["remote", "set-head", "origin", "-d"]);
+        assert_unfetched_remote_default_refused(&fixture);
     }
 
     /// The remote moves its default to a pushed `release` branch, and the
@@ -14462,12 +16848,14 @@ mod tests {
         (app, state_root, key)
     }
 
-    /// DEFR-05, ROADMAP success criterion 5 on refresh: `r` on a repository
-    /// parent asks the remote in the background, and the answer corrects a
-    /// stale recorded HEAD. Health comes from reconciling the checkout, and
-    /// the existing default row is not moved (Phase 24 moves rows).
+    /// DEFR-05, ROADMAP success criterion 5 on refresh, under Phase 24: `r`
+    /// on a repository parent asks the remote in the background, and the
+    /// answer corrects a stale recorded HEAD. Health comes from reconciling
+    /// the checkout. The corrected default moves the default row: the main
+    /// checkout, still on main, stays at its path as the main row, and the
+    /// default row on release is not created yet (PIN-02).
     #[test]
-    fn refresh_default_corrects_a_stale_recorded_head() {
+    fn refresh_default_corrects_a_stale_recorded_head_and_moves_the_default() {
         let fixture = admission_repo_cloned("refresh-correct");
         let clone = fixture.path().to_path_buf();
         let (mut app, _state_root, key) = refresh_app(&fixture);
@@ -14479,6 +16867,7 @@ mod tests {
             .find(|checkout| checkout.key == primary_before)
             .map(|checkout| checkout.observed_path.clone());
         move_remote_default_to_fetched_release(&fixture, &clone);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         let pending = app.default_resolution_pending(key);
@@ -14492,13 +16881,16 @@ mod tests {
             .repository_state
             .checkouts
             .iter()
-            .find(|checkout| Some(checkout.key) == primary_after)
+            .find(|checkout| checkout.key == primary_before)
             .map(|checkout| {
                 (
+                    checkout.role,
                     checkout.observed_path.clone(),
                     checkout.observed_branch.clone(),
                 )
             });
+        let default = app.default_row(key).cloned();
+        let after = baude_core::testing::worktree_porcelain(&clone);
         kill_all_and_reap(&mut app);
 
         assert!(
@@ -14517,19 +16909,18 @@ mod tests {
             "message: {message:?}"
         );
         assert_eq!(health, Some(RepositoryHealth::Available));
-        assert_eq!(
-            primary_after,
-            Some(primary_before),
-            "the default row is kept"
-        );
+        assert_eq!(primary_after, None, "no row is the default any more");
         assert_eq!(
             row_after,
             Some((
+                CheckoutRole::Main,
                 path_before.expect("primary path"),
                 Some("refs/heads/main".to_string())
             )),
-            "the default row stays on main at the same path"
+            "the main checkout stays on main at the same path as the main row"
         );
+        assert_eq!(default, Some(not_created("release")));
+        assert_eq!(after, porcelain, "the refresh created no worktree");
     }
 
     /// The binding named for review: `r` on any repository parent,
@@ -14690,16 +17081,39 @@ mod tests {
         assert_eq!(health_after, health_before, "health is unchanged");
     }
 
-    /// An offline-admitted clone whose main checkout is on `feature`, so its
-    /// default row is a baude-managed worktree on main. Returns the app, its
+    /// Create the default worktree of `repository` the way plan 24-05's
+    /// Enter will: core's `open_default_worktree` over freshly gathered
+    /// facts, then one save. Admission no longer creates it (Phase 24).
+    fn open_default_for_test(
+        app: &mut App,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> CheckoutKey {
+        let (main, common) = app.repository_paths(repository).expect("repository paths");
+        let facts = baude_core::default_row::gather_default_facts(&main, &common)
+            .expect("gather the default facts");
+        let opened = baude_core::default_row::open_default_worktree(
+            &mut app.repository_state,
+            repository,
+            &facts,
+        )
+        .expect("open the default worktree");
+        app.save_durable().expect("save the opened default");
+        app.forget_default_row(repository);
+        opened.checkout
+    }
+
+    /// An offline-admitted clone whose main checkout is on `feature`, with
+    /// its default row a baude-managed worktree on main, opened the way
+    /// plan 24-05's Enter opens it. Returns the app, its
     /// state root, the repository key and that worktree's path.
     fn managed_primary_app(
         fixture: &AdmissionRepo,
     ) -> (App, PathBuf, baude_core::repository::RepositoryKey, PathBuf) {
         let clone = fixture.path().to_path_buf();
         git(&clone, &["switch", "-q", "-c", "feature"]);
-        let (app, state_root, key) = refresh_app(fixture);
-        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        let (mut app, state_root, key) = refresh_app(fixture);
+        let primary = open_default_for_test(&mut app, key);
+        assert_eq!(primary_key_of(&app, &common_dir_of(&clone)), Some(primary));
         let row = app
             .repository_state
             .checkouts
@@ -14942,7 +17356,7 @@ mod tests {
         let fixture = admission_repo_cloned("refresh-unfetched");
         let clone = fixture.path().to_path_buf();
         let origin = fixture.root().join("origin.git");
-        let (mut app, _state_root, key) = refresh_app(&fixture);
+        let (mut app, state_root, key) = refresh_app(&fixture);
         git(&origin, &["branch", "moved", "main"]);
         git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
 
@@ -14951,6 +17365,23 @@ mod tests {
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&clone);
         kill_all_and_reap(&mut app);
+
+        // Criterion 1, R8b, on the clone shape: the state file read back from
+        // disk still holds the default row on main at the clone's path.
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&clone)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main; message: {message:?}"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &clone),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the clone"
+        );
 
         assert!(
             message
@@ -14961,15 +17392,94 @@ mod tests {
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
     }
 
+    /// Move the bare origin's HEAD to a new `moved` branch the checkout has
+    /// never fetched, the way the core tests build an unfetched remote
+    /// default.
+    fn move_origin_to_unfetched(fixture: &AdmissionRepo) {
+        let origin = fixture.root().join("origin.git");
+        git(&origin, &["branch", "moved", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/moved"]);
+    }
+
+    /// Criterion 1, R8b, on the `git init` shape: the user recorded
+    /// `origin/HEAD` as `origin/main`, then the remote moved its HEAD to a
+    /// branch this repository has never fetched. `r` keeps the recorded HEAD,
+    /// names `git fetch origin`, and the state file still holds the main
+    /// checkout as the default row on main. Git is unchanged by the refresh.
+    #[test]
+    fn e2e_refresh_keeps_the_recorded_head_when_unfetched_on_an_init_repository() {
+        let fixture = admission_repo("e2e-r8b-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["remote", "set-head", "origin", "main"]);
+        let (mut app, state_root, key) = refresh_app(&fixture);
+        move_origin_to_unfetched(&fixture);
+        assert_eq!(
+            rev_parse(&repo, "refs/remotes/origin/moved"),
+            None,
+            "origin/moved is not fetched"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let primary = primary_default_branch(&app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            primary.as_deref(),
+            Some("refs/heads/main"),
+            "the default stays on main; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("git fetch origin")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            recorded_origin_head(&repo).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "the recorded HEAD is kept"
+        );
+        let saved = saved_state_at(&state_root);
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(&repo)),
+            vec![Some("refs/heads/main".to_owned())],
+            "the state file holds one default row, on main"
+        );
+        assert_eq!(
+            saved_role_at(&saved, &repo),
+            Some((
+                CheckoutRole::PrimaryDefault,
+                Some("refs/heads/main".to_owned())
+            )),
+            "the saved default row is the main checkout"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the refresh created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the refresh moved no ref"
+        );
+    }
+
     /// T-23-36 (review 23-06 HIGH): a refresh never reports a missing
-    /// primary as healthy, and never moves the row.
+    /// default checkout as healthy, and never moves the row. Under Phase 24
+    /// the remote's default stays main here: a refresh that moved it would
+    /// move the default row too, so the missing checkout would no longer be
+    /// the default (`refresh_default_corrects_a_stale_recorded_head_and_moves_the_default`).
     #[test]
     fn refresh_default_leaves_a_missing_primary_unavailable_and_in_place() {
         let fixture = admission_repo_cloned("refresh-missing-primary");
         let clone = fixture.path().to_path_buf();
         let (mut app, _state_root, key, primary_path) = managed_primary_app(&fixture);
         std::fs::remove_dir_all(&primary_path).unwrap();
-        move_remote_default_to_fetched_release(&fixture, &clone);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
@@ -14991,7 +17501,7 @@ mod tests {
             });
         kill_all_and_reap(&mut app);
 
-        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/release"));
+        assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
         assert!(
             matches!(health, Some(RepositoryHealth::Unavailable(_))),
             "health: {health:?}; message: {message:?}"
@@ -15004,68 +17514,62 @@ mod tests {
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("corrected") && m.contains("still unavailable")),
+                .is_some_and(|m| m.contains("still unavailable")),
             "message: {message:?}"
         );
     }
 
-    /// T-23-49 and T-23-57: after the user repairs a failed add, r derives
-    /// the default row and saves it, Inactive, with no session started and
-    /// no reservation left behind, so Enter then opens it.
+    /// T-23-49 and T-23-57 under Phase 24: after the user repairs a failed
+    /// add, `r` admits the repository and saves its rows, Inactive, with no
+    /// session started and no reservation left behind. The main checkout is
+    /// on `trunk`, off the default branch, so no worktree is created and the
+    /// default row on main is not created yet (CONTEXT Creation); Enter on
+    /// the parent then creates that default and opens it, never the main row
+    /// (plan 24-05: no surface falls back to the Main row).
     #[test]
-    fn refresh_default_derives_the_default_row_after_a_failed_add() {
+    fn refresh_default_repairs_a_failed_add_without_creating_the_default() {
         let fixture = admission_repo("refresh-repair");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
         repair_remote(&fixture, &repo);
         let sessions_before = app.sessions.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&repo);
         let health = repository_health(&app, key);
-        let primary = app
-            .repository_state
-            .checkouts
-            .iter()
-            .find(|checkout| {
-                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| {
-                (
-                    checkout.key,
-                    checkout.observed_branch.clone(),
-                    baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
-                )
-            });
+        let main_row = row_at_path(&app, &repo).map(|checkout| {
+            (
+                checkout.key,
+                checkout.role,
+                checkout.observed_branch.clone(),
+                baude_core::lifecycle::lifecycle_capability(checkout.lifecycle()),
+            )
+        });
+        let default = app.default_row(key).cloned();
         let saved = saved_state_at(&state_root);
         let saved_health = saved
             .repositories
             .iter()
             .find(|repository| repository.key == key)
             .map(|repository| repository.health.clone());
-        let saved_primary = saved
+        let main_key = main_row.as_ref().map(|(key, ..)| *key);
+        let saved_main = saved
             .checkouts
             .iter()
-            .find(|checkout| {
-                checkout.repository_key == key && checkout.role == CheckoutRole::PrimaryDefault
-            })
-            .map(|checkout| {
-                (
-                    checkout.key,
-                    checkout.observed_branch.clone(),
-                    checkout.lifecycle().clone(),
-                )
-            });
-        let primary_key = primary.as_ref().map(|(key, _, _)| *key);
+            .find(|checkout| Some(checkout.key) == main_key)
+            .map(|checkout| (checkout.role, checkout.lifecycle().clone()));
         let runtime_after_refresh =
-            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+            main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
         let sessions_after_refresh = app.sessions.len();
+        let after = baude_core::testing::worktree_porcelain(&repo);
 
         press_on_repository(&mut app, key, KeyCode::Enter);
-        let runtime_after_enter =
-            primary_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let runtime_after_enter = main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let created = primary_key_of(&app, &common_dir_of(&repo));
+        let created_runtime = created.and_then(|key| app.runtime_checkouts.get(&key).copied());
         let enter_message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
 
@@ -15074,19 +17578,21 @@ mod tests {
             Some(RepositoryHealth::Available),
             "message: {message:?}"
         );
-        let (_, branch, capability) =
-            primary.unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
-        assert_eq!(branch.as_deref(), Some("refs/heads/main"));
+        let (_, role, branch, capability) =
+            main_row.unwrap_or_else(|| panic!("the main row is admitted; message: {message:?}"));
+        assert_eq!(role, CheckoutRole::Main);
+        assert_eq!(branch.as_deref(), Some("refs/heads/trunk"));
         assert_eq!(
             capability,
             Some(baude_core::lifecycle::LifecycleCapability::RetryReopen),
-            "the derived row is authorized to reopen"
+            "the admitted row is authorized to reopen"
         );
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("default checkout ready, press enter to open it")),
+                .is_some_and(|m| m.contains("not created yet")),
             "message: {message:?}"
         );
         assert_eq!(
@@ -15095,14 +17601,11 @@ mod tests {
             "durable health"
         );
         assert_eq!(
-            saved_primary,
-            Some((
-                primary_key.expect("primary key"),
-                Some("refs/heads/main".to_string()),
-                CheckoutLifecycle::Inactive
-            )),
-            "the state file holds the derived default row, Inactive"
+            saved_main,
+            Some((CheckoutRole::Main, CheckoutLifecycle::Inactive)),
+            "the state file holds the main row, Inactive"
         );
+        assert_eq!(after, porcelain, "no worktree is created");
         assert_eq!(
             runtime_after_refresh, None,
             "the refresh started no session"
@@ -15111,15 +17614,20 @@ mod tests {
             sessions_after_refresh, sessions_before,
             "no session was started"
         );
+        assert_eq!(
+            runtime_after_enter, None,
+            "enter never opens the main row; message: {enter_message:?}"
+        );
         assert!(
-            runtime_after_enter.is_some(),
-            "enter opens the derived row; message: {enter_message:?}"
+            created.is_some_and(|created| Some(created) != main_key) && created_runtime.is_some(),
+            "enter creates the default and opens it; message: {enter_message:?}"
         );
     }
 
     /// T-23-57, the restart half: the repaired row is saved Inactive, so a
-    /// baude restarted over that state file does not launch it, and Enter
-    /// still opens it.
+    /// baude restarted over that state file does not launch it, and Enter on
+    /// the row still opens it. Enter on the parent would create the default
+    /// instead, since no surface falls back to the Main row (plan 24-05).
     #[test]
     fn refresh_default_repair_is_not_launched_on_restart() {
         let fixture = admission_repo("refresh-repair-restart");
@@ -15129,8 +17637,11 @@ mod tests {
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
-        let primary_key = primary_key_of(&app, &common_dir_of(&repo))
-            .unwrap_or_else(|| panic!("a default row is derived; message: {message:?}"));
+        // Phase 24: the repair admits the main row, on trunk, and creates
+        // no default worktree.
+        let primary_key = row_at_path(&app, &repo)
+            .map(|row| row.key)
+            .unwrap_or_else(|| panic!("the main row is admitted; message: {message:?}"));
         kill_all_and_reap(&mut app);
         drop(app);
 
@@ -15153,7 +17664,7 @@ mod tests {
             .find(|checkout| checkout.key == primary_key)
             .map(|checkout| checkout.lifecycle().clone());
 
-        press_on_repository(&mut restarted, key, KeyCode::Enter);
+        press_on_checkout(&mut restarted, primary_key, KeyCode::Enter);
         let runtime_after_enter = restarted.runtime_checkouts.get(&primary_key).copied();
         let enter_message = last_message(&restarted).map(str::to_owned);
         kill_all_and_reap(&mut restarted);
@@ -15167,12 +17678,12 @@ mod tests {
         );
     }
 
-    /// T-23-58 (review cycle 3, 23-06 MEDIUM): a save that fails after the
-    /// repair created a managed default worktree removes that worktree
-    /// again, keeping the branch the add created, so a retry creates it
-    /// anew and saves it as baude-managed.
+    /// T-23-58 under Phase 24: the repair creates no worktree, so a save
+    /// that fails rolls memory back with nothing to compensate, and a retry
+    /// saves the rows. The compensation of a created default worktree moves
+    /// to the explicit open, plan 24-05.
     #[test]
-    fn refresh_default_repair_save_failure_removes_the_worktree_it_created() {
+    fn refresh_default_repair_save_failure_creates_no_worktree() {
         let fixture = admission_repo("refresh-repair-save-fails");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
@@ -15182,18 +17693,25 @@ mod tests {
             None,
             "no local main yet"
         );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
 
         app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let dirty = app.persistence_dirty;
-        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
-        let primary_on_disk = saved_state_at(&state_root)
+        let rows_in_memory = app
+            .repository_state
             .checkouts
             .iter()
-            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
-        let worktrees = worktree_list(&repo);
+            .filter(|checkout| checkout.repository_key == key)
+            .count();
+        let rows_on_disk = saved_state_at(&state_root)
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == key)
+            .count();
+        let after = baude_core::testing::worktree_porcelain(&repo);
         let main_branch = rev_parse(&repo, "refs/heads/main");
 
         app.atomic_failure_for_test = None;
@@ -15205,8 +17723,9 @@ mod tests {
         let retried = saved_state_at(&state_root)
             .checkouts
             .into_iter()
-            .find(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
-        let worktrees_after_retry = worktree_list(&repo);
+            .filter(|checkout| checkout.repository_key == key)
+            .collect::<Vec<_>>();
+        let after_retry = baude_core::testing::worktree_porcelain(&repo);
         kill_all_and_reap(&mut app);
 
         assert!(
@@ -15216,36 +17735,32 @@ mod tests {
             "message: {message:?}"
         );
         assert!(dirty, "persistence is marked dirty");
-        assert_eq!(primary_in_memory, None, "no default row in memory");
-        assert!(!primary_on_disk, "no default row in the state file");
-        assert_eq!(
-            worktrees.matches("worktree ").count(),
-            1,
-            "only the main worktree is registered:\n{worktrees}"
-        );
-        assert!(
-            main_branch.is_some(),
-            "the add ran and plain removal kept the branch it created"
-        );
+        assert_eq!(rows_in_memory, 0, "memory rolls back");
+        assert_eq!(rows_on_disk, 0, "no row in the state file");
+        assert_eq!(after, porcelain, "no worktree is created");
+        assert_eq!(main_branch, None, "no branch is created");
         assert!(!dirty_after_save, "the save after repair succeeds");
-        let retried =
-            retried.unwrap_or_else(|| panic!("the retry saves a default row: {retry_message:?}"));
-        assert!(retried.managed_by_baude, "the retried row is baude-managed");
-        let retried_path = retried.observed_path.to_path_buf();
-        assert!(retried_path.is_dir(), "its worktree exists");
         assert!(
-            worktrees_after_retry.contains(&format!("worktree {}", retried_path.display())),
-            "and Git lists it:\n{worktrees_after_retry}"
+            !retried.is_empty(),
+            "the retry saves the rows: {retry_message:?}"
         );
-        assert_eq!(retried.lifecycle(), &CheckoutLifecycle::Inactive);
+        assert!(
+            retried
+                .iter()
+                .all(|row| row.role != CheckoutRole::PrimaryDefault),
+            "the default is not created"
+        );
+        assert_eq!(after_retry, porcelain, "the retry creates no worktree");
     }
 
-    /// Review 23 WR-01: the repair's derivation fails before its save, here
-    /// because a leftover folder sits at the managed default path. Memory
-    /// rolls back to the saved refusal, so the next unrelated save writes no
-    /// Available health and no half-made row, and the folder is untouched.
+    /// Review 23 WR-01 under Phase 24: the repair creates nothing, so a
+    /// leftover folder at the managed default path, which used to fail the
+    /// repair's derivation before its save, is untouched and the repair
+    /// saves the main row. The rollback of a repair whose save fails is
+    /// `refresh_default_repair_save_failure_creates_no_worktree`. Restated
+    /// from `refresh_default_repair_failure_before_its_save_rolls_memory_back`.
     #[test]
-    fn refresh_default_repair_failure_before_its_save_rolls_memory_back() {
+    fn refresh_default_repair_leaves_a_folder_at_the_managed_default_path_untouched() {
         let fixture = admission_repo("refresh-repair-collision");
         let repo = fixture.path().to_path_buf();
         let (mut app, state_root, key) = failed_add(&fixture);
@@ -15261,21 +17776,17 @@ mod tests {
         );
         std::fs::create_dir_all(&collision).unwrap();
         std::fs::write(collision.join("left-over"), b"not baude's").unwrap();
-        let health_before = repository_health(&app, key);
 
         press_on_repository(&mut app, key, KeyCode::Char('r'));
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let health_after = repository_health(&app, key);
         let dirty = app.persistence_dirty;
-        let primary_in_memory = primary_key_of(&app, &common_dir_of(&repo));
-        // An unrelated save, a session closing for example.
-        app.save();
         let saved_health = saved_health_at(&state_root, key);
-        let primary_on_disk = saved_state_at(&state_root)
+        let main_on_disk = saved_state_at(&state_root)
             .checkouts
             .iter()
-            .any(|checkout| checkout.role == CheckoutRole::PrimaryDefault);
+            .any(|checkout| checkout.role == CheckoutRole::Main);
         let left_over = std::fs::read(collision.join("left-over")).ok();
         let worktrees = worktree_list(&repo);
         kill_all_and_reap(&mut app);
@@ -15283,24 +17794,13 @@ mod tests {
         assert!(
             message
                 .as_deref()
-                .is_some_and(|m| m.contains("managed worktree path collision")),
+                .is_some_and(|m| m.contains("not created yet")),
             "message: {message:?}"
         );
-        assert!(
-            matches!(health_before, Some(RepositoryHealth::Unavailable(_))),
-            "the fixture starts from the failed add: {health_before:?}"
-        );
-        assert_eq!(
-            health_after, health_before,
-            "memory rolls back to the saved refusal"
-        );
+        assert_eq!(health_after, Some(RepositoryHealth::Available));
         assert!(!dirty, "nothing was left unsaved");
-        assert_eq!(primary_in_memory, None, "no default row in memory");
-        assert!(
-            matches!(saved_health, Some(RepositoryHealth::Unavailable(_))),
-            "the next save keeps the refusal: {saved_health:?}"
-        );
-        assert!(!primary_on_disk, "no default row in the state file");
+        assert_eq!(saved_health, Some(RepositoryHealth::Available));
+        assert!(main_on_disk, "the main row is saved");
         assert_eq!(left_over.as_deref(), Some(&b"not baude's"[..]));
         assert_eq!(
             worktrees.matches("worktree ").count(),
@@ -15309,13 +17809,15 @@ mod tests {
         );
     }
 
-    /// Decided (review cycle 2, 23-06 MEDIUM): a refresh reconciles the
-    /// default checkout exactly as startup and reopen do, so a switch made
-    /// outside baude is recorded on the row, which keeps its path. The
-    /// primary is closed first, as it is at startup, so the state file holds
-    /// what the reconciliation recorded rather than a live session's branch.
+    /// Phase 24 restatement of review cycle 2, 23-06 MEDIUM: a refresh runs
+    /// the shared transition before it reconciles, so a switch made outside
+    /// baude in the main checkout makes its row, at the same path, the main
+    /// row on the new branch, and the default row on main is not created
+    /// yet. The primary is closed first, as it is at startup, so the state
+    /// file holds what the transition recorded rather than a live session's
+    /// branch.
     #[test]
-    fn refresh_default_observes_an_external_switch_like_any_reconcile() {
+    fn refresh_default_observes_an_external_switch_through_the_transition() {
         let fixture = admission_repo_cloned("refresh-observes-switch");
         let clone = fixture.path().to_path_buf();
         let (mut app, state_root, key) = refresh_app(&fixture);
@@ -15334,6 +17836,7 @@ mod tests {
         drain_default_resolutions(&mut app);
         let message = last_message(&app).map(str::to_owned);
         let recorded = recorded_origin_head(&clone);
+        let default = app.default_row(key).cloned();
         let saved = saved_state_at(&state_root)
             .checkouts
             .into_iter()
@@ -15354,10 +17857,11 @@ mod tests {
                 path_before,
                 Some("refs/heads/feature".to_string()),
                 Some("feature".to_string()),
-                CheckoutRole::PrimaryDefault
+                CheckoutRole::Main
             )),
-            "the row records the switch and keeps its path; message: {message:?}"
+            "the row records the switch, keeps its path and is the main row; message: {message:?}"
         );
+        assert_eq!(default, Some(not_created("main")));
         assert_eq!(recorded.as_deref(), Some("refs/remotes/origin/main"));
         assert!(
             message.as_deref().is_some_and(|m| !m.contains("moved")),
@@ -15391,8 +17895,11 @@ mod tests {
     /// could not resolve a default, with its default checkout kept closed
     /// and healthy, the state where `r` on the parent used to reopen. Enter
     /// there is refused and names `r`, and `r` checks the default checkout
-    /// again even when the remote refuses too, so the parent is available
-    /// and Enter opens it.
+    /// again even when the remote refuses too, so the parent is available.
+    /// The default is still unresolved offline, so Enter on the parent shows
+    /// that reason and opens nothing, and Enter on the retained default row
+    /// itself reopens it (plan 24-05: a parent never opens a retained
+    /// checkout as if it were a usable default).
     #[test]
     fn refresh_default_is_the_retry_for_an_unavailable_parent() {
         let fixture = admission_repo_cloned("refresh-retry-parent");
@@ -15428,6 +17935,9 @@ mod tests {
         let saved_after_retry = saved_health_at(&state_root, key);
 
         press_on_repository(&mut app, key, KeyCode::Enter);
+        let parent_runtime = app.runtime_checkouts.get(&primary).copied();
+        let parent_message = last_message(&app).map(str::to_owned);
+        press_on_checkout(&mut app, primary, KeyCode::Enter);
         let runtime_after_enter = app.runtime_checkouts.get(&primary).copied();
         let enter_message = last_message(&app).map(str::to_owned);
         kill_all_and_reap(&mut app);
@@ -15462,9 +17972,16 @@ mod tests {
         );
         assert_eq!(health_after_retry, Some(RepositoryHealth::Available));
         assert_eq!(saved_after_retry, Some(RepositoryHealth::Available));
+        assert_eq!(parent_runtime, None, "the parent opens nothing");
+        assert!(
+            parent_message.as_deref().is_some_and(
+                |m| m.contains("no default branch found") && m.contains("nothing was created")
+            ),
+            "the parent shows the unresolved reason: {parent_message:?}"
+        );
         assert!(
             runtime_after_enter.is_some(),
-            "Enter opens the default checkout; message: {enter_message:?}"
+            "Enter on the retained row opens it; message: {enter_message:?}"
         );
     }
 
@@ -15793,7 +18310,12 @@ mod tests {
         let common_dir = common_dir_of(&clone);
         git(&clone, &["switch", "-q", "-c", "work"]);
         let (mut app, state_root, key) = refresh_app(fixture);
-        let primary = primary_key_of(&app, &common_dir).expect("a default row");
+        let primary = open_default_for_test(&mut app, key);
+        assert_eq!(
+            primary_key_of(&app, &common_dir),
+            Some(primary),
+            "a default row"
+        );
         let default_path = app
             .repository_state
             .checkouts
@@ -16064,6 +18586,7 @@ mod tests {
         let retry_message = last_message(&app).map(str::to_owned);
         let health_after = repository_health(&app, key);
         let primary_after = primary_key_of(&app, &common_dir_of(&repo));
+        let default_after = app.default_row(key).cloned();
         kill_all_and_reap(&mut app);
 
         let names_lock = |health: &Option<RepositoryHealth>| {
@@ -16092,9 +18615,13 @@ mod tests {
             Some(RepositoryHealth::Available),
             "message: {retry_message:?}"
         );
-        assert!(
-            primary_after.is_some(),
-            "with the lock gone, r derives the default row; message: {retry_message:?}"
+        // Phase 24: the main checkout is on trunk, so the repair admits its
+        // row and the default on main is not created yet.
+        assert_eq!(primary_after, None, "no default worktree is created");
+        assert_eq!(
+            default_after,
+            Some(not_created("main")),
+            "with the lock gone, r admits the repository; message: {retry_message:?}"
         );
     }
 
@@ -16401,8 +18928,13 @@ mod tests {
         restarted.persistence_root_for_test = Some(state_root);
         restarted.restore();
 
-        assert_eq!(restarted.repository_state.checkouts.len(), 1);
-        let recovered = &restarted.repository_state.checkouts[0];
+        // Phase 24: reopening the recovered row runs the shared transition,
+        // which adopts the main checkout, on main, as the default row.
+        assert_eq!(restarted.repository_state.checkouts.len(), 2);
+        let adopted = row_at_path(&restarted, &repo).expect("the adopted default row");
+        assert_eq!(adopted.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(adopted.lifecycle(), &CheckoutLifecycle::Inactive);
+        let recovered = &row_at_path(&restarted, &occupied).expect("the recovered row");
         assert_eq!(
             recovered.observed_path.to_path_buf(),
             occupied.canonicalize().unwrap()
@@ -17553,6 +20085,7 @@ mod tests {
             can_close: false,
             can_remove,
             repository_parent: kind == ActionKind::Repository,
+            creatable_default: false,
         };
         let views = [
             view(ActionKind::Repository, false, None),
@@ -17581,6 +20114,15 @@ mod tests {
                     "{view:?} with {key:?}"
                 );
             }
+        }
+        // A not-created default has nothing to remove (CONTEXT FU-4).
+        let pending = view(ActionKind::PendingDefault, false, None);
+        for key in keys {
+            assert_eq!(
+                sidebar_action(pending, key),
+                SidebarAction::Refuse(super::SidebarRefusal::PendingDefaultRemove),
+                "{pending:?} with {key:?}"
+            );
         }
         // Plain `d` is unbound: only the shifted key is destructive.
         assert_eq!(
@@ -18164,6 +20706,59 @@ mod tests {
             Some(App::removal_notice(&executed_report(&fresh)).as_str())
         );
         assert_eq!(double.unscripted(), Vec::new(), "unscripted requests");
+        end_remote_remove(app, &fx);
+    }
+
+    /// Review 24 iteration 2 WR-01: a 409 whose fresh report differs only
+    /// in the removed default, because a daemon poll made the row the
+    /// repository's default after the preview, says so in the footer and
+    /// shows the default's removal in the refreshed confirmation.
+    #[test]
+    fn remote_remove_drift_to_the_default_says_so_and_shows_it() {
+        use crate::remote::test_double::Reply;
+
+        let now_default = |previewed: &baude_core::removal::RemovalReport| {
+            let mut fresh = previewed.clone();
+            fresh.primary_suppressed = vec![crate::ui::removal_target_row_key(previewed.target)];
+            fresh
+        };
+        let RemoteRemove {
+            fx,
+            mut app,
+            double: _double,
+            previewed,
+            ..
+        } = remote_remove_app("d-remote-now-default", |previewed, rows_body| {
+            removal_routes(
+                vec![Reply::json(200, wire(previewed))],
+                vec![Reply::json(409, wire(&now_default(previewed)))],
+                vec![rows_body, rows_body],
+            )
+        });
+
+        open_remote_confirmation(&mut app);
+        let before = render_frame(&app, 120, 40).join("\n");
+        confirm_and_settle(&mut app);
+        let (report, _, _) = remote_confirmation(&app);
+        assert_eq!(report, &now_default(&previewed));
+        let screen = render_frame(&app, 120, 40).join("\n");
+
+        assert!(
+            !before.contains("default checkout removed"),
+            "the preview removed an ordinary worktree:\n{before}"
+        );
+        assert_eq!(
+            last_message(&app),
+            Some("this row is now the repository's default; review the refreshed confirmation")
+        );
+        assert!(
+            screen.contains("default checkout removed (1)"),
+            "the refreshed modal names the removed default:\n{screen}"
+        );
+        assert!(
+            screen.contains("baude will not recreate it until its folder is opened again"),
+            "{screen}"
+        );
         end_remote_remove(app, &fx);
     }
 
@@ -21339,6 +23934,57 @@ mod tests {
             .unwrap_or_default();
         assert!(message.starts_with("restore save failed"), "got: {message}");
         assert!(message.contains("none was released"), "got: {message}");
+        assert!(
+            app.persistence_dirty,
+            "the one write failed, so disk lags memory"
+        );
+    }
+
+    /// Press `w` on the first repository row the way a user does, past the
+    /// sidebar settle window: the message it leaves and whether the branch
+    /// modal opened.
+    fn press_branch_on_repository(app: &mut App) -> (Option<String>, bool) {
+        let repository = app.repository_state.repositories[0].key;
+        app.selected_id = Some(SelId::Repository(repository));
+        app.message = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+        let message = app.message.as_ref().map(|(text, _)| text.clone());
+        (message, !matches!(app.modal, Modal::None))
+    }
+
+    /// Let the drawn restore error run out its time the way the clock
+    /// does, then draw the bar it leaves behind.
+    fn status_bar_after_message_expires(lp: &mut Loop, app: &mut App) -> String {
+        if let Some((_, expiry)) = app.message.as_mut() {
+            *expiry = 0;
+        }
+        lp.step(app);
+        assert!(app.status_text().is_none(), "the message expired");
+        lp.draw(app)
+    }
+
+    /// Review 25 WR-04: Phase A's reopens each see the deferred `Ok` and
+    /// clear the dirt, so when the one real write then fails with an error
+    /// that names no row, the outcome of that write has to decide the flag.
+    /// Driven through the loop alone, with no save by hand: the bar says
+    /// the state is unsaved and a lag-gated action is refused.
+    #[test]
+    fn restore_save_failure_leaves_persistence_dirty_and_refuses_lifecycle_actions() {
+        let (_fixture, mut app, _order, _root) =
+            saved_sessions_fixture("restore-save-fails-dirty", 2);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Write);
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let dirty = app.persistence_dirty;
+        let bar = status_bar_after_message_expires(&mut lp, &mut app);
+        let (refusal, modal_opened) = press_branch_on_repository(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(dirty, "the one write failed, so disk lags memory");
+        assert!(bar.contains("⚠ state unsaved"), "bar: {bar}");
+        assert!(!modal_opened, "no branch modal while disk lags memory");
+        assert_eq!(refusal.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
     }
 
     /// The one way a real worktree stops reconciling, one case per
@@ -21825,6 +24471,10 @@ mod tests {
         assert!(
             stopped.owned_runtime().is_none(),
             "the stopped row was disowned so the retry could be written"
+        );
+        assert!(
+            !saved.app.persistence_dirty,
+            "the retry landed, so the state is not reported unsaved"
         );
         assert!(saved.app.restore_in_progress(), "the rest still release");
         while saved.app.restore_step() {}
@@ -22601,5 +25251,5759 @@ mod tests {
             "{rendered}"
         );
         kill_all_and_reap(&mut app);
+    }
+
+    // ---- Phase 24 plan 04: the default row in the TUI ----
+
+    /// The live session the App runs for `key`.
+    fn live_session(app: &App, key: CheckoutKey) -> &baude_core::session::Session {
+        let id = *app
+            .runtime_checkouts
+            .get(&key)
+            .expect("the row keeps its runtime");
+        app.session(id).expect("the runtime's live session")
+    }
+
+    /// The row `key` as the state file under `state_root` holds it.
+    fn saved_row(state_root: &Path, key: CheckoutKey) -> SavedCheckout {
+        saved_state_at(state_root)
+            .checkouts
+            .into_iter()
+            .find(|checkout| checkout.key == key)
+            .expect("the row is in the state file")
+    }
+
+    /// Whether `message` is the PIN-03 default-row notice.
+    fn is_default_notice(message: Option<&str>) -> bool {
+        message.is_some_and(|message| message.contains("the default worktree is now"))
+    }
+
+    /// PIN-02 and CONTEXT FU-5, the tracer: a real `git switch -c feature`
+    /// in the main checkout that is the default row is noticed on a tick
+    /// with no key pressed. The same row keeps its running session and is
+    /// the main row on `feature`, its live session's branch reads `feature`,
+    /// the state file agrees, the default is not created yet, and Git's
+    /// worktree inventory is exactly what the user's switch left.
+    #[test]
+    fn default_row_tick_moves_the_default_when_the_main_checkout_switches() {
+        let fixture = admission_repo_cloned("default-tick-main-switch");
+        let clone = fixture.path().to_path_buf();
+        let linked = fixture.root().join("wt-kept");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                // Not `feature/kept`: Git refuses `feature` beside it.
+                "kept/feature",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let runtime = app
+            .admit_repository(&clone)
+            .unwrap()
+            .expect("admission opens the default row");
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository row");
+        let key = primary_key_of(&app, &common_dir).expect("the main checkout is the default");
+        let row = checkout_row_by_key(&app, key);
+        assert_eq!(
+            row.observed_path,
+            PersistedPath::from_path(&clone.canonicalize().unwrap()),
+            "the default row is the main checkout"
+        );
+        assert_eq!(app.runtime_checkouts.get(&key), Some(&runtime));
+
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.last_default_check_ms = 0;
+        app.dirty = false;
+        app.message = None;
+        app.tick();
+
+        let row = checkout_row_by_key(&app, key);
+        assert_eq!(row.role, CheckoutRole::Main, "the same row is the main row");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(row.session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            app.runtime_checkouts.get(&key),
+            Some(&runtime),
+            "the running session stays on its row"
+        );
+        let session = live_session(&app, key);
+        assert!(!session.claude.is_exited(), "the session keeps running");
+        assert_eq!(session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::NotCreated {
+                branch: "main".into()
+            })
+        );
+        let shown = app
+            .hierarchy_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                LocalRow::Checkout(child) if child.key == key => Some(child),
+                _ => None,
+            })
+            .expect("the row is shown");
+        assert_eq!(shown.role, CheckoutRole::Main);
+        assert_eq!(shown.branch.as_deref(), Some("feature"));
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.session.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the tick changed no worktree"
+        );
+        assert!(app.dirty, "the tick asks for a redraw");
+        assert!(
+            !is_default_notice(last_message(&app)),
+            "a main-checkout switch shows no notice: {:?}",
+            last_message(&app)
+        );
+        kill_all_and_reap(&mut app);
+    }
+
+    /// The branch a default row names, when it names one.
+    fn default_row_branch(row: Option<&baude_core::default_row::DefaultRow>) -> Option<String> {
+        use baude_core::default_row::DefaultRow;
+        match row? {
+            DefaultRow::NotCreated { branch } | DefaultRow::Held { branch, .. } => {
+                Some(branch.clone())
+            }
+            DefaultRow::Checkout(_) | DefaultRow::Unresolved { .. } | DefaultRow::Removed => None,
+        }
+    }
+
+    fn not_created(branch: &str) -> baude_core::default_row::DefaultRow {
+        baude_core::default_row::DefaultRow::NotCreated {
+            branch: branch.into(),
+        }
+    }
+
+    /// The row of `repository` at `path`.
+    fn row_at_path(app: &App, path: &Path) -> Option<SavedCheckout> {
+        let persisted = PersistedPath::from_path(&path.canonicalize().unwrap());
+        app.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == persisted)
+            .cloned()
+    }
+
+    /// Select checkout `key` and press `code` the way a user does.
+    fn press_on_checkout(app: &mut App, key: CheckoutKey, code: KeyCode) {
+        app.selected_id = Some(SelId::Checkout(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// PIN-01: `n` on a clone whose main checkout is on the default branch
+    /// makes that checkout the default row and creates no worktree.
+    #[test]
+    fn default_row_admission_on_default_creates_no_worktree() {
+        let fixture = admission_repo_cloned("default-admit-on-default");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.open_repo_session_via(clone.clone(), LocalAdmissionRoute::Open);
+        drain_default_resolutions(&mut app);
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository row");
+        let row = row_at_path(&app, &clone).expect("the main checkout's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::PrimaryDefault);
+        assert!(!row.managed_by_baude, "the user's own checkout");
+        assert!(runtime.is_some(), "the default row is opened");
+        assert_eq!(after, porcelain, "admission created no worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(row.key))
+        );
+    }
+
+    /// PIN-02, CONTEXT FU-1, review 24-04 HIGH: with the main checkout off
+    /// the default branch, admission opens the admitted path's row, which
+    /// needs admission to release its reservation before reopen reserves,
+    /// and creates no worktree.
+    #[test]
+    fn default_row_admission_off_default_opens_the_admitted_path() {
+        let fixture = admission_repo_cloned("default-admit-off-default");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let runtime = app.admit_repository(&clone).expect("admission");
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let row = row_at_path(&app, &clone).expect("the main checkout's row");
+        let live = app.runtime_checkouts.get(&row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(runtime.is_some(), "admission opened a row");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(live, runtime, "the main row has the live session");
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(after, porcelain, "admission created no worktree");
+    }
+
+    /// Review 24-04 HIGH: a re-admission whose transition changes nothing
+    /// still saves the rows its sweep added.
+    #[test]
+    fn default_row_admission_saves_swept_rows_when_the_default_is_unchanged() {
+        let fixture = admission_repo_cloned("default-admit-swept");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("first admission");
+        let extra = fixture.root().join("wt-extra");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "extra",
+                extra.to_str().unwrap(),
+            ],
+        );
+        app.admit_repository(&clone).expect("second admission");
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        let extra = PersistedPath::from_path(&extra.canonicalize().unwrap());
+        let swept = saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.observed_path == extra)
+            .expect("the swept row is in the state file");
+        assert_eq!(swept.role, CheckoutRole::ManagedBranch);
+        assert_eq!(swept.observed_branch.as_deref(), Some("refs/heads/extra"));
+    }
+
+    /// Review 24-04 cycle 2 HIGH: admission saves once against the baseline
+    /// taken before the repository row was inserted, so a save that fails
+    /// before replacement rolls the new parent back too.
+    #[test]
+    fn default_row_admission_save_failure_rolls_back_the_new_repository_row() {
+        let fixture = admission_repo_cloned("default-admit-save-fails");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let file_before = std::fs::read(&state_file).ok();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        let result = app.admit_repository(&clone);
+        let repositories = app.repository_state.repositories.len();
+        let checkouts = app.repository_state.checkouts.len();
+        let sessions = app.sessions.len();
+        let defaults = app.default_rows.len();
+        let file_after = std::fs::read(&state_file).ok();
+
+        app.atomic_failure_for_test = None;
+        let retry = app.admit_repository(&clone);
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        assert!(result.is_err(), "the failed save is reported");
+        assert_eq!(repositories, 0, "the new repository row is rolled back");
+        assert_eq!(checkouts, 0, "no checkout row is left");
+        assert_eq!(sessions, 0, "no session started");
+        assert_eq!(defaults, 0, "no default is cached");
+        assert_eq!(file_after, file_before, "the state file is unchanged");
+        assert!(retry.is_ok(), "the retry admits: {retry:?}");
+        assert_eq!(saved.repositories.len(), 1, "the retry saves the parent");
+        assert!(!saved.checkouts.is_empty(), "and its rows");
+    }
+
+    /// MIGR-01 tracer, TUI: a state file v2.9.0 left behind, its default
+    /// main checkout followed onto a feature branch by a real `git switch`,
+    /// is migrated by `restore()` itself: raw schema 4 on disk, the backup
+    /// byte-equal to the v2 bytes, the row Main on the feature branch, and
+    /// persistence open.
+    #[test]
+    fn migration_tracer_tui_restore_saves_schema_4() {
+        let fixture = admission_repo_cloned("migration-tracer-tui");
+        let clone = fixture.path().canonicalize().unwrap();
+        let root = fixture.root().to_path_buf();
+        let state_root = root.join("state");
+        for dir in [
+            &state_root,
+            &root.join("outside-first"),
+            &root.join("outside"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let app_at = |launch: PathBuf| {
+            let mut app = App::new(launch);
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.clone());
+            app
+        };
+        let mut first = app_at(root.join("outside-first"));
+        first.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&first, &clone).expect("main row").key;
+        assert_eq!(
+            checkout_row_by_key(&first, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &clone,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+
+        let mut app = app_at(root.join("outside"));
+        app.restore();
+        let row = checkout_row_by_key(&app, key).clone();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "{message:?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(rewritten),
+            "the backup holds the v2 bytes"
+        );
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+
+        // Criterion 1, M1, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "the saved row is Main");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the saved row is on the feature branch"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "the restore changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
+    /// Criterion 1, schema 3 migration on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a TUI state file v2.x left behind, its
+    /// default main checkout followed onto a feature branch by a real
+    /// `git switch`, is migrated by `restore()`: raw schema 4 on disk, the
+    /// backup byte-equal to the schema 3 bytes, the row Main on the feature
+    /// branch in memory and in the state file, the default not created, and
+    /// Git unchanged by the restore.
+    #[test]
+    fn e2e_migration_restore_on_an_init_repository_moves_the_default() {
+        let fixture = admission_repo("e2e-migrate-init");
+        let repo = fixture.path().canonicalize().unwrap();
+        let root = fixture.root().to_path_buf();
+        let state_root = root.join("state");
+        for dir in [
+            &state_root,
+            &root.join("outside-first"),
+            &root.join("outside"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let app_at = |launch: PathBuf| {
+            let mut app = App::new(launch);
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.clone());
+            app
+        };
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let mut first = app_at(root.join("outside-first"));
+        first.admit_repository(&repo).expect("admission");
+        let key = row_at_path(&first, &repo).expect("main row").key;
+        assert_eq!(
+            checkout_row_by_key(&first, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(&repo, &["switch", "-q", "-c", "claude/deps-sweep-in-range"]);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+
+        let mut app = app_at(root.join("outside"));
+        app.restore();
+        let row = checkout_row_by_key(&app, key).clone();
+        let repository = row.repository_key;
+        let default = app.default_row(repository).cloned();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "{message:?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(rewritten),
+            "the backup holds the schema 3 bytes"
+        );
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "the saved row is Main");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range"),
+            "the saved row is on the feature branch"
+        );
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "the restore changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
+    /// A relaunch fixture whose first App ran the PrimaryDefault main
+    /// checkout and, when `linked` is set, the linked worktree too, both
+    /// left active in the state file. Returns the main row's key, the
+    /// linked row's key and the repository key.
+    fn relaunch_with_active_rows(
+        fx: &RelaunchFixture,
+        linked: bool,
+    ) -> (
+        CheckoutKey,
+        Option<CheckoutKey>,
+        baude_core::repository::RepositoryKey,
+    ) {
+        let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+        let main_runtime = first.admit_repository(&fx.repo).expect("admission");
+        assert!(main_runtime.is_some(), "the default row is opened");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked_key = linked.then(|| {
+            let key = row_at_path(&first, &fx.linked).expect("linked row").key;
+            first.ensure_primary(key).expect("open the linked row");
+            assert!(first.runtime_checkouts.contains_key(&key));
+            key
+        });
+        let repository = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+        assert_eq!(
+            checkout_row_by_key(&first, main).role,
+            CheckoutRole::PrimaryDefault
+        );
+        kill_all_and_reap(&mut first);
+        drop(first);
+        (main, linked_key, repository)
+    }
+
+    // ---- Phase 25 plan 04: the v3 migration in the TUI ----
+
+    /// The status bar of the frame `terminal` drew last: its bottom row,
+    /// trimmed at the end.
+    fn drawn_status_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let y = buffer.area.height - 1;
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The loop's state for one App driven through `crate::step_with`.
+    struct Loop {
+        terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
+        started: bool,
+        finished: bool,
+    }
+
+    impl Loop {
+        fn new(width: u16, height: u16) -> Self {
+            Loop {
+                terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .unwrap(),
+                started: false,
+                finished: false,
+            }
+        }
+
+        /// One step, without events. The drawn status row when it drew.
+        fn step(&mut self, app: &mut App) -> Option<String> {
+            let stepped = crate::step_with(
+                &mut self.terminal,
+                app,
+                &mut self.started,
+                &mut self.finished,
+                false,
+            )
+            .expect("step");
+            stepped.drew.then(|| drawn_status_row(&self.terminal))
+        }
+
+        /// One step that draws whatever is current.
+        fn draw(&mut self, app: &mut App) -> String {
+            app.dirty = true;
+            self.step(app).expect("a dirty step draws")
+        }
+    }
+
+    /// The Task 1 shape: the relaunch fixture's clone admitted with its
+    /// PrimaryDefault main row running, then switched by a real
+    /// `git switch -c claude/deps-sweep-in-range` and saved the way v2.9.0
+    /// followed it, at schema 3. Returns the main row, the repository, the
+    /// state file and the v2 bytes.
+    fn v2_drifted_main(
+        fx: &RelaunchFixture,
+        active: bool,
+    ) -> (
+        CheckoutKey,
+        baude_core::repository::RepositoryKey,
+        PathBuf,
+        Vec<u8>,
+    ) {
+        let (main, _, repository) = if active {
+            relaunch_with_active_rows(fx, false)
+        } else {
+            let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+            first.admit_repository(&fx.repo).expect("admission");
+            let main = row_at_path(&first, &fx.repo).expect("main row").key;
+            close_row_session(&mut first, main);
+            let repository =
+                repository_key_of(&first, &common_dir_of(&fx.repo)).expect("repository");
+            kill_all_and_reap(&mut first);
+            (main, None, repository)
+        };
+        assert_eq!(
+            saved_row(&fx.state_root, main).role,
+            CheckoutRole::PrimaryDefault
+        );
+        let (state_file, v2, _) = drift_and_write_v2(fx);
+        (main, repository, state_file, v2)
+    }
+
+    /// The one announcement a single moved default draws.
+    fn moved_one(state_file: &Path) -> String {
+        format!(
+            " moved 1 default row to their default branch; backup at {}",
+            persist::backup_path_for(state_file).display()
+        )
+    }
+
+    /// MIGR-01 and D-ANNOUNCE, the tracer: the first v3 launch of the TUI
+    /// on a drifted v2 file shows the moved default at once, from the
+    /// migration's own facts, and draws the one message in a slot of its
+    /// own, held for its time from the first frame that showed it whatever
+    /// `sync_sizes` or an event handler writes meanwhile (review
+    /// L82@fdd35d1, L86@2c4a1bd).
+    #[test]
+    fn migration_restore_seeds_the_default_and_announces_after_restore() {
+        let fx = relaunch_fixture("migration-restore-announce");
+        let (main, repository, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let announcement = moved_one(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("outside"));
+        let mut lp = Loop::new(400, 40);
+        let before_restore = lp.step(&mut app).expect("the first frame is drawn");
+        assert!(lp.started, "restore ran in the first drawn step");
+
+        // Right after the step restore ran in, before any later tick.
+        let default = app.default_row(repository).cloned();
+        let due = app.default_row_due(
+            repository,
+            &baude_core::default_row::head_fingerprint(&common_dir_of(&fx.repo)),
+        );
+        let row = checkout_row_by_key(&app, main).clone();
+        let running = app.runtime_checkouts.contains_key(&main);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let backup_bytes = std::fs::read(&backup).ok();
+        let mut timer_before_shown = vec![app.status_notice_drawn_at];
+
+        let mut steps = 0;
+        while !lp.finished {
+            lp.step(&mut app);
+            timer_before_shown.push(app.status_notice_drawn_at);
+            steps += 1;
+            assert!(steps < 10, "restore finishes");
+        }
+        let mut rows = vec![before_restore.clone()];
+        let mut shown = false;
+        for _ in 0..10 {
+            if let Some(drawn) = lp.step(&mut app) {
+                rows.push(drawn.clone());
+                if drawn == announcement {
+                    shown = true;
+                    break;
+                }
+            }
+            timer_before_shown.push(app.status_notice_drawn_at);
+        }
+        let timer_after_shown = app.status_notice_drawn_at;
+
+        // Competing writers: a resize that hides the shell, then an event.
+        assert!(app.runtime_checkouts.contains_key(&main), "runtime");
+        app.selected_id = Some(SelId::Checkout(main));
+        // Open the shell the way ctrl+\\ does: a tick drops Shell focus from
+        // a session with no live shell.
+        app.toggle_shell(true);
+        let shell_focused = app.focus == Focus::Shell;
+        lp.terminal.backend_mut().resize(400, 12);
+        // Sync the terminal's cached viewport, which step_with reads before
+        // it draws, so this very step's sync_sizes sees 12 rows (review
+        // L86@2c4a1bd).
+        lp.terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 400, 12))
+            .unwrap();
+        let resize_row = lp.step(&mut app);
+        let focus_after_resize = app.focus;
+        let slot_after_resize = last_message(&app).map(str::to_owned);
+        app.set_message("event message".into());
+        let event_row = lp.step(&mut app);
+        app.age_status_notice_for_test();
+        let aged_row = lp.step(&mut app);
+        let held = app.migration_message.clone();
+        let queued = app.status_notices.len();
+        let later: Vec<String> = (0..3).map(|_| lp.draw(&mut app)).collect();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(default, Some(not_created("main")));
+        assert!(!due, "the seeded default is not due for a gather");
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+        assert!(running, "the main row's session runs");
+        assert_eq!(raw, 4);
+        assert_eq!(backup_bytes, Some(v2), "the backup holds the v2 bytes");
+
+        assert_ne!(before_restore, announcement, "nothing before restore");
+        assert!(shown, "a frame draws the announcement: {rows:#?}");
+        assert!(
+            timer_before_shown.iter().all(Option::is_none),
+            "no notice timer before its first frame: {timer_before_shown:?}"
+        );
+        assert!(timer_after_shown.is_some(), "the first frame starts it");
+
+        assert!(shell_focused, "the shell opened and took focus");
+        assert_ne!(
+            focus_after_resize,
+            Focus::Shell,
+            "sync_sizes saw 12 rows and hid the shell"
+        );
+        assert!(
+            slot_after_resize
+                .as_deref()
+                .is_some_and(|text| text.starts_with("shell hidden at this terminal height")),
+            "the resize writer ran: {slot_after_resize:?}"
+        );
+        assert_eq!(
+            resize_row.as_deref(),
+            Some(announcement.as_str()),
+            "the resize step's frame still shows the announcement"
+        );
+        assert_eq!(
+            event_row.as_deref(),
+            Some(announcement.as_str()),
+            "an event message does not displace it"
+        );
+        assert_eq!(
+            aged_row.as_deref(),
+            Some(" event message"),
+            "the hidden message is kept and shown afterwards"
+        );
+        assert_eq!(held, None);
+        assert_eq!(queued, 0);
+        assert!(
+            later.iter().all(|row| *row != announcement),
+            "the announcement is shown once: {later:#?}"
+        );
+    }
+
+    /// A fresh App on `state_root`, launched from a folder that does not
+    /// exist, so restore admits nothing new.
+    fn relaunch_at(state_root: &Path, root: &Path) -> App {
+        let mut app = App::new(root.join("not-a-launch-folder"));
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.to_path_buf());
+        app
+    }
+
+    /// Step `app` until restore has finished and the queued notices have
+    /// been drawn and aged out, collecting every drawn status row.
+    fn drive_restore(lp: &mut Loop, app: &mut App) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut steps = 0;
+        while !lp.finished {
+            rows.extend(lp.step(app));
+            steps += 1;
+            assert!(steps < 20, "restore finishes");
+        }
+        for _ in 0..6 {
+            rows.extend(lp.step(app));
+            app.age_status_notice_for_test();
+        }
+        rows
+    }
+
+    /// A clone in the shape `git clone` leaves, inside `fixture`'s root so
+    /// it shares its redirect: `<root>/<name>`, cloned from a pushed origin.
+    fn cloned_sibling(fixture: &AdmissionRepo, name: &str) -> PathBuf {
+        let pushed = format!("{name}-pushed");
+        pushed_sibling(fixture, &pushed);
+        let origin = fixture.root().join(format!("{pushed}.git"));
+        let clone = fixture.root().join(name);
+        git(
+            fixture.root(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        clone.canonicalize().unwrap()
+    }
+
+    /// MIGR-01, PIN-03 carried: the audit's baude-made default, made by
+    /// Enter on the TUI's not-created default and then switched by v2 to
+    /// `gsd/v2.3-milestone-close`, becomes a removable baude-made
+    /// ManagedBranch row while the main checkout on `main` becomes the
+    /// default; D removes the folder and keeps the branch.
+    #[test]
+    fn migration_shapes_baude_made_default_becomes_removable_and_main_is_the_default() {
+        let fixture = admission_repo_cloned("migration-shapes-baude-made");
+        let (mut first, state_root, clone, repository) = pending_default_app(&fixture);
+        press_on_pending(&mut first, repository, KeyCode::Enter);
+        let made = primary_key_of(&first, &common_dir_of(&clone)).expect("the made default");
+        let made_path = checkout_row_by_key(&first, made)
+            .observed_path
+            .to_path_buf();
+        assert!(checkout_row_by_key(&first, made).managed_by_baude);
+        let main = row_at_path(&first, &clone).expect("main row").key;
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &made_path,
+            &["switch", "-q", "-c", "gsd/v2.3-milestone-close"],
+        );
+        git(&clone, &["switch", "-q", "main"]);
+        let state_file = state_root.join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        baude_core::testing::write_schema3_state(&state_file, &state);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+
+        let mut app = relaunch_at(&state_root, fixture.root());
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let made_row = checkout_row_by_key(&app, made).clone();
+        let main_row = checkout_row_by_key(&app, main).clone();
+        let default = app.default_row(repository).cloned();
+        let notice = is_default_notice(last_message(&app));
+        press_d(&mut app, made);
+        confirm(&mut app);
+        let gone = !made_path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/gsd/v2.3-milestone-close").is_some();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
+        assert_eq!(made_row.role, CheckoutRole::ManagedBranch);
+        assert!(made_row.managed_by_baude, "the made row stays baude-made");
+        assert_eq!(
+            made_row.observed_branch.as_deref(),
+            Some("refs/heads/gsd/v2.3-milestone-close")
+        );
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(main_row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(main))
+        );
+        assert!(
+            rows.contains(&moved_one(&state_file)),
+            "the announcement is drawn: {rows:#?}"
+        );
+        assert!(!notice, "no PIN-03 default notice");
+        assert!(gone, "D removed the made worktree's folder");
+        assert!(branch_kept, "and kept its branch");
+    }
+
+    /// One v2 file in the relaunch fixture's state root with a healthy
+    /// drifted repository, a repository whose default is held by another
+    /// workspace and a repository whose main folder was moved away.
+    struct ThreeRepositories {
+        fx: RelaunchFixture,
+        healthy_main: CheckoutKey,
+        healthy: baude_core::repository::RepositoryKey,
+        held: baude_core::repository::RepositoryKey,
+        held_repo: PathBuf,
+        missing: baude_core::repository::RepositoryKey,
+        missing_repo: PathBuf,
+        moved_aside: PathBuf,
+        source: RepositoryState,
+    }
+
+    fn three_repositories(name: &str) -> ThreeRepositories {
+        let fx = relaunch_fixture(name);
+        let held_repo = cloned_sibling(&fx._fixture, "held");
+        let missing_repo = cloned_sibling(&fx._fixture, "missing");
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("healthy admission");
+        let healthy_main = row_at_path(&first, &fx.repo).expect("healthy main").key;
+        assert!(first.runtime_checkouts.contains_key(&healthy_main));
+        let repository_of = |first: &mut App, repo: &Path| {
+            first.admit_repository(repo).expect("admission");
+            let main = row_at_path(first, repo).expect("main row").key;
+            if first.runtime_checkouts.contains_key(&main) {
+                close_row_session(first, main);
+            }
+            assert_eq!(
+                checkout_row_by_key(first, main).role,
+                CheckoutRole::PrimaryDefault
+            );
+            repository_key_of(first, &common_dir_of(repo)).expect("repository")
+        };
+        let held = repository_of(&mut first, &held_repo);
+        let missing = repository_of(&mut first, &missing_repo);
+        let healthy = repository_key_of(&first, &common_dir_of(&fx.repo)).expect("healthy");
+        kill_all_and_reap(&mut first);
+        drop(first);
+
+        git(
+            &fx.repo,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        git(&held_repo, &["switch", "-q", "-c", "feature"]);
+        let holder = managed_root().join("other/repository-1/primary-1");
+        std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+        git(
+            &held_repo,
+            &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+        );
+        let moved_aside = fx.root.join("missing-moved-aside");
+        std::fs::rename(&missing_repo, &moved_aside).unwrap();
+
+        let state_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("state"));
+        let mut source = saved_state_at(&fx.state_root);
+        baude_core::testing::drift_like_v2(&mut source);
+        baude_core::testing::write_schema3_state(&state_file, &source);
+        ThreeRepositories {
+            fx,
+            healthy_main,
+            healthy,
+            held,
+            held_repo,
+            missing,
+            missing_repo,
+            moved_aside,
+            source,
+        }
+    }
+
+    /// `repository`'s rows in `state`, in order.
+    fn rows_of(
+        state: &RepositoryState,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> Vec<SavedCheckout> {
+        state
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == repository)
+            .cloned()
+            .collect()
+    }
+
+    /// MIGR-03, D-HELD, D-LEFT: in one v2 file the healthy repository moves
+    /// and its active row reopens, the held one's default line carries the
+    /// held reason right after restore, the missing one's rows are written
+    /// back exactly as they were, and the drawn message counts and names
+    /// both left repositories with their reasons.
+    #[test]
+    fn migration_shapes_left_repositories_are_named_and_the_healthy_one_works() {
+        let three = three_repositories("migration-shapes-left");
+        let porcelain = baude_core::testing::worktree_porcelain(&three.fx.repo);
+        let held_porcelain = baude_core::testing::worktree_porcelain(&three.held_repo);
+
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(1000, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        let healthy_row = checkout_row_by_key(&app, three.healthy_main).clone();
+        let healthy_running = app.runtime_checkouts.contains_key(&three.healthy_main);
+        let held = app.default_description(three.held);
+        let porcelain_after = baude_core::testing::worktree_porcelain(&three.fx.repo);
+        let held_porcelain_after = baude_core::testing::worktree_porcelain(&three.held_repo);
+        kill_all_and_reap(&mut app);
+        let saved = saved_state_at(&three.fx.state_root);
+
+        assert_eq!(healthy_row.role, CheckoutRole::Main);
+        assert!(healthy_running, "the healthy active row reopens");
+        let held = held.expect("the held default is described");
+        assert_eq!(held.state, baude_core::default_row::DefaultState::Held);
+        let held_reason = held.reason.clone().unwrap_or_default();
+        assert!(held_reason.contains("workspace other"), "{held_reason}");
+        assert_eq!(
+            rows_of(&saved, three.missing),
+            rows_of(&three.source, three.missing),
+            "the missing repository's rows are written back as they were"
+        );
+        assert_eq!(porcelain_after, porcelain);
+        assert_eq!(held_porcelain_after, held_porcelain);
+        let message = rows
+            .iter()
+            .find(|row| {
+                row.starts_with(" moved 1 default row; demoted 1; left 1 as it was; backup at ")
+            })
+            .unwrap_or_else(|| panic!("the announcement is drawn: {rows:#?}"));
+        // Each clause is the name, then the shared rule's reason: the held
+        // default was demoted, the missing folder left as it was.
+        let held_clause = message
+            .split("; demoted held: ")
+            .nth(1)
+            .and_then(|rest| rest.split("; left missing: ").next())
+            .unwrap_or_else(|| panic!("the held clause: {message}"));
+        assert!(
+            held_clause.starts_with("the default branch main is held: ")
+                && held_clause.contains(&held_reason),
+            "{held_clause}"
+        );
+        assert!(
+            message.contains("; left missing: cannot inspect the saved main worktree with Git"),
+            "{message}"
+        );
+        assert!(!message.contains("fatal:"), "{message}");
+        assert!(three.moved_aside.exists() && !three.missing_repo.exists());
+    }
+
+    /// The `i` frame for `repository` on a normal-width terminal.
+    fn info_frame(app: &mut App, repository: baude_core::repository::RepositoryKey) -> Vec<String> {
+        app.selected_id = Some(SelId::Repository(repository));
+        app.modal = Modal::Info;
+        let frame = render_frame(app, 120, 40);
+        app.modal = Modal::None;
+        frame
+    }
+
+    /// The value on each info modal row labelled `label`: the modal draws
+    /// `│  {label:<16}{value}` inside its border, centered over the panes.
+    fn info_rows(frame: &[String], label: &str) -> Vec<String> {
+        let start = format!("│  {label:<16}");
+        frame
+            .iter()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once(&start)?;
+                Some(rest.split('│').next().unwrap_or_default().trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// MIGR-03, review L93@82942f6: the one-row status bar cannot hold the
+    /// whole message on a 120-column terminal, so every left repository's
+    /// reason is readable on its own row through `i`, including the
+    /// repository whose facts could not be gathered and which has no
+    /// default line. A later published default clears the migration line.
+    #[test]
+    fn migration_shapes_a_left_reason_is_readable_on_its_row() {
+        let three = three_repositories("migration-shapes-readable");
+        let porcelain = [&three.fx.repo, &three.held_repo]
+            .map(|repo| baude_core::testing::worktree_porcelain(repo));
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(120, 40);
+        drive_restore(&mut lp, &mut app);
+        let porcelain_after = [&three.fx.repo, &three.held_repo]
+            .map(|repo| baude_core::testing::worktree_porcelain(repo));
+
+        let missing = info_frame(&mut app, three.missing);
+        let held = info_frame(&mut app, three.held);
+        let healthy = info_frame(&mut app, three.healthy);
+        app.selected_id = Some(SelId::Repository(three.held));
+        let sidebar = render_frame(&app, 120, 40);
+        let held_reason = app
+            .default_description(three.held)
+            .and_then(|description| description.reason)
+            .unwrap_or_default();
+        let note = |app: &App, repository| {
+            app.migration_note(repository)
+                .map(|(kind, reason)| (kind, reason.to_owned()))
+        };
+        let missing_note = note(&app, three.missing);
+        let held_note = note(&app, three.held);
+
+        // The user puts the folder back; the next decided default for that
+        // repository supersedes what the migration found.
+        std::fs::rename(&three.moved_aside, &three.missing_repo).unwrap();
+        app.forget_default_row(three.missing);
+        for _ in 0..3 {
+            tick_now(&mut app);
+        }
+        let published = app.default_row(three.missing).cloned();
+        let cleared = note(&app, three.missing);
+        kill_all_and_reap(&mut app);
+
+        let frame = |lines: &[String]| lines.join("\n");
+        assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
+        assert_eq!(
+            info_rows(&missing, "migration"),
+            vec!["left as it was".to_owned()],
+            "{}",
+            frame(&missing)
+        );
+        assert!(
+            info_rows(&missing, "why")
+                .first()
+                .is_some_and(|why| why.contains("cannot inspect the saved main worktree with Git")),
+            "{}",
+            frame(&missing)
+        );
+        assert_eq!(
+            missing_note,
+            Some((
+                MigrationNoteKind::Left,
+                "cannot inspect the saved main worktree with Git".to_owned()
+            ))
+        );
+        assert!(held_reason.contains("workspace other"), "{held_reason}");
+        let (held_kind, held_why) = held_note.expect("the held repository carries a note");
+        assert_eq!(held_kind, MigrationNoteKind::Demoted, "{held_why}");
+        assert!(
+            held_why.starts_with("the default branch main is held: "),
+            "{held_why}"
+        );
+        assert_eq!(
+            info_rows(&held, "migration"),
+            vec!["demoted".to_owned()],
+            "{}",
+            frame(&held)
+        );
+        assert!(
+            info_rows(&held, "default")
+                .first()
+                .is_some_and(|line| line == "main · held"),
+            "{}",
+            frame(&held)
+        );
+        assert!(
+            info_rows(&held, "why")
+                .iter()
+                .any(|why| why.contains("workspace other")),
+            "{}",
+            frame(&held)
+        );
+        // Phase 24 draws a held default's reason on its sidebar line.
+        assert!(
+            sidebar
+                .iter()
+                .any(|line| line.contains("default · main · branch main is")),
+            "{}",
+            frame(&sidebar)
+        );
+        assert!(
+            info_rows(&healthy, "migration").is_empty(),
+            "{}",
+            frame(&healthy)
+        );
+        assert!(published.is_some(), "a default was published");
+        assert_eq!(cleared, None, "the published default clears the reason");
+    }
+
+    /// Review 26-02 MEDIUM, note lifetime: a recheck that publishes the same
+    /// held default keeps `migration · demoted`; once the other workspace
+    /// frees the branch, the changed default clears it.
+    #[test]
+    fn migration_shapes_a_demoted_note_survives_an_unchanged_recheck() {
+        let three = three_repositories("migration-shapes-note-lifetime");
+        let mut app = relaunch_app(&three.fx, three.fx.root.join("outside"));
+        let mut lp = Loop::new(120, 40);
+        drive_restore(&mut lp, &mut app);
+        let checked_at = |app: &App| {
+            app.default_rows
+                .get(&three.held)
+                .map(|entry| entry.checked_at_ms)
+                .expect("the held repository has a cache entry")
+        };
+        let row_before = app.default_row(three.held).cloned();
+        let before = checked_at(&app);
+
+        // The 30-second recheck comes due with nothing changed.
+        app.forget_default_row(three.held);
+        let mut rechecked = false;
+        for _ in 0..20 {
+            tick_now(&mut app);
+            if checked_at(&app) > before {
+                rechecked = true;
+                break;
+            }
+        }
+        let after = checked_at(&app);
+        let row_after = app.default_row(three.held).cloned();
+        let kept = app
+            .migration_note(three.held)
+            .map(|(kind, reason)| (kind, reason.to_owned()));
+        let frame = info_frame(&mut app, three.held);
+
+        // The other workspace removes its worktree, freeing `main`.
+        let holder = managed_root().join("other/repository-1/primary-1");
+        git(
+            &three.held_repo,
+            &["worktree", "remove", "--force", holder.to_str().unwrap()],
+        );
+        app.forget_default_row(three.held);
+        let mut freed = false;
+        for _ in 0..20 {
+            tick_now(&mut app);
+            if !matches!(
+                app.default_row(three.held),
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ) {
+                freed = true;
+                break;
+            }
+        }
+        let freed_row = app.default_row(three.held).cloned();
+        let cleared = app
+            .migration_note(three.held)
+            .map(|(kind, reason)| (kind, reason.to_owned()));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            rechecked,
+            "the held default was never rechecked in 20 ticks: checked_at_ms stayed {before}"
+        );
+        assert!(
+            after > before,
+            "the recheck republished the held default: {after} > {before}"
+        );
+        assert!(
+            matches!(
+                row_before,
+                Some(baude_core::default_row::DefaultRow::Held { .. })
+            ),
+            "{row_before:?}"
+        );
+        assert_eq!(row_after, row_before, "the recheck decided the same row");
+        let (kind, reason) = kept.expect("an unchanged recheck keeps the migration note");
+        assert_eq!(kind, MigrationNoteKind::Demoted, "{reason}");
+        assert_eq!(
+            info_rows(&frame, "migration"),
+            vec!["demoted".to_owned()],
+            "{}",
+            frame.join("\n")
+        );
+        assert!(freed, "the freed branch changed the default: {freed_row:?}");
+        assert_eq!(
+            cleared, None,
+            "the changed default clears the migration note"
+        );
+    }
+
+    /// D-SHARED: the TUI migrates only its own file; the daemon's schema 3
+    /// file in the same directory is left byte-equal and gets no backup.
+    #[test]
+    fn migration_own_file_leaves_the_daemon_state_alone() {
+        let fx = relaunch_fixture("migration-own-file");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let daemon_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("daemon-state"));
+        // A v2 daemon's own schema 3 file: the same v2.8.1 bytes shape.
+        std::fs::write(&daemon_file, &v2).unwrap();
+        let daemon = v2;
+
+        let mut app = relaunch_app(&fx, fx.root.join("outside"));
+        let mut lp = Loop::new(400, 40);
+        drive_restore(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&daemon_file).ok(), Some(daemon));
+        assert!(
+            !persist::backup_path_for(&daemon_file).exists(),
+            "no daemon backup"
+        );
+    }
+
+    /// The Task 1 drift on whatever the first App saved: a real
+    /// `git switch -c claude/deps-sweep-in-range` in the clone, then the
+    /// state rewritten the way v2.9.0 followed it, at schema 3. Returns the
+    /// state file, the v2 bytes and the v2 state.
+    fn drift_and_write_v2(fx: &RelaunchFixture) -> (PathBuf, Vec<u8>, RepositoryState) {
+        git(
+            &fx.repo,
+            &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+        );
+        let state_file = fx
+            .state_root
+            .join(baude_core::workspace::active().state_file("state"));
+        let mut state = saved_state_at(&fx.state_root);
+        baude_core::testing::drift_like_v2(&mut state);
+        let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+        (state_file, v2, state)
+    }
+
+    /// The ending of a migration failure that left the file at schema 3.
+    fn still_schema3_ending(source: &Path) -> String {
+        format!(
+            "; {} is still at schema 3 and the next start retries the migration",
+            source.display()
+        )
+    }
+
+    const UNCONFIRMED_ENDING: &str = "; restart baude to load the state file as it is on disk";
+
+    /// Step until restore has finished; the rows drawn meanwhile.
+    fn until_restored(lp: &mut Loop, app: &mut App) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut steps = 0;
+        while !lp.finished {
+            rows.extend(lp.step(app));
+            steps += 1;
+            assert!(steps < 20, "restore finishes");
+        }
+        rows
+    }
+
+    /// The next drawn status row, forcing a draw.
+    fn next_row(lp: &mut Loop, app: &mut App) -> String {
+        lp.step(app).unwrap_or_else(|| lp.draw(app))
+    }
+
+    /// MIGR-02, D-CRASH, D-KEEP, RESEARCH Pitfall 1, review L80@2c4a1bd: a
+    /// migration write that fails before replacement leaves the v2 file
+    /// byte-equal ahead of a real save-capable activation recovery, blocks
+    /// persistence with the schema 3 hint naming the file the loader read,
+    /// and the next start migrates, recovers and announces.
+    #[test]
+    fn migration_failure_save_before_replacement_keeps_schema_3_and_retries() {
+        let fx = relaunch_fixture("migration-failure-before-replacement");
+        // A second repository in the same root, cloned, with a worktree a
+        // crash mid-activation left recorded as pending.
+        let second = cloned_sibling(&fx._fixture, "recovering");
+        git(&second, &["branch", "occupied-before-crash"]);
+        let occupied = fx.root.join("occupied-before-crash");
+        git(
+            &second,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                occupied.to_str().unwrap(),
+                "occupied-before-crash",
+            ],
+        );
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let snapshot = baude_core::git::discover_repository(&second).unwrap();
+        let prepared = baude_core::lifecycle::prepare_activation(
+            &mut first.repository_state,
+            &snapshot,
+            "occupied-before-crash",
+        )
+        .unwrap();
+        baude_core::lifecycle::record_pending_activation(
+            &mut first.repository_state,
+            &snapshot,
+            &prepared,
+        )
+        .unwrap();
+        first.save_durable_status().unwrap();
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let (state_file, v2, source) = drift_and_write_v2(&fx);
+        let backup = persist::backup_path_for(&state_file);
+        let file_name = state_file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::Rename);
+        persist::created_temps_for_test();
+        app.restore();
+        let temps = persist::created_temps_for_test();
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bytes = std::fs::read(&state_file).unwrap();
+        let backup_bytes = std::fs::read(&backup).ok();
+        let blocked = app.persistence_blocked;
+        let sessions = app.sessions.len();
+        let memory = app.repository_state.clone();
+        let cached = app.default_rows.len();
+        let left: Vec<_> = memory
+            .repositories
+            .iter()
+            .filter_map(|repository| app.migration_note(repository.key))
+            .map(|(_, reason)| reason)
+            .map(str::to_owned)
+            .collect();
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        drop(app);
+
+        assert_eq!(
+            raw, 3,
+            "a save ran ahead of the migration and stamped schema {raw}"
+        );
+        assert_eq!(bytes, v2, "no recovery saved ahead of the migration");
+        assert_eq!(
+            backup_bytes.as_ref(),
+            Some(&v2),
+            "the backup is the v2 file"
+        );
+        let names: Vec<String> = temps
+            .iter()
+            .map(|temp| temp.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .first()
+                .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema3.bak.tmp-"))),
+            "the backup temp is the first temp created: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with(&format!(".{file_name}.tmp-"))),
+            "no ordinary save ran: {names:?}"
+        );
+        assert!(blocked, "persistence is blocked");
+        assert_eq!(sessions, 0, "no session spawned");
+        assert_eq!(memory, source, "memory holds the schema 3 rows");
+        assert_eq!(cached, 0, "no default is published");
+        assert!(left.is_empty(), "no left reason is published: {left:?}");
+        assert!(message.starts_with("persistence is blocked: "), "{message}");
+        assert!(
+            message.contains(&state_file.display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+
+        // The next start, without the failure, finishes the migration.
+        let mut retry = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut retry);
+        let recovered = row_at_path(&retry, &occupied).map(|row| row.key);
+        let recovered_running =
+            recovered.is_some_and(|key| retry.runtime_checkouts.contains_key(&key));
+        kill_all_and_reap(&mut retry);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&backup).ok(), Some(v2), "D-KEEP");
+        assert!(recovered_running, "the activation recovery ran");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(" moved 1 default row")),
+            "{rows:#?}"
+        );
+    }
+
+    /// D-BACKUP: a backup that cannot be written blocks persistence, names
+    /// the backup path, and leaves the state file and the directory as they
+    /// were.
+    #[test]
+    fn migration_failure_backup_write_blocks_and_changes_nothing() {
+        let fx = relaunch_fixture("migration-failure-backup-write");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let fault = persist::fault_backups_for_test(persist::BackupFault::Write);
+        app.restore();
+        drop(fault);
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        let temps: Vec<String> = std::fs::read_dir(&fx.state_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".schema3.bak.tmp-"))
+            .collect();
+
+        assert!(!backup.exists(), "no backup");
+        assert!(temps.is_empty(), "no backup temp: {temps:?}");
+        assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+        assert!(blocked);
+        assert!(message.contains(&backup.display().to_string()), "{message}");
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+    }
+
+    /// D-BACKUP: an unusable entry at the backup name, a dangling symlink,
+    /// blocks persistence and is left exactly as it was.
+    #[cfg(unix)]
+    #[test]
+    fn migration_failure_unusable_backup_blocks_and_touches_nothing() {
+        let fx = relaunch_fixture("migration-failure-unusable-backup");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let target = fx.root.join("nowhere");
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.restore();
+        let blocked = app.persistence_blocked;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+
+        assert!(blocked);
+        assert!(
+            message.contains(&backup.display().to_string()) && message.contains("move it aside"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&still_schema3_ending(&state_file)),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+        assert_eq!(std::fs::read_link(&backup).ok(), Some(target));
+    }
+
+    /// Review 25 CR-01: after a migration that failed before replacement,
+    /// `D` on a repository row and its confirmation write nothing. The
+    /// state file keeps its v2 bytes at raw schema 3 and the backup stays
+    /// as the failure left it: absent when its own write failed, the v2
+    /// bytes when the schema 4 write failed. The confirm path refuses on
+    /// its own too, so a modal opened by any route cannot save.
+    #[test]
+    fn migration_failure_refuses_d_removal_and_leaves_schema_3() {
+        enum Failure {
+            Backup,
+            Save,
+        }
+        for failure in [Failure::Backup, Failure::Save] {
+            let name = match failure {
+                Failure::Backup => "migration-failure-d-backup",
+                Failure::Save => "migration-failure-d-save",
+            };
+            let fx = relaunch_fixture(name);
+            // Its session closed: a row with a persisted runtime and no live
+            // handle is refused by the removal's own preflight, which would
+            // hide the save this test is about.
+            let (_, repository, state_file, v2) = v2_drifted_main(&fx, false);
+            let backup = persist::backup_path_for(&state_file);
+
+            let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+            let fault = match failure {
+                Failure::Backup => {
+                    Some(persist::fault_backups_for_test(persist::BackupFault::Write))
+                }
+                Failure::Save => {
+                    app.migration_failure_for_test = Some(persist::AtomicFailure::Rename);
+                    None
+                }
+            };
+            app.restore();
+            drop(fault);
+            let blocked = app.persistence_blocked;
+            let backup_before = std::fs::read(&backup).ok();
+            let target = baude_core::removal::RemovalTarget::Repository(repository);
+            let preview =
+                baude_core::removal::preview_removal(&app.repository_state, target).unwrap();
+
+            app.selected_id = Some(SelId::Repository(repository));
+            app.focus = Focus::Sidebar;
+            app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+            flush_sidebar_gate(&mut app);
+            let opened = matches!(app.modal, Modal::ConfirmRemove { .. });
+            let refusal = last_message(&app).map(str::to_owned);
+            if opened {
+                confirm(&mut app);
+            }
+            let after_key = std::fs::read(&state_file).unwrap();
+            let after_key_schema = baude_core::testing::raw_schema_version(&state_file);
+
+            let direct = app.confirm_remove_project(target, &preview);
+            let kept = app
+                .repository_state
+                .repositories
+                .iter()
+                .any(|saved| saved.key == repository);
+            kill_all_and_reap(&mut app);
+
+            assert!(blocked, "{name}: persistence is blocked");
+            assert_eq!(
+                after_key_schema, 3,
+                "{name}: D and its confirmation stamped schema {after_key_schema}"
+            );
+            assert!(after_key == v2, "{name}: D wrote nothing");
+            assert!(!opened, "{name}: D opened no confirmation");
+            assert_eq!(
+                refusal.as_deref(),
+                Some(super::PERSISTENCE_ACTION_REFUSAL),
+                "{name}: D says why"
+            );
+            assert!(
+                matches!(&direct, Err(super::RemoveProjectError::Persistence(_))),
+                "{name}: the confirm path refuses on its own: {direct:?}"
+            );
+            assert!(kept, "{name}: the repository is still in memory");
+            assert_eq!(
+                baude_core::testing::raw_schema_version(&state_file),
+                3,
+                "{name}: still schema 3"
+            );
+            assert!(
+                std::fs::read(&state_file).unwrap() == v2,
+                "{name}: the v2 bytes"
+            );
+            assert!(
+                std::fs::read(&backup).ok() == backup_before,
+                "{name}: the backup is as the failure left it"
+            );
+            match failure {
+                Failure::Backup => assert!(!backup.exists(), "{name}: no backup"),
+                Failure::Save => {
+                    assert!(backup_before == Some(v2), "{name}: the backup holds v2")
+                }
+            }
+        }
+    }
+
+    /// Review L34@fdd35d1: a read-back failure after replacement makes no
+    /// claim that the file is still at schema 3, and the next start loads
+    /// the file as current.
+    #[test]
+    fn migration_failure_read_back_after_replacement_is_not_called_schema_3() {
+        let fx = relaunch_fixture("migration-failure-read-back");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let fault = baude_core::migration::fail_read_back_for_test();
+        app.restore();
+        drop(fault);
+        let blocked = app.persistence_blocked;
+        let sessions = app.sessions.len();
+        let cached = app.default_rows.len();
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        kill_all_and_reap(&mut app);
+        drop(app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        let mut next = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut next);
+        let row = checkout_row_by_key(&next, main).clone();
+        kill_all_and_reap(&mut next);
+
+        assert!(blocked);
+        assert_eq!(sessions, 0);
+        assert_eq!(cached, 0);
+        assert!(message.starts_with("persistence is blocked: "), "{message}");
+        assert!(
+            message.contains(&state_file.display().to_string())
+                && message.contains(&backup.display().to_string()),
+            "{message}"
+        );
+        assert!(message.ends_with(UNCONFIRMED_ENDING), "{message}");
+        assert!(!message.contains("still at schema 3"), "{message}");
+        assert_eq!(raw, 4);
+        assert!(
+            !rows.iter().any(|row| row.contains("backup at")),
+            "no migration message: {rows:#?}"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/claude/deps-sweep-in-range")
+        );
+    }
+
+    /// The drawn row a degraded migration write shows: the state file it
+    /// wrote and the injected failure.
+    fn degraded_row(state_file: &Path) -> String {
+        format!(
+            " state migration wrote {} but could not confirm it is durable: \
+             injected directory sync failure",
+            state_file.display()
+        )
+    }
+
+    /// A migration write that fails after replacement is a success: the
+    /// file is at schema 4 and persistence is dirty rather than blocked.
+    /// Review 25 WR-01: the loop alone, with no save by hand, draws the
+    /// failure naming the state file ahead of the announcement, so the
+    /// refusal that dirt causes has its reason on screen. Nothing in this
+    /// restore writes again, so the dirt stays.
+    #[test]
+    fn migration_failure_after_replacement_is_a_degraded_success() {
+        let fx = relaunch_fixture("migration-failure-degraded");
+        let (_, _, state_file, _) = v2_drifted_main(&fx, false);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        let mut lp = Loop::new(400, 40);
+        lp.step(&mut app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let dirty = app.persistence_dirty;
+        let blocked = app.persistence_blocked;
+        let mut rows = until_restored(&mut lp, &mut app);
+        rows.extend(drive_restore(&mut lp, &mut app));
+        let dirty_after_restore = app.persistence_dirty;
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(raw, 4);
+        assert!(dirty, "persistence is dirty right after restore");
+        assert!(!blocked);
+        let degraded = rows
+            .iter()
+            .position(|row| *row == degraded_row(&state_file));
+        let announced = rows.iter().position(|row| *row == moved_one(&state_file));
+        assert!(degraded.is_some(), "the failure is drawn: {rows:#?}");
+        assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
+        assert!(degraded < announced, "the failure first: {rows:#?}");
+        assert!(dirty_after_restore, "no write since: still dirty");
+    }
+
+    /// Review 25 WR-01, with the main row running: Phase A reopens it and
+    /// writes, the failure is still drawn ahead of the announcement, and
+    /// the file Phase A wrote is the schema 4 one.
+    #[test]
+    fn migration_failure_degraded_with_a_reopened_row_draws_the_failure() {
+        let fx = relaunch_fixture("migration-failure-degraded-reopened");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        let mut lp = Loop::new(400, 40);
+        let mut rows: Vec<String> = lp.step(&mut app).into_iter().collect();
+        rows.extend(until_restored(&mut lp, &mut app));
+        rows.extend(drive_restore(&mut lp, &mut app));
+        let running = app.runtime_checkouts.contains_key(&main);
+        let dirty_after_restore = app.persistence_dirty;
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        kill_all_and_reap(&mut app);
+
+        assert!(running, "Phase A reopened the main row");
+        assert_eq!(raw, 4);
+        let degraded = rows
+            .iter()
+            .position(|row| *row == degraded_row(&state_file));
+        let announced = rows.iter().position(|row| *row == moved_one(&state_file));
+        assert!(degraded.is_some(), "the failure is drawn: {rows:#?}");
+        assert!(announced.is_some(), "the announcement is drawn: {rows:#?}");
+        assert!(degraded < announced, "the failure first: {rows:#?}");
+        assert!(!dirty_after_restore, "Phase A wrote the state since");
+    }
+
+    /// Review 25 WR-04, degraded variant: the migration's write is not
+    /// confirmed durable, Phase A reopens the main row, and its one write
+    /// then fails with an error that names no row. The reopen's deferred
+    /// `Ok` must not have cleared the migration's dirt, because nothing has
+    /// landed since: the bar says unsaved and a lag-gated action is refused.
+    #[test]
+    fn migration_degraded_dirt_survives_a_failed_restore_write() {
+        let fx = relaunch_fixture("migration-degraded-restore-write-fails");
+        let (main, _, state_file, _) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.migration_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Write);
+        let mut lp = Loop::new(400, 40);
+        let mut rows: Vec<String> = lp.step(&mut app).into_iter().collect();
+        rows.extend(until_restored(&mut lp, &mut app));
+        rows.extend(drive_restore(&mut lp, &mut app));
+        let reopened = app.runtime_checkouts.contains_key(&main);
+        let dirty = app.persistence_dirty;
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bar = status_bar_after_message_expires(&mut lp, &mut app);
+        let (refusal, modal_opened) = press_branch_on_repository(&mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(reopened, "Phase A reopened the main row");
+        assert_eq!(raw, 4, "the migration's write landed");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(" restore save failed")),
+            "the failed write is drawn: {rows:#?}"
+        );
+        assert!(dirty, "nothing has landed since the degraded migration");
+        assert!(bar.contains("⚠ state unsaved"), "bar: {bar}");
+        assert!(!modal_opened, "no branch modal while disk lags memory");
+        assert_eq!(refusal.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
+    }
+
+    /// A terminal that is gone, the way an ssh drop during startup leaves
+    /// it: every draw fails, everything else is a `TestBackend`.
+    struct GoneTerminal(ratatui::backend::TestBackend);
+
+    impl ratatui::backend::Backend for GoneTerminal {
+        type Error = std::io::Error;
+
+        fn draw<'a, I>(&mut self, _content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the terminal is gone",
+            ))
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            Ok(ratatui::layout::Position::default())
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _position: P,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clear_region(
+            &mut self,
+            _clear_type: ratatui::backend::ClearType,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            self.0.size().map_err(|never| match never {})
+        }
+
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            self.0.window_size().map_err(|never| match never {})
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Review 25 WR-02: when the loop's first draw fails, restore never
+    /// runs, and `main`'s exit save must not write the empty state in
+    /// memory over the user's file. The v2 file stays byte-equal at
+    /// schema 3 with no backup, so the next start migrates it. A loop that
+    /// did restore still saves on the same exit path.
+    #[test]
+    fn migration_first_draw_failure_saves_nothing_on_exit() {
+        let fx = relaunch_fixture("migration-first-draw-failure");
+        let (_, _, state_file, v2) = v2_drifted_main(&fx, false);
+        let backup = persist::backup_path_for(&state_file);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut terminal =
+            ratatui::Terminal::new(GoneTerminal(ratatui::backend::TestBackend::new(400, 40)))
+                .unwrap();
+        let (mut started, mut finished) = (false, false);
+        let stepped = crate::step_with(&mut terminal, &mut app, &mut started, &mut finished, false);
+        crate::shut_down(&mut app);
+        let raw = baude_core::testing::raw_schema_version(&state_file);
+        let bytes = std::fs::read(&state_file).unwrap();
+        drop(app);
+
+        assert!(stepped.is_err(), "the first draw failed");
+        assert!(!started, "restore never ran");
+        assert_eq!(raw, 3, "the exit save stamped schema {raw}");
+        assert!(bytes == v2, "the v2 bytes are kept");
+        assert!(!backup.exists(), "no backup was written");
+
+        let mut next = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut next);
+        crate::shut_down(&mut next);
+        let dirty = next.persistence_dirty;
+
+        assert!(rows.contains(&moved_one(&state_file)), "{rows:#?}");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert!(
+            std::fs::read(&backup).ok() == Some(v2),
+            "the backup holds v2"
+        );
+        assert!(!dirty, "a restored loop's exit save writes");
+    }
+
+    /// Review L93@82942f6, the all-stop path: a Phase A write failure after
+    /// the migration's own write committed keeps the schema 4 file, its
+    /// backup and the seeded default, and draws the failure, then the
+    /// announcement.
+    #[test]
+    fn migration_failure_phase_a_after_a_committed_migration_still_announces() {
+        let fx = relaunch_fixture("migration-failure-phase-a");
+        let (main, repository, state_file, v2) = v2_drifted_main(&fx, true);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let migrated = std::fs::read(&state_file).unwrap();
+        let default = app.default_row(repository).cloned();
+        let first = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third = next_row(&mut lp, &mut app);
+        let held = app.migration_message.clone();
+        let queued = app.status_notices.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            migrated,
+            "nothing wrote after the migration"
+        );
+        let saved = saved_row(&fx.state_root, main);
+        assert_eq!(saved.role, CheckoutRole::Main, "the migration's write");
+        assert_eq!(
+            std::fs::read(persist::backup_path_for(&state_file)).ok(),
+            Some(v2)
+        );
+        assert_eq!(default, Some(not_created("main")));
+        assert!(first.starts_with(" restore save failed: "), "{first}");
+        assert_eq!(second, moved_one(&state_file));
+        assert!(
+            !third.starts_with(" restore save failed") && third != moved_one(&state_file),
+            "{third}"
+        );
+        assert_eq!(held, None);
+        assert_eq!(queued, 0);
+    }
+
+    /// Review L88@fdd35d1: Phase A's isolated path stops one row and Phase B
+    /// releases the other in the same loop pass, overwriting the error in
+    /// the message slot with progress; the error is still drawn first.
+    #[test]
+    fn migration_failure_isolated_phase_a_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-isolated");
+        let (_, linked, _) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        let (state_file, _, _) = drift_and_write_v2(&fx);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::RefusedRow(
+            ValidationRow::Checkout(linked),
+        ));
+        let mut lp = Loop::new(400, 40);
+        until_restored(&mut lp, &mut app);
+        let first = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third = next_row(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            first.starts_with(" restore save failed: ")
+                && first.ends_with("was stopped and the rest were restored"),
+            "{first}"
+        );
+        assert_eq!(second, moved_one(&state_file));
+        for row in [&first, &second, &third] {
+            assert!(!row.contains("restoring"), "{row}");
+        }
+    }
+
+    /// Review L88@fdd35d1: a failed first release, then a successful second
+    /// one whose progress replaces it in the message slot; the failure is
+    /// still drawn first, then the announcement, and `restoring 2/2` never.
+    #[test]
+    fn migration_failure_early_release_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-early-release");
+        let (main, linked, _) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        let (state_file, _, source) = drift_and_write_v2(&fx);
+        let name_of = |key: CheckoutKey| {
+            source
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row")
+                .session
+                .name
+                .clone()
+        };
+        let first_name = name_of(main);
+        let failure =
+            format!(" restoring 1/2: could not start {first_name}: injected release failure");
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.fail_release_for_test = Some(first_name.clone());
+        let mut lp = Loop::new(400, 40);
+        let during = until_restored(&mut lp, &mut app);
+        let after = [
+            next_row(&mut lp, &mut app),
+            {
+                app.age_status_notice_for_test();
+                next_row(&mut lp, &mut app)
+            },
+            {
+                app.age_status_notice_for_test();
+                next_row(&mut lp, &mut app)
+            },
+        ];
+        let live = |app: &App, key: CheckoutKey| {
+            app.runtime_checkouts
+                .get(&key)
+                .and_then(|id| app.session(*id))
+                .is_some_and(|session| !session.claude.is_exited())
+        };
+        let first_live = live(&app, main);
+        let second_live = live(&app, linked);
+        kill_all_and_reap(&mut app);
+
+        assert!(during.contains(&failure), "{during:#?}");
+        assert_eq!(after[0], failure);
+        assert_eq!(after[1], moved_one(&state_file));
+        assert!(
+            after[2] != failure && after[2] != moved_one(&state_file),
+            "{}",
+            after[2]
+        );
+        for row in &after {
+            assert!(!row.contains("restoring 2/2"), "{row}");
+        }
+        assert!(!first_live, "the failed release left no running session");
+        assert!(second_live, "the second runs");
+    }
+
+    /// Review L85@2c4a1bd: a restore error `App::restore` writes itself, with
+    /// no gated release after it, reaches `restore_error` and is drawn
+    /// before the announcement instead of being erased by the queue.
+    #[test]
+    fn migration_failure_standalone_recovery_error_is_drawn_before_the_announcement() {
+        let fx = relaunch_fixture("migration-failure-standalone");
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        close_row_session(&mut first, main);
+        first
+            .admit_standalone(&fx.standalone)
+            .unwrap()
+            .expect("standalone runtime");
+        let standalone = first
+            .repository_state
+            .standalone_sessions
+            .first()
+            .expect("one standalone row")
+            .key;
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let (state_file, _, _) = drift_and_write_v2(&fx);
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        app.contradict_restore_for_test = Some((
+            RestoreSite::Standalone,
+            ValidationRow::Standalone(standalone),
+        ));
+        let mut lp = Loop::new(400, 40);
+        lp.step(&mut app);
+        let in_progress = app.restore_in_progress();
+        let gated = gated_count(&app);
+        let error = app.restore_error.clone().unwrap_or_default();
+        let blocked = app.persistence_blocked;
+        let first_row = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let second_row = next_row(&mut lp, &mut app);
+        app.age_status_notice_for_test();
+        let third_row = next_row(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(!blocked, "the migration succeeded");
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert!(!in_progress, "no gated release follows");
+        assert_eq!(gated, 0);
+        assert!(
+            error.starts_with("standalone recovery: ")
+                && error.contains(&format!("standalone session {}", standalone.get())),
+            "{error}"
+        );
+        assert!(
+            first_row.starts_with(" standalone recovery: "),
+            "{first_row}"
+        );
+        assert_eq!(second_row, moved_one(&state_file));
+        assert!(
+            !third_row.starts_with(" standalone recovery") && third_row != moved_one(&state_file),
+            "{third_row}"
+        );
+    }
+
+    /// A migrated file is loaded as current on the next launch: no backup
+    /// write and no migration message.
+    #[test]
+    fn migration_relaunch_after_success_does_nothing_again() {
+        let fx = relaunch_fixture("migration-relaunch");
+        let (_, _, state_file, _) = v2_drifted_main(&fx, true);
+        let backup = persist::backup_path_for(&state_file);
+        let mut migrated = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let first_rows = drive_restore(&mut lp, &mut migrated);
+        kill_all_and_reap(&mut migrated);
+        drop(migrated);
+        let bytes = std::fs::read(&backup).unwrap();
+        let modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
+
+        let mut app = relaunch_app(&fx, fx.root.join("no-such-launch-folder"));
+        let mut lp = Loop::new(400, 40);
+        let rows = drive_restore(&mut lp, &mut app);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            first_rows.contains(&moved_one(&state_file)),
+            "{first_rows:#?}"
+        );
+        assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("backup at")),
+            "{rows:#?}"
+        );
+    }
+
+    /// Review 24 WR-06: when restore's transition demotes a protected,
+    /// switched default checkout and its verified re-check lifts that
+    /// protection, a Phase A write that fails for good reverts the lift with
+    /// the role and branch, so memory holds the row exactly as the file
+    /// does and a later unrelated save cannot persist a combination that
+    /// never existed on disk.
+    #[test]
+    fn default_row_restore_failed_write_reverts_the_lifted_protection() {
+        let fx = relaunch_fixture("default-restore-lift-revert");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        first.ensure_primary(linked).expect("open the linked row");
+        close_row_session(&mut first, main);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        // The reconcile a reopen runs stores the drift as a protection.
+        let common = common_dir_of(&fx.repo);
+        let row = checkout_row_by_key(&first, main).clone();
+        let result = baude_core::git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        baude_core::lifecycle::record_checkout_reconciliation(
+            &mut first.repository_state,
+            main,
+            &result,
+        )
+        .expect("record the reconcile");
+        first.save_durable().expect("save the protection");
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let on_disk = saved_row(&fx.state_root, main);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let in_memory = checkout_row_by_key(&failing, main).clone();
+        let message = last_message(&failing).map(str::to_owned);
+        kill_all_and_reap(&mut failing);
+
+        assert!(
+            matches!(
+                on_disk.lifecycle(),
+                CheckoutLifecycle::Protected(UnavailableCause::BranchChanged { .. })
+            ),
+            "the fixture stores the protection: {:?}",
+            on_disk.lifecycle()
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|message| message.contains("restore save failed")),
+            "{message:?}"
+        );
+        assert_eq!(in_memory.role, on_disk.role);
+        assert_eq!(in_memory.observed_branch, on_disk.observed_branch);
+        assert_eq!(in_memory.lifecycle(), on_disk.lifecycle());
+        assert_eq!(in_memory.health(), on_disk.health());
+        assert_eq!(in_memory.active_intent(), on_disk.active_intent());
+    }
+
+    /// Review 24 iteration 2 IN-01: when the lifted row changed again before
+    /// the failed write's revert, here because a runtime became active on
+    /// it, the revert keeps the whole row as the transition left it instead
+    /// of putting the role and branch back over the newer lifecycle, and
+    /// marks persistence dirty so the next save records it deliberately.
+    /// Memory never holds the protected default's role and branch with the
+    /// protection lifted.
+    #[test]
+    fn default_row_restore_failed_write_keeps_a_row_changed_since_whole() {
+        let fx = relaunch_fixture("default-restore-lift-changed");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let mut first = relaunch_app(&fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        first.ensure_primary(linked).expect("open the linked row");
+        close_row_session(&mut first, main);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        let common = common_dir_of(&fx.repo);
+        let row = checkout_row_by_key(&first, main).clone();
+        let result = baude_core::git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        baude_core::lifecycle::record_checkout_reconciliation(
+            &mut first.repository_state,
+            main,
+            &result,
+        )
+        .expect("record the reconcile");
+        first.save_durable().expect("save the protection");
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let on_disk = saved_row(&fx.state_root, main);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            baude_core::lifecycle::mark_checkout_active(state, main)
+                .expect("the lifted row can become active");
+        }));
+        failing.restore();
+        let in_memory = checkout_row_by_key(&failing, main).clone();
+        let dirty = failing.persistence_dirty;
+        kill_all_and_reap(&mut failing);
+
+        assert_eq!(on_disk.role, CheckoutRole::PrimaryDefault, "{on_disk:?}");
+        assert!(on_disk.lifecycle().is_protected(), "{on_disk:?}");
+        assert_eq!(in_memory.lifecycle(), &CheckoutLifecycle::Active);
+        assert_eq!(
+            in_memory.role,
+            CheckoutRole::Main,
+            "the transition's role is kept with the newer lifecycle"
+        );
+        assert_eq!(
+            in_memory.observed_branch.as_deref(),
+            Some("refs/heads/topic")
+        );
+        assert!(dirty, "the next save records the kept row");
+    }
+
+    /// A relaunch fixture for one default transition that moves the role
+    /// between two rows: the first App ran the main checkout, then the main
+    /// checkout left `main` for `topic` and the linked worktree switched onto
+    /// `main`, so restore's transition demotes the main row and promotes the
+    /// linked one. With `protect_linked` the linked row's drift is stored as
+    /// a protection first, so the transition's verified re-check also lifts
+    /// it. Returns the main and linked rows' keys.
+    fn relaunch_with_a_default_swap(
+        fx: &RelaunchFixture,
+        protect_linked: bool,
+    ) -> (CheckoutKey, CheckoutKey) {
+        let mut first = relaunch_app(fx, fx.root.join("outside-first"));
+        first.admit_repository(&fx.repo).expect("admission");
+        let main = row_at_path(&first, &fx.repo).expect("main row").key;
+        let linked = row_at_path(&first, &fx.linked).expect("linked row").key;
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+        git(&fx.linked, &["switch", "-q", "main"]);
+        if protect_linked {
+            let common = common_dir_of(&fx.repo);
+            let row = checkout_row_by_key(&first, linked).clone();
+            let result = baude_core::git::reconcile_checkout(
+                &common,
+                &row.observed_path.to_path_buf(),
+                row.observed_branch.as_deref(),
+            )
+            .map(|_| ());
+            baude_core::lifecycle::record_checkout_reconciliation(
+                &mut first.repository_state,
+                linked,
+                &result,
+            )
+            .expect("record the reconcile");
+            first.save_durable().expect("save the protection");
+        }
+        kill_all_and_reap(&mut first);
+        drop(first);
+        (main, linked)
+    }
+
+    /// Review 24 iteration 3 WR-01: one transition demoted the main row and
+    /// promoted the linked one, and the promoted row changed since in a
+    /// field that transition touched, here the protection its re-check
+    /// lifted. The failed write keeps the whole transition: the demoted row
+    /// is not reverted alone, so memory never holds two `PrimaryDefault`
+    /// rows and the save the kept transition schedules is one validation
+    /// takes.
+    #[test]
+    fn default_row_restore_failed_write_keeps_a_swap_whole_when_the_promoted_row_changed() {
+        let fx = relaunch_fixture("default-restore-swap-kept");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked) = relaunch_with_a_default_swap(&fx, true);
+        let linked_on_disk = saved_row(&fx.state_root, linked);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            baude_core::lifecycle::mark_checkout_active(state, linked)
+                .expect("the lifted promoted row can become active");
+        }));
+        failing.restore();
+        let main_row = checkout_row_by_key(&failing, main).clone();
+        let linked_row = checkout_row_by_key(&failing, linked).clone();
+        let valid = failing.repository_state.validate_for_save();
+        let dirty = failing.persistence_dirty;
+        kill_all_and_reap(&mut failing);
+
+        assert!(
+            linked_on_disk.lifecycle().is_protected(),
+            "the fixture stores the linked row's protection: {linked_on_disk:?}"
+        );
+        assert_eq!(valid, Ok(()), "memory is a state the save takes");
+        assert_eq!(main_row.role, CheckoutRole::Main, "{main_row:?}");
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/topic")
+        );
+        assert_eq!(
+            linked_row.role,
+            CheckoutRole::PrimaryDefault,
+            "{linked_row:?}"
+        );
+        assert_eq!(
+            linked_row.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(linked_row.lifecycle(), &CheckoutLifecycle::Active);
+        assert!(dirty, "the next save records the kept transition");
+    }
+
+    /// Review 24 iteration 3 WR-01: a change since the re-check to a field
+    /// the transition did not touch does not hold the revert back. The
+    /// promoted row's lifecycle was not part of the transition, so the whole
+    /// swap is reverted, role and branch on both rows, and the newer
+    /// lifecycle is kept, not put back.
+    #[test]
+    fn default_row_restore_failed_write_reverts_a_swap_past_an_untouched_change() {
+        let fx = relaunch_fixture("default-restore-swap-reverted");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked) = relaunch_with_a_default_swap(&fx, false);
+        let main_on_disk = saved_row(&fx.state_root, main);
+        let linked_on_disk = saved_row(&fx.state_root, linked);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.before_restore_revert_hook_for_test = Some(Box::new(move |state| {
+            let promoted = state
+                .checkouts
+                .iter()
+                .find(|row| row.key == linked)
+                .expect("the promoted row");
+            assert_eq!(promoted.role, CheckoutRole::PrimaryDefault, "{promoted:?}");
+            assert!(!promoted.lifecycle().is_protected(), "{promoted:?}");
+            baude_core::lifecycle::mark_checkout_active(state, linked)
+                .expect("the promoted row can become active");
+        }));
+        failing.restore();
+        let main_row = checkout_row_by_key(&failing, main).clone();
+        let linked_row = checkout_row_by_key(&failing, linked).clone();
+        let valid = failing.repository_state.validate_for_save();
+        kill_all_and_reap(&mut failing);
+
+        assert_eq!(valid, Ok(()), "memory is a state the save takes");
+        assert_eq!(main_row.role, main_on_disk.role);
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(main_row.observed_branch, main_on_disk.observed_branch);
+        assert_eq!(linked_row.role, linked_on_disk.role);
+        assert_eq!(linked_row.role, CheckoutRole::ManagedBranch);
+        assert_eq!(linked_row.observed_branch, linked_on_disk.observed_branch);
+        assert_eq!(
+            linked_row.lifecycle(),
+            &CheckoutLifecycle::Active,
+            "the change the transition did not make is kept"
+        );
+    }
+
+    /// Review 24-04 cycle 2 HIGH: restore's transitions are published only
+    /// after Phase A's one write.
+    #[test]
+    fn default_row_restore_publishes_only_after_the_restore_write() {
+        let fx = relaunch_fixture("default-restore-publish");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, _, repository) = relaunch_with_active_rows(&fx, false);
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let failed_default = failing.default_row(repository).cloned();
+        let failed_message = last_message(&failing).map(str::to_owned);
+        let failed_role = checkout_row_by_key(&failing, main).role;
+        kill_all_and_reap(&mut failing);
+        drop(failing);
+
+        let mut restored = relaunch_app(&fx, fx.root.join("outside"));
+        restored.restore();
+        let default = restored.default_row(repository).cloned();
+        let saved = saved_row(&fx.state_root, main);
+        kill_all_and_reap(&mut restored);
+
+        assert_eq!(
+            failed_default, None,
+            "nothing is published before the write"
+        );
+        assert!(
+            !is_default_notice(failed_message.as_deref()),
+            "no default message: {failed_message:?}"
+        );
+        assert_eq!(
+            failed_role,
+            CheckoutRole::PrimaryDefault,
+            "the staged role is reverted with the failed write"
+        );
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/topic"));
+    }
+
+    /// Review 24-04 cycle 3 HIGH: with two active rows in one repository the
+    /// second reopen computes over the first one's staged change, so
+    /// nothing is published when the one write fails, and the App's state
+    /// matches the file.
+    ///
+    /// Review 24 iteration 2 WR-04: the match is checked on the rows
+    /// themselves and on a default really decided over each, from the same
+    /// facts Git gives now. With no entry published, describing an
+    /// undecided default is `None` on both sides and would prove nothing.
+    #[test]
+    fn default_row_restore_two_active_rows_publish_nothing_until_the_write() {
+        let fx = relaunch_fixture("default-restore-two-rows");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked, repository) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut failing = relaunch_app(&fx, fx.root.join("outside"));
+        failing.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        failing.restore();
+        let default = failing.default_row(repository).cloned();
+        let message = last_message(&failing).map(str::to_owned);
+        let memory = failing.repository_state.clone();
+        let (main_worktree, common_dir) = failing
+            .repository_paths(repository)
+            .expect("the repository is known");
+        kill_all_and_reap(&mut failing);
+        let saved = saved_state_at(&fx.state_root);
+        let facts = baude_core::default_row::gather_default_facts(&main_worktree, &common_dir)
+            .expect("the facts gather");
+        let decided = |state: &RepositoryState| {
+            let plan = baude_core::default_row::plan_default_transition(state, repository, &facts);
+            let described = plan.default_row.as_ref().and_then(|row| {
+                baude_core::default_row::describe_default(state, repository, Some(row))
+            });
+            (plan, described)
+        };
+        let (memory_plan, memory_default) = decided(&memory);
+        let (disk_plan, disk_default) = decided(&saved);
+
+        assert_eq!(default, None, "nothing is published");
+        assert!(
+            !is_default_notice(message.as_deref()),
+            "no default message: {message:?}"
+        );
+        let main_on_disk = saved
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == main)
+            .expect("main row on disk");
+        assert_eq!(main_on_disk.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(
+            main_on_disk.observed_branch.as_deref(),
+            Some("refs/heads/main")
+        );
+        for key in [main, linked] {
+            let in_memory = memory
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row is in memory");
+            let on_disk = saved
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.key == key)
+                .expect("the row is on disk");
+            assert_eq!(in_memory.role, on_disk.role, "{key:?}");
+            assert_eq!(
+                in_memory.observed_branch, on_disk.observed_branch,
+                "{key:?}"
+            );
+            assert_eq!(in_memory.lifecycle(), on_disk.lifecycle(), "{key:?}");
+            assert_eq!(in_memory.health(), on_disk.health(), "{key:?}");
+            assert_eq!(
+                in_memory.active_intent(),
+                on_disk.active_intent(),
+                "{key:?}"
+            );
+        }
+        // A real decision: the switch to topic leaves the default not
+        // created, so the description is not the `None` of no entry.
+        assert_eq!(
+            disk_plan.default_row,
+            Some(not_created("main")),
+            "{disk_plan:?}"
+        );
+        assert!(disk_default.is_some(), "{disk_plan:?}");
+        assert_eq!(
+            memory_plan, disk_plan,
+            "memory decides the same transition as the file"
+        );
+        assert_eq!(
+            memory_default, disk_default,
+            "memory describes the default the file would"
+        );
+    }
+
+    /// Review 24-04 cycle 3 HIGH: a restore write refused for one row is
+    /// retried after that row is isolated, and the memo is published only
+    /// after the retry writes.
+    #[test]
+    fn default_row_restore_isolated_retry_publishes_after_the_retry_write() {
+        let fx = relaunch_fixture("default-restore-isolated");
+        std::fs::create_dir_all(fx.root.join("outside-first")).unwrap();
+        std::fs::create_dir_all(fx.root.join("outside")).unwrap();
+        let (main, linked, repository) = relaunch_with_active_rows(&fx, true);
+        let linked = linked.expect("linked row");
+        // Not `feature`: the fixture has `feature/linked`.
+        git(&fx.repo, &["switch", "-q", "-c", "topic"]);
+
+        let mut restored = relaunch_app(&fx, fx.root.join("outside"));
+        restored.atomic_failure_for_test = Some(persist::AtomicFailure::RefusedRow(
+            ValidationRow::Checkout(linked),
+        ));
+        restored.restore();
+        let attempts = restored.save_attempts_for_test.get();
+        let default = restored.default_row(repository).cloned();
+        let saved = saved_row(&fx.state_root, main);
+        kill_all_and_reap(&mut restored);
+
+        assert_eq!(attempts, 2, "one refused write, then the isolated retry");
+        assert_eq!(default, Some(not_created("main")));
+        assert_eq!(saved.role, CheckoutRole::Main);
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/topic"));
+    }
+
+    /// Review 24-03 cycle 2 HIGH, orchestrator ruling: after `r` records the
+    /// remote's answer, the TUI resolves the default offline over the refs as
+    /// recorded, which is what the daemon's next pass resolves, and the
+    /// message names both when they differ.
+    #[test]
+    fn default_row_refresh_converges_with_the_offline_resolution() {
+        let fixture = admission_repo_cloned("default-refresh-converges");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let origin = root.join("origin.git");
+        let (mut app, _state_root, key) = refresh_app(&fixture);
+
+        let fork = root.join("fork.git");
+        std::fs::create_dir_all(&fork).unwrap();
+        git(&fork, &["init", "--bare", "-q", "-b", "develop"]);
+        let fork_url = fork.to_str().unwrap();
+        git(&clone, &["push", "-q", fork_url, "HEAD:refs/heads/develop"]);
+        git(&clone, &["push", "-q", fork_url, "HEAD:refs/heads/release"]);
+        git(&clone, &["remote", "add", "fork", fork_url]);
+        git(&clone, &["fetch", "-q", "fork"]);
+        git(&clone, &["remote", "set-head", "fork", "develop"]);
+        git(&clone, &["branch", "-q", "release"]);
+        git(
+            &clone,
+            &[
+                "branch",
+                "-q",
+                "--set-upstream-to",
+                "fork/release",
+                "release",
+            ],
+        );
+        git(
+            &clone,
+            &["push", "-q", "origin", "release:refs/heads/release"],
+        );
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(key).cloned();
+        let snapshot = baude_core::git::discover_repository(&clone).unwrap();
+        let independent = baude_core::default_row::gather_default_facts(
+            &snapshot.main_worktree,
+            &snapshot.common_dir,
+        )
+        .expect("gather after the refresh")
+        .default
+        .expect("resolves after the refresh");
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            default_row_branch(default.as_ref()).as_deref(),
+            Some(independent.local_branch.as_str()),
+            "the TUI's default row follows the offline resolution; message: {message:?}"
+        );
+        let message = message.expect("a refresh message");
+        assert!(
+            message.contains("release"),
+            "the refresh summary: {message}"
+        );
+        if independent.local_branch != "release" {
+            assert!(
+                message.contains(&format!(
+                    "the default row follows {} from {}",
+                    independent.local_branch, independent.remote
+                )),
+                "the message names the branch the default row follows: {message}"
+            );
+        }
+    }
+
+    /// CONTEXT FU-1, review 24-08 LOW: with the default removed, a
+    /// launch-directory admission of a sibling worktree still opens that
+    /// worktree's row, shows the removed message, creates nothing and lifts
+    /// no suppression.
+    #[test]
+    fn default_row_admission_with_a_removed_default_opens_the_admitted_path() {
+        let fixture = admission_repo_cloned("default-admit-removed");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let kept = root.join("wt-kept");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/kept",
+                kept.to_str().unwrap(),
+            ],
+        );
+        git(&clone, &["switch", "-q", "-c", "other"]);
+        let removed = root.join("old-default");
+        std::fs::create_dir_all(&removed).unwrap();
+        let common_dir = common_dir_of(&clone);
+        baude_core::suppression::suppress_primary(
+            &baude_core::persist::config_dir(),
+            &removed,
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let mut app = App::new(kept.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root);
+        app.restore();
+        let after = baude_core::testing::worktree_porcelain(&clone);
+        let row = row_at_path(&app, &kept).expect("the sibling's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let message = last_message(&app).map(str::to_owned);
+        let still_removed = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            runtime.is_some(),
+            "the admitted path's row is opened; message: {message:?}"
+        );
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("was removed; open that folder to bring it back")),
+            "message: {message:?}"
+        );
+        assert_eq!(after, porcelain, "no worktree is created");
+        assert!(still_removed.is_some(), "no suppression is lifted");
+
+        // Criterion 1, P5, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        assert_removed_default_saved(&root.join("state"), &clone, &kept);
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
+    /// The saved state after a launch-directory admission of `kept` with the
+    /// default removed: the sibling's row on `feature/kept`, and no
+    /// `primary_default` row of the repository.
+    fn assert_removed_default_saved(state_root: &Path, main: &Path, kept: &Path) {
+        let saved = saved_state_at(state_root);
+        assert_eq!(
+            saved_role_at(&saved, kept).map(|(_, branch)| branch),
+            Some(Some("refs/heads/feature/kept".to_owned())),
+            "the state file holds the admitted sibling on feature/kept"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(main)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+    }
+
+    /// Criterion 1, P5, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: with the default removed, a
+    /// launch-directory admission of a sibling worktree opens that row, names
+    /// the removal, lifts no suppression, saves no default row, and leaves
+    /// Git unchanged.
+    #[test]
+    fn e2e_removed_default_stays_removed_on_an_init_repository() {
+        let fixture = admission_repo("e2e-removed-init");
+        let repo = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let kept = root.join("wt-kept");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/kept",
+                kept.to_str().unwrap(),
+            ],
+        );
+        git(&repo, &["switch", "-q", "-c", "other"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let removed = root.join("old-default");
+        std::fs::create_dir_all(&removed).unwrap();
+        let common_dir = common_dir_of(&repo);
+        baude_core::suppression::suppress_primary(
+            &baude_core::persist::config_dir(),
+            &removed,
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        let state_root = root.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let mut app = App::new(kept.clone());
+        app.remote = None;
+        app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+        app.persistence_root_for_test = Some(state_root.clone());
+        app.restore();
+        let row = row_at_path(&app, &kept).expect("the sibling's row");
+        let runtime = app.runtime_checkouts.get(&row.key).copied();
+        let repository = repository_key_of(&app, &common_dir);
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        let message = last_message(&app).map(str::to_owned);
+        let still_removed = removed_primary_fact(&common_dir);
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("was removed; open that folder to bring it back")),
+            "message: {message:?}"
+        );
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "the default stays removed; message: {message:?}"
+        );
+        assert!(
+            runtime.is_some(),
+            "the admitted path's row is opened; message: {message:?}"
+        );
+        assert!(still_removed.is_some(), "no suppression is lifted");
+        assert_removed_default_saved(&state_root, &repo, &kept);
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "no worktree is created"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "the restore moved no ref"
+        );
+    }
+
+    /// CONTEXT FU-1: launch-directory admission with the main checkout off
+    /// the default branch creates no worktree, on the first start and on the
+    /// next.
+    #[test]
+    fn default_row_launch_directory_admission_creates_no_worktree() {
+        let fixture = admission_repo_cloned("default-launch-no-worktree");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let state_root = fixture.root().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let launch = |state_root: &Path| {
+            let mut app = App::new(clone.clone());
+            app.remote = None;
+            app.config.claude_cmd = Some("sh -c 'sleep 30'".into());
+            app.persistence_root_for_test = Some(state_root.to_path_buf());
+            app
+        };
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let mut first = launch(&state_root);
+        first.restore();
+        let after_first = baude_core::testing::worktree_porcelain(&clone);
+        let first_rows = first.repository_state.checkouts.len();
+        kill_all_and_reap(&mut first);
+        drop(first);
+        let mut second = launch(&state_root);
+        second.restore();
+        let after_second = baude_core::testing::worktree_porcelain(&clone);
+        let second_rows = second.repository_state.checkouts.len();
+        kill_all_and_reap(&mut second);
+
+        assert_eq!(
+            after_first, porcelain,
+            "the first start created no worktree"
+        );
+        assert_eq!(after_second, porcelain, "the second start created none");
+        assert_eq!(first_rows, 1, "only the main checkout's row");
+        assert_eq!(second_rows, 1);
+    }
+
+    /// PIN-02 reuse: the user's own worktree on the default branch becomes
+    /// the default row at admission, and the admitted main path's row opens.
+    #[test]
+    fn default_row_admission_reuses_a_worktree_on_default() {
+        let fixture = admission_repo_cloned("default-admit-reuse");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let runtime = app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let reused = row_at_path(&app, &wt_main).expect("the reused row");
+        let main_row = row_at_path(&app, &clone).expect("the main row");
+        let main_runtime = app.runtime_checkouts.get(&main_row.key).copied();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(reused.role, CheckoutRole::PrimaryDefault);
+        assert!(!reused.managed_by_baude, "the user's own worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(reused.key))
+        );
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert!(runtime.is_some());
+        assert_eq!(main_runtime, runtime, "the admitted main path's row opens");
+
+        // Criterion 1, P2b, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        let saved = saved_row(&state_root, reused.key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "saved wt-main");
+        assert!(!saved.managed_by_baude, "saved as the user's own worktree");
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+        let saved_main = saved_row(&state_root, main_row.key);
+        assert_eq!(saved_main.role, CheckoutRole::Main, "the saved main row");
+        assert_eq!(
+            saved_main.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&clone),
+            porcelain,
+            "admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&clone),
+            heads,
+            "admission moved no ref"
+        );
+    }
+
+    /// Criterion 1, P2b, on the `git init` shape: the user's own worktree on
+    /// the default branch becomes the default row at admission, in memory
+    /// and in the state file, and admission creates no worktree and moves no
+    /// ref.
+    #[test]
+    fn e2e_admission_reuses_a_worktree_on_default_on_an_init_repository() {
+        let fixture = admission_repo("e2e-reuse-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &repo,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.admit_repository(&repo).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&repo)).expect("repository");
+        // Looked up only when the folder exists, so a missing worktree fails
+        // on the assertion below rather than inside the lookup.
+        let reused = wt_main
+            .exists()
+            .then(|| row_at_path(&app, &wt_main))
+            .flatten();
+        let main_row = row_at_path(&app, &repo);
+        let default = app.default_row(repository).cloned();
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let reused =
+            reused.unwrap_or_else(|| panic!("the wt-main row exists; message: {message:?}"));
+        assert_eq!(
+            reused.role,
+            CheckoutRole::PrimaryDefault,
+            "wt-main is the default row"
+        );
+        assert!(!reused.managed_by_baude, "the user's own worktree");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(reused.key))
+        );
+        let saved = saved_row(&state_root, reused.key);
+        assert_eq!(
+            saved.role,
+            CheckoutRole::PrimaryDefault,
+            "the saved wt-main row is the default"
+        );
+        assert!(!saved.managed_by_baude, "saved as the user's own worktree");
+        assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+        let main_row = main_row.expect("the main row");
+        assert_eq!(main_row.role, CheckoutRole::Main);
+        assert_eq!(
+            main_row.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        let saved_main = saved_row(&state_root, main_row.key);
+        assert_eq!(saved_main.role, CheckoutRole::Main, "the saved main row");
+        assert_eq!(
+            saved_main.observed_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&repo),
+            porcelain,
+            "admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&repo),
+            heads,
+            "admission moved no ref"
+        );
+    }
+
+    /// CONTEXT Creation: repairing a failed add with `r` while the main
+    /// checkout is off the default branch saves the rows Inactive, starts
+    /// no session and creates no worktree; the default is not created.
+    #[test]
+    fn default_row_refresh_repair_creates_no_worktree() {
+        let fixture = admission_repo("default-refresh-repair");
+        let repo = fixture.path().to_path_buf();
+        let (mut app, state_root, key) = failed_add(&fixture);
+        repair_remote(&fixture, &repo);
+        let sessions = app.sessions.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        press_on_repository(&mut app, key, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        let after = baude_core::testing::worktree_porcelain(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(key).cloned();
+        let sessions_after = app.sessions.len();
+        let saved = saved_state_at(&state_root);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            after, porcelain,
+            "no worktree is created; message: {message:?}"
+        );
+        assert_eq!(sessions_after, sessions, "no session starts");
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        let rows: Vec<_> = saved
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout.repository_key == key)
+            .collect();
+        assert!(!rows.is_empty(), "the repair saves the rows");
+        assert!(
+            rows.iter()
+                .all(|row| row.lifecycle() == &CheckoutLifecycle::Inactive),
+            "every row is saved Inactive: {rows:?}"
+        );
+    }
+
+    /// Reopen runs the shared transition before it reconciles, so a closed
+    /// default row whose main checkout was switched reopens as the main row.
+    #[test]
+    fn default_row_reopen_runs_the_transition() {
+        let fixture = admission_repo_cloned("default-reopen-transition");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, _key) = refresh_app(&fixture);
+        let primary = primary_key_of(&app, &common_dir_of(&clone)).expect("primary");
+        close_primary(&mut app, primary);
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        press_on_checkout(&mut app, primary, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned);
+        let row = checkout_row_by_key(&app, primary).clone();
+        let runtime = app.runtime_checkouts.get(&primary).copied();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(row.health(), &CheckoutHealth::Available);
+        assert!(
+            !matches!(row.lifecycle(), CheckoutLifecycle::Protected(_)),
+            "not protected: {:?}",
+            row.lifecycle()
+        );
+        assert!(runtime.is_some(), "the row reopened; message: {message:?}");
+    }
+
+    /// CONTEXT Detached-main: a main checkout detached at first admission is
+    /// admitted as its Main row with no branch and opened; the default is
+    /// not created.
+    #[test]
+    fn default_row_admission_of_a_detached_main_opens_its_main_row() {
+        let fixture = admission_repo_cloned("default-admit-detached");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "--detach"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let result = app.admit_repository(&clone);
+        let message = last_message(&app).map(str::to_owned);
+        let repository = repository_key_of(&app, &common_dir_of(&clone));
+        let row = row_at_path(&app, &clone);
+        let runtime = row
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        kill_all_and_reap(&mut app);
+
+        let runtime_result = result.unwrap_or_else(|error| panic!("admission: {error}"));
+        let row = row.unwrap_or_else(|| panic!("a Main row; message: {message:?}"));
+        assert_eq!(row.role, CheckoutRole::Main);
+        assert_eq!(row.observed_branch, None);
+        assert_eq!(row.session.branch, None);
+        assert!(runtime.is_some(), "the main row is opened");
+        assert_eq!(runtime, runtime_result);
+        assert_eq!(default, Some(not_created("main")));
+
+        // Criterion 1, P6, on the clone shape: the state file read back from
+        // disk and Git, as the matrix cell claims.
+        assert_detached_main_saved_and_git_unchanged(&state_root, &clone, &porcelain, &heads);
+    }
+
+    /// After admitting a detached main checkout at `main`: the state file
+    /// holds it as `Main` with no observed branch and no `primary_default`
+    /// row of the repository, HEAD is still detached, and the admission left
+    /// `porcelain` and `heads` as they were.
+    fn assert_detached_main_saved_and_git_unchanged(
+        state_root: &Path,
+        main: &Path,
+        porcelain: &str,
+        heads: &str,
+    ) {
+        let saved = saved_state_at(state_root);
+        assert_eq!(
+            saved_role_at(&saved, main),
+            Some((CheckoutRole::Main, None)),
+            "the state file holds the main checkout as Main with no branch"
+        );
+        assert_eq!(
+            saved_primary_branches(&saved, &common_dir_of(main)),
+            Vec::<Option<String>>::new(),
+            "the state file holds no default row of the repository"
+        );
+        let symbolic = Command::new("git")
+            .arg("-C")
+            .arg(main)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(!symbolic.success(), "HEAD is detached");
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(main),
+            porcelain,
+            "the admission created no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(main),
+            heads,
+            "the admission moved no ref"
+        );
+    }
+
+    /// Criterion 1, P6, on the `git init` shape, which has no
+    /// `refs/remotes/origin/HEAD`: a main checkout detached at first
+    /// admission is admitted as its `Main` row with no branch and opened, the
+    /// default is not created, and the state file and Git agree.
+    #[test]
+    fn e2e_detached_main_on_an_init_repository() {
+        let fixture = admission_repo("e2e-detached-init");
+        let repo = fixture.path().to_path_buf();
+        git(&repo, &["switch", "-q", "--detach"]);
+        assert_eq!(recorded_origin_head(&repo), None, "no origin/HEAD");
+        let porcelain = baude_core::testing::worktree_porcelain(&repo);
+        let heads = baude_core::testing::branch_heads(&repo);
+        let (mut app, state_root) = online_add_app(&fixture);
+        let result = app.admit_repository(&repo);
+        let message = last_message(&app).map(str::to_owned);
+        let repository = repository_key_of(&app, &common_dir_of(&repo));
+        let row = row_at_path(&app, &repo);
+        let runtime = row
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        let default = repository.and_then(|key| app.default_row(key).cloned());
+        kill_all_and_reap(&mut app);
+
+        let runtime_result = result.unwrap_or_else(|error| panic!("admission: {error}"));
+        let row = row.unwrap_or_else(|| panic!("a Main row; message: {message:?}"));
+        assert_eq!(row.role, CheckoutRole::Main, "message: {message:?}");
+        assert_eq!(row.observed_branch, None, "the detached row has no branch");
+        assert_eq!(row.session.branch, None);
+        assert!(runtime.is_some(), "the main row is opened");
+        assert_eq!(runtime, runtime_result);
+        assert_eq!(default, Some(not_created("main")), "message: {message:?}");
+        assert_detached_main_saved_and_git_unchanged(&state_root, &repo, &porcelain, &heads);
+    }
+
+    // ---- plan 24-04 Task 3: notices, removal, retries and protections ----
+
+    /// A clone whose main checkout is on `feature`, admitted with its main
+    /// row opened, and its baude-made default worktree on main opened the
+    /// way plan 24-05's Enter opens it, then noticed by one tick.
+    struct BaudeMadeDefault {
+        fixture: AdmissionRepo,
+        app: App,
+        state_root: PathBuf,
+        repository: baude_core::repository::RepositoryKey,
+        key: CheckoutKey,
+        path: PathBuf,
+    }
+
+    fn baude_made_default(name: &str) -> BaudeMadeDefault {
+        let fixture = admission_repo_cloned(name);
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone)
+            .expect("admission")
+            .expect("the main row opens");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        app.last_default_check_ms = 0;
+        app.tick();
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key))
+        );
+        let row = checkout_row_by_key(&app, key);
+        assert!(row.managed_by_baude, "baude made the default worktree");
+        let path = row.observed_path.to_path_buf();
+        BaudeMadeDefault {
+            fixture,
+            app,
+            state_root,
+            repository,
+            key,
+            path,
+        }
+    }
+
+    fn tick_now(app: &mut App) {
+        app.last_default_check_ms = 0;
+        app.tick();
+    }
+
+    /// `D` on `key`, then Enter on the confirmation; the outcome is read
+    /// from the modal and the message.
+    fn press_d(app: &mut App, key: CheckoutKey) {
+        app.selected_id = Some(SelId::Checkout(key));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        flush_sidebar_gate(app);
+        assert!(
+            matches!(app.modal, Modal::ConfirmRemove { .. }),
+            "D opens the confirmation; message: {:?}",
+            last_message(app)
+        );
+    }
+
+    fn confirm(app: &mut App) {
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// PIN-03 end to end: a baude-made default worktree switched away shows
+    /// the shared notice on a tick, becomes an available managed branch row,
+    /// and D removes its directory and keeps its branch; the default row is
+    /// re-established as not created.
+    #[test]
+    fn default_row_baude_made_default_switched_away_notifies_and_d_removes_it() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-pin03");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let message = last_message(&app).map(str::to_owned);
+        let expected = baude_core::default_row::DefaultNotice {
+            repository,
+            checkout: key,
+            branch: Some("other".into()),
+            default_branch: "main".into(),
+            resulting: baude_core::default_row::DefaultState::NotCreated,
+            resulting_detail: None,
+        }
+        .message("clone");
+
+        press_d(&mut app, key);
+        confirm(&mut app);
+        let gone = !path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/other").is_some();
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::ManagedBranch);
+        assert!(row.managed_by_baude);
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(row.health(), &CheckoutHealth::Available);
+        assert_eq!(message.as_deref(), Some(expected.as_str()));
+        assert!(gone, "D removed the worktree's directory");
+        assert!(branch_kept, "the branch is kept");
+        assert_eq!(removed, None, "no removed-default fact is written");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// CONTEXT Notices: a main-checkout switch shows no message.
+    #[test]
+    fn default_row_main_switch_shows_no_message() {
+        let fixture = admission_repo_cloned("default-main-quiet");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        app.message = None;
+        tick_now(&mut app);
+        let role = row_at_path(&app, &clone).map(|row| row.role);
+        let message = app.message.clone();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            role,
+            Some(CheckoutRole::Main),
+            "the tick applied the switch"
+        );
+        assert_eq!(message, None, "no message for a main-checkout switch");
+    }
+
+    /// PIN-05 concurrency: a busy repository is skipped with nothing applied
+    /// and its cache entry kept, and the next tick applies.
+    #[test]
+    fn default_row_busy_repository_is_retried_next_tick() {
+        let fixture = admission_repo_cloned("default-busy");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        let before = app.default_row(repository).cloned();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        let guard = app
+            .repository_reservations
+            .reserve(repository)
+            .expect("the test holds the repository");
+        tick_now(&mut app);
+        let busy_role = checkout_row_by_key(&app, key).role;
+        let busy_default = app.default_row(repository).cloned();
+        drop(guard);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, key).role;
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(busy_role, CheckoutRole::PrimaryDefault, "nothing applied");
+        assert_eq!(busy_default, before, "the cache entry is kept");
+        assert_eq!(role, CheckoutRole::Main, "the next tick applies");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// CONTEXT Notices: the user's own worktree as the default row, switched
+    /// away, becomes an ordinary branch row with no message, and D keeps its
+    /// directory.
+    #[test]
+    fn default_row_user_worktree_switched_away_gives_no_message() {
+        let fixture = admission_repo_cloned("default-user-switch");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&app, &wt_main)
+            .expect("the user's worktree row")
+            .key;
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        git(&wt_main, &["switch", "-q", "-c", "other"]);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let message = app.message.clone();
+        press_d(&mut app, key);
+        let (_, report) = confirm_remove_modal(&app);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::ManagedBranch);
+        assert!(!row.managed_by_baude, "still the user's worktree");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(message, None, "no message for the user's own worktree");
+        assert!(
+            report.paths_kept.contains(&wt_main.canonicalize().unwrap()),
+            "D keeps the user's directory: {:?}",
+            report.paths_kept
+        );
+    }
+
+    // ---- Phase 26 plan 03: criterion 1 end to end on both fixture shapes ----
+
+    /// The worktrees `git worktree list --porcelain` printed, each as its
+    /// path and the branch it is on, `None` when detached.
+    fn porcelain_worktrees(porcelain: &str) -> Vec<(String, Option<String>)> {
+        porcelain
+            .split("\n\n")
+            .filter_map(|block| {
+                let path = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("worktree "))?
+                    .to_owned();
+                let branch = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("branch "))
+                    .map(str::to_owned);
+                Some((path, branch))
+            })
+            .collect()
+    }
+
+    /// Whether the state file under `state_root` holds any `primary_default`
+    /// row of `repository`.
+    fn saved_has_primary(
+        state_root: &Path,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> bool {
+        saved_state_at(state_root).checkouts.iter().any(|checkout| {
+            checkout.repository_key == repository && checkout.role == CheckoutRole::PrimaryDefault
+        })
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk P1, P2, back, P2c and P3 on
+    /// `fixture`, each transition a real Git command followed by one forced
+    /// default check, and each step asserted in the App, in the state file
+    /// read back from disk, and in Git's worktree inventory and refs.
+    fn pinning_walk(fixture: AdmissionRepo) {
+        let main_path = fixture.path().to_path_buf();
+        let display = main_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let not_created_main = Some(not_created("main"));
+
+        // P1: the main checkout on the default is the default row.
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.admit_repository(&main_path)
+            .expect("P1: admission")
+            .expect("P1: the default row opens");
+        let common_dir = common_dir_of(&main_path);
+        let repository = repository_key_of(&app, &common_dir).expect("P1: repository row");
+        let key = primary_key_of(&app, &common_dir).expect("P1: the main checkout is the default");
+        let row = checkout_row_by_key(&app, key).clone();
+        assert_eq!(
+            row.observed_path,
+            PersistedPath::from_path(&main_path.canonicalize().unwrap()),
+            "P1: the default row is the main checkout"
+        );
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P1"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "P1: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P1: saved branch"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key)),
+            "P1: the default is the main checkout"
+        );
+        let after = baude_core::testing::worktree_porcelain(&main_path);
+        assert_eq!(
+            porcelain_worktrees(&after).len(),
+            1,
+            "P1: one worktree:\n{after}"
+        );
+        assert_eq!(after, porcelain, "P1: admission created no worktree");
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P1: admission moved no ref"
+        );
+
+        // P2: the main checkout switches away; the same row is Main.
+        git(&main_path, &["switch", "-q", "-c", "feature"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        assert_eq!(row.role, CheckoutRole::Main, "P2: the same row is Main");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/feature"),
+            "P2: on feature"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::Main, "P2: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/feature"),
+            "P2: saved branch"
+        );
+        assert!(
+            !saved_has_primary(&state_root, repository),
+            "P2: the saved file has no primary_default row"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P2: the default is not created"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "P2: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P2: the tick moved no ref"
+        );
+        assert!(
+            !is_default_notice(last_message(&app)),
+            "P2: a main-checkout switch shows no notice: {:?}",
+            last_message(&app)
+        );
+
+        // Back: the main checkout returns to main; the same row is the default.
+        git(&main_path, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        tick_now(&mut app);
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault,
+            "Back: the same row is the default again"
+        );
+        let saved = saved_row(&state_root, key);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "Back: saved role");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "Back: saved branch"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            Some(&baude_core::default_row::DefaultRow::Checkout(key)),
+            "Back: the default is the main checkout"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "Back: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "Back: the tick moved no ref"
+        );
+
+        // P2c: off the default again, Enter on the pending default creates it.
+        git(&main_path, &["switch", "-q", "feature"]);
+        tick_now(&mut app);
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P2c: the default is not created before Enter"
+        );
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        let outcome = enter_on_default_slot(&mut app, &main_path, repository, None);
+        let made = outcome
+            .default_key
+            .unwrap_or_else(|| panic!("P2c: Enter creates the default: {}", outcome.message));
+        assert_ne!(made, key, "P2c: a new row, not the main checkout");
+        let saved = saved_row(&state_root, made);
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault, "P2c: saved role");
+        assert!(saved.managed_by_baude, "P2c: saved baude-made");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/main"),
+            "P2c: saved branch"
+        );
+        let made_path = saved.observed_path.to_path_buf();
+        let managed = managed_root().canonicalize().unwrap();
+        assert!(
+            made_path.canonicalize().unwrap().starts_with(&managed)
+                && managed.starts_with(fixture.root().canonicalize().unwrap()),
+            "P2c: the default is under the fixture's managed root: {}",
+            made_path.display()
+        );
+        let before = porcelain_worktrees(&porcelain);
+        let now = baude_core::testing::worktree_porcelain(&main_path);
+        let after = porcelain_worktrees(&now);
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "P2c: one more worktree:\n{now}"
+        );
+        let added: Vec<_> = after
+            .iter()
+            .filter(|entry| !before.contains(entry))
+            .collect();
+        assert_eq!(added.len(), 1, "P2c: exactly one new worktree:\n{now}");
+        assert_eq!(
+            added[0].1.as_deref(),
+            Some("refs/heads/main"),
+            "P2c: the new worktree is on main"
+        );
+        assert_eq!(
+            PathBuf::from(&added[0].0).canonicalize().unwrap(),
+            made_path.canonicalize().unwrap(),
+            "P2c: the new worktree is the saved default"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P2c: Enter moved no ref"
+        );
+
+        // P3: the baude-made default switches away; it is a managed branch row.
+        git(&made_path, &["switch", "-q", "-c", "other"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&main_path);
+        let heads = baude_core::testing::branch_heads(&main_path);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, made).clone();
+        assert_eq!(row.role, CheckoutRole::ManagedBranch, "P3: role");
+        assert!(row.managed_by_baude, "P3: still baude-made");
+        assert_eq!(
+            row.observed_branch.as_deref(),
+            Some("refs/heads/other"),
+            "P3: on other"
+        );
+        let saved = saved_row(&state_root, made);
+        assert_eq!(saved.role, CheckoutRole::ManagedBranch, "P3: saved role");
+        assert!(saved.managed_by_baude, "P3: saved baude-made");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/other"),
+            "P3: saved branch"
+        );
+        let expected = baude_core::default_row::DefaultNotice {
+            repository,
+            checkout: made,
+            branch: Some("other".into()),
+            default_branch: "main".into(),
+            resulting: baude_core::default_row::DefaultState::NotCreated,
+            resulting_detail: None,
+        }
+        .message(&display);
+        assert_eq!(
+            last_message(&app),
+            Some(expected.as_str()),
+            "P3: the switched-away notice"
+        );
+        assert_eq!(
+            app.default_row(repository),
+            not_created_main.as_ref(),
+            "P3: the default is not created"
+        );
+        assert_eq!(
+            baude_core::testing::worktree_porcelain(&main_path),
+            porcelain,
+            "P3: the tick changed no worktree"
+        );
+        assert_eq!(
+            baude_core::testing::branch_heads(&main_path),
+            heads,
+            "P3: the tick moved no ref"
+        );
+
+        kill_all_and_reap(&mut app);
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk on a real `git clone`.
+    #[test]
+    fn e2e_pinning_walk_on_a_clone() {
+        pinning_walk(admission_repo_cloned("e2e-walk-clone"));
+    }
+
+    /// Criterion 1, D-E2E: the pinning walk on a `git init` repository
+    /// pushed with `push -u`, which has no `refs/remotes/origin/HEAD`.
+    #[test]
+    fn e2e_pinning_walk_on_an_init_repository() {
+        let fixture = admission_repo("e2e-walk-init");
+        assert_eq!(
+            recorded_origin_head(fixture.path()),
+            None,
+            "the init shape records no origin/HEAD"
+        );
+        pinning_walk(fixture);
+    }
+
+    /// Review 24-04 HIGH: a repository whose gather fails every time cannot
+    /// starve the next one, and is not gathered again until its fingerprint
+    /// changes or its entry is older than DEFAULT_RECHECK_MS.
+    #[test]
+    fn default_row_failing_repository_does_not_starve_the_next() {
+        let fixture = admission_repo_cloned("default-starve");
+        let root = fixture.root().to_path_buf();
+        let first_repo = root.join("repo");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&first_repo).expect("first admission");
+        app.admit_repository(&clone).expect("second admission");
+        let failing = repository_key_of(&app, &common_dir_of(&first_repo)).expect("first");
+        let second = repository_key_of(&app, &common_dir_of(&clone)).expect("second");
+        assert!(
+            app.repository_state
+                .repositories
+                .iter()
+                .position(|repository| repository.key == failing)
+                < app
+                    .repository_state
+                    .repositories
+                    .iter()
+                    .position(|repository| repository.key == second),
+            "the failing repository comes first"
+        );
+        let second_main = row_at_path(&app, &clone).expect("second main row").key;
+        std::fs::rename(&first_repo, root.join("repo-moved")).unwrap();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        // The first check gathers the failing repository and memoizes it.
+        tick_now(&mut app);
+        let memoized = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        assert!(memoized.is_some(), "the failure is memoized");
+        // Aged, it is due again, yet the cursor has moved past it, so the
+        // second check reaches the other repository.
+        let age = |app: &mut App| {
+            if let Some(entry) = app.default_rows.get_mut(&failing) {
+                entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
+            }
+            app.default_rows
+                .get(&failing)
+                .map(|entry| entry.checked_at_ms)
+        };
+        age(&mut app);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, second_main).role;
+        // The aged memo is gathered again on its turn, with the same
+        // fingerprint, so its failure is not shown a second time.
+        let aged = age(&mut app);
+        app.message = None;
+        tick_now(&mut app);
+        let regathered = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        let quiet = app.message.clone();
+        // A fresh memo with an unchanged fingerprint is not gathered again.
+        tick_now(&mut app);
+        let not_retried = app
+            .default_rows
+            .get(&failing)
+            .map(|entry| entry.checked_at_ms);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            role,
+            CheckoutRole::Main,
+            "the second repository is transitioned within two checks"
+        );
+        assert_ne!(regathered, aged, "an aged memo is gathered again");
+        assert_eq!(quiet, None, "the failure is shown once per fingerprint");
+        assert_eq!(not_retried, regathered, "a fresh memo holds");
+    }
+
+    /// Review 24-04 HIGH: a re-observation that changes no role is saved.
+    #[test]
+    fn default_row_reobservation_only_change_is_saved() {
+        let fixture = admission_repo_cloned("default-reobserve");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        git(&clone, &["switch", "-q", "-c", "feature2"]);
+        tick_now(&mut app);
+        let role = checkout_row_by_key(&app, key).role;
+        let saved = saved_row(&state_root, key);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(role, CheckoutRole::Main, "the role is unchanged");
+        assert_eq!(
+            saved.observed_branch.as_deref(),
+            Some("refs/heads/feature2")
+        );
+        assert_eq!(saved.session.branch.as_deref(), Some("feature2"));
+    }
+
+    /// Reviews 24-03 MEDIUM and 24-01 cycle 2 MEDIUM: a suppression the
+    /// daemon wrote for this App's default row, outside Git, is seen once
+    /// the entry is older than DEFAULT_RECHECK_MS: the default is held and
+    /// the row is demoted, and nothing is adopted.
+    #[test]
+    fn default_row_other_client_suppression_is_seen_after_the_recheck() {
+        let fixture = admission_repo_cloned("default-other-suppression");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt_main = fixture.root().join("wt-main");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt_main.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let common_dir = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common_dir).expect("repository");
+        let key = row_at_path(&app, &wt_main).expect("the default row").key;
+        assert_eq!(
+            checkout_row_by_key(&app, key).role,
+            CheckoutRole::PrimaryDefault
+        );
+        let rows_before = app.repository_state.checkouts.len();
+        baude_core::suppression::suppress(
+            &baude_core::persist::config_dir(),
+            &wt_main.canonicalize().unwrap(),
+            &common_dir,
+            1,
+        )
+        .unwrap();
+        tick_now(&mut app);
+        let before_recheck = app.default_row(repository).cloned();
+        if let Some(entry) = app.default_rows.get_mut(&repository) {
+            entry.checked_at_ms -= baude_core::default_row::DEFAULT_RECHECK_MS;
+        }
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        let role = checkout_row_by_key(&app, key).role;
+        let described = baude_core::default_row::describe_default(
+            &app.repository_state,
+            repository,
+            app.default_row(repository),
+        );
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            before_recheck,
+            Some(baude_core::default_row::DefaultRow::Checkout(key)),
+            "the fingerprint cannot see the store"
+        );
+        assert!(
+            matches!(
+                &default,
+                Some(baude_core::default_row::DefaultRow::Held {
+                    reason: baude_core::default_row::HeldReason::RemovedFromBaude { .. },
+                    ..
+                })
+            ),
+            "{default:?}"
+        );
+        assert_eq!(role, CheckoutRole::ManagedBranch, "the row is demoted");
+        assert_ne!(
+            described.and_then(|description| description.checkout),
+            Some(key),
+            "the row is not labelled default"
+        );
+        assert_eq!(rows_after, rows_before, "nothing is adopted");
+    }
+
+    /// Review 24-04 cycle 2 HIGH: a tick whose save fails before replacement
+    /// rolls back, publishes nothing and keeps the old entry, so the next
+    /// check retries.
+    #[test]
+    fn default_row_save_failure_publishes_nothing_and_retries() {
+        let fixture = admission_repo_cloned("default-save-fails");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = row_at_path(&app, &clone).expect("main row").key;
+        let before = app.default_row(repository).cloned();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        app.message = None;
+        tick_now(&mut app);
+        let row = checkout_row_by_key(&app, key).clone();
+        let saved = saved_row(&state_root, key);
+        let live = live_session(&app, key).branch.clone();
+        let default = app.default_row(repository).cloned();
+        let message = last_message(&app).map(str::to_owned);
+
+        app.atomic_failure_for_test = None;
+        tick_now(&mut app);
+        let retried = checkout_row_by_key(&app, key).role;
+        let retried_default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(row.role, CheckoutRole::PrimaryDefault, "memory rolled back");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            saved.role,
+            CheckoutRole::PrimaryDefault,
+            "the file is unchanged"
+        );
+        assert_eq!(live.as_deref(), Some("main"), "the live branch rolled back");
+        assert_eq!(default, before, "the previous entry is kept");
+        assert!(!is_default_notice(message.as_deref()), "{message:?}");
+        assert_eq!(retried, CheckoutRole::Main, "the next check applies");
+        assert_eq!(retried_default, Some(not_created("main")));
+    }
+
+    /// Review 24-04 cycle 2 HIGH: D confirmed after a switch no tick saw runs
+    /// the transition under the removal's guard and asks again, so the row
+    /// is removed as the managed branch row it now is: `suppress`, never
+    /// `suppress_primary`, and the default is not created afterwards.
+    #[test]
+    fn default_row_d_after_a_switch_without_a_tick_rechecks_and_keeps_the_replacement_default() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-recheck");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        press_d(&mut app, key);
+        let stale_role = checkout_row_by_key(&app, key).role;
+        let stale_screen = render_frame(&app, 120, 40).join("\n");
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let notice = last_message(&app).map(str::to_owned);
+        let screen = render_frame(&app, 120, 40).join("\n");
+        let role = checkout_row_by_key(&app, key).role;
+        let branch = checkout_row_by_key(&app, key).observed_branch.clone();
+        confirm(&mut app);
+        let gone = !path.exists();
+        let branch_kept = rev_parse(&clone, "refs/heads/other").is_some();
+        let suppressed = is_suppressed(&path);
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            stale_role,
+            CheckoutRole::PrimaryDefault,
+            "the modal opened stale"
+        );
+        assert!(rechecked, "the first confirm asks again");
+        assert!(
+            stale_screen.contains("default checkout removed (1)"),
+            "the stale preview promised a default removal:\n{stale_screen}"
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "this row is no longer the repository's default; review the refreshed confirmation"
+            )
+        );
+        assert!(
+            !screen.contains("default checkout removed"),
+            "the refreshed modal no longer promises it:\n{screen}"
+        );
+        assert_eq!(role, CheckoutRole::ManagedBranch);
+        assert_eq!(branch.as_deref(), Some("refs/heads/other"));
+        assert!(gone, "the second confirm removes the directory");
+        assert!(branch_kept, "the branch is kept");
+        assert!(suppressed, "suppress is written for its path");
+        assert_eq!(removed, None, "suppress_primary is not written");
+        assert_eq!(default, Some(not_created("main")), "never Removed");
+    }
+
+    /// Review 24 WR-01: a tick that makes the previewed row the default
+    /// again between D and its confirm, here after an agent switched the
+    /// ex-default worktree back to main, is caught by the confirm. The run
+    /// would now record a removed primary the user never saw, so the
+    /// confirm asks again, and only the second confirm writes it.
+    #[test]
+    fn default_row_d_after_a_tick_made_the_row_the_default_again_asks_again() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-promoted");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        tick_now(&mut app);
+        let demoted = checkout_row_by_key(&app, key).role;
+        press_d(&mut app, key);
+        // Git allows it: the default is not created, so main is free.
+        git(&path, &["switch", "-q", "main"]);
+        tick_now(&mut app);
+        let promoted = checkout_row_by_key(&app, key).role;
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let notice = last_message(&app).map(str::to_owned);
+        let screen = render_frame(&app, 120, 40).join("\n");
+        let kept = path.is_dir();
+        let removed_after_first = removed_primary_fact(&common_dir_of(&clone));
+        confirm(&mut app);
+        let gone = !path.exists();
+        let removed_after_second = removed_primary_fact(&common_dir_of(&clone));
+        tick_now(&mut app);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            demoted,
+            CheckoutRole::ManagedBranch,
+            "previewed as ordinary"
+        );
+        assert_eq!(
+            promoted,
+            CheckoutRole::PrimaryDefault,
+            "the tick promoted it"
+        );
+        assert!(rechecked, "the first confirm asks again");
+        // Review 24 iteration 2 WR-01: the refreshed confirmation says why it
+        // came back and shows the removal as the default's, so the second
+        // confirm is an informed one.
+        assert_eq!(
+            notice.as_deref(),
+            Some("this row is now the repository's default; review the refreshed confirmation")
+        );
+        assert!(
+            screen.contains("default checkout removed (1)"),
+            "the modal names the removed default:\n{screen}"
+        );
+        assert!(
+            screen.contains("baude will not recreate it until its folder is opened again"),
+            "the modal says what that means:\n{screen}"
+        );
+        assert!(kept, "nothing is deleted by the first confirm");
+        assert_eq!(removed_after_first, None, "suppress_primary is not written");
+        assert!(gone, "the second confirm removes it");
+        assert!(
+            removed_after_second.is_some(),
+            "the confirmed default removal records a removed primary"
+        );
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
+    }
+
+    /// Review 24 WR-04: a `git switch` that lands after admission read its
+    /// facts and before anything else looks is still seen by the next
+    /// check, because the published entry never claims a fingerprint taken
+    /// after the facts it decided.
+    #[test]
+    fn default_row_switch_after_admission_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("default-late-switch-admission");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        let late = clone.clone();
+        app.after_default_facts_hook_for_test = Some(Box::new(move || {
+            git(&late, &["switch", "-q", "-c", "feature"]);
+        }));
+        let admitted = app
+            .admit_repository(&clone)
+            .map_err(|error| error.to_string());
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        tick_now(&mut app);
+        let main = row_at_path(&app, &clone).expect("the main row");
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(admitted.is_ok(), "{admitted:?}");
+        assert_eq!(main.role, CheckoutRole::Main, "{main:?}");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// Review 24 WR-04: the same for a refresh, whose transition decides
+    /// from the snapshot it discovered.
+    #[test]
+    fn default_row_switch_after_refresh_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("default-late-switch-refresh");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root, repository) = refresh_app(&fixture);
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let late = clone.clone();
+        app.after_default_facts_hook_for_test = Some(Box::new(move || {
+            git(&late, &["switch", "-q", "-c", "feature"]);
+        }));
+        press_on_repository(&mut app, repository, KeyCode::Char('r'));
+        drain_default_resolutions(&mut app);
+        tick_now(&mut app);
+        let main = row_at_path(&app, &clone).expect("the main row");
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(main.role, CheckoutRole::Main, "{main:?}");
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// Review 24 WR-04: a switch of the default worktree Enter just created,
+    /// landing before its save and publication, is seen by the next check,
+    /// which demotes it with the PIN-03 notice.
+    #[test]
+    fn pending_default_switch_after_enter_read_its_facts_is_seen_on_the_next_tick() {
+        let fixture = admission_repo_cloned("pending-late-switch");
+        let (mut app, _state_root, _clone, repository) = pending_default_app(&fixture);
+        app.created_default_hook_for_test = Some(Box::new(|path: &Path| {
+            git(path, &["switch", "-q", "-c", "other"]);
+        }));
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let key = app
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|row| row.managed_by_baude)
+            .map(|row| row.key);
+        tick_now(&mut app);
+        let row = key.map(|key| checkout_row_by_key(&app, key).clone());
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        let row = row.expect("Enter created the default worktree");
+        assert_eq!(row.role, CheckoutRole::ManagedBranch, "{row:?}");
+        assert_eq!(row.observed_branch.as_deref(), Some("refs/heads/other"));
+        assert_eq!(default, Some(not_created("main")));
+    }
+
+    /// Review 24-04 cycle 3 HIGH: when the confirm-time transition's save
+    /// fails before replacement, the rolled-back row reads as the default
+    /// again, so the removal is refused with nothing deleted or suppressed.
+    #[test]
+    fn default_row_d_confirm_is_refused_when_the_transition_save_fails() {
+        let BaudeMadeDefault {
+            fixture,
+            mut app,
+            state_root,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-d-save-fails");
+        let clone = fixture.path().to_path_buf();
+        git(&path, &["switch", "-q", "-c", "other"]);
+        press_d(&mut app, key);
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        confirm(&mut app);
+        let error = match &app.modal {
+            Modal::ConfirmRemove { error, .. } => error.clone(),
+            _ => None,
+        };
+        let exists = path.is_dir();
+        let suppressed = is_suppressed(&path);
+        let removed = removed_primary_fact(&common_dir_of(&clone));
+        let role = checkout_row_by_key(&app, key).role;
+        let saved_role = saved_row(&state_root, key).role;
+
+        app.atomic_failure_for_test = None;
+        confirm(&mut app);
+        let rechecked = matches!(app.modal, Modal::ConfirmRemove { .. });
+        let role_after = checkout_row_by_key(&app, key).role;
+        confirm(&mut app);
+        let gone = !path.exists();
+        let suppressed_after = is_suppressed(&path);
+        let removed_after = removed_primary_fact(&common_dir_of(&clone));
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("not saved")),
+            "the confirmation shows the persistence refusal: {error:?}"
+        );
+        assert!(exists, "nothing is deleted");
+        assert!(!suppressed, "no suppression is written");
+        assert_eq!(removed, None);
+        assert_eq!(role, CheckoutRole::PrimaryDefault, "rolled back in memory");
+        assert_eq!(saved_role, CheckoutRole::PrimaryDefault, "and on disk");
+        assert!(rechecked, "after the failure clears, confirm asks again");
+        assert_eq!(role_after, CheckoutRole::ManagedBranch);
+        assert!(gone, "then the removal proceeds");
+        assert!(suppressed_after);
+        assert_eq!(removed_after, None);
+    }
+
+    /// Review 24-02 cycle 2 HIGH through the real caller: a demoted row whose
+    /// stale BranchChanged protection the verified reconcile lifts is
+    /// available on the same tick; one whose folder now belongs to another
+    /// repository stays protected.
+    #[test]
+    fn default_row_demoted_row_stale_protection_lifts_on_the_tick() {
+        for replaced in [false, true] {
+            let name = if replaced {
+                "default-lift-identity"
+            } else {
+                "default-lift-branch"
+            };
+            let BaudeMadeDefault {
+                fixture,
+                mut app,
+                state_root,
+                key,
+                path,
+                ..
+            } = baude_made_default(name);
+            git(&path, &["switch", "-q", "-c", "other"]);
+            if replaced {
+                std::fs::remove_dir_all(&path).unwrap();
+                baude_core::testing::committed_repo(
+                    &path,
+                    &baude_core::testing::CommittedRepo {
+                        branch: Some("other"),
+                        file: "file",
+                        contents: b"unrelated",
+                        name: "Test",
+                        email: "test@example.com",
+                        message: "unrelated",
+                    },
+                );
+            }
+            // The reconcile a reopen would run before the transition.
+            let common = app
+                .repository_paths(checkout_row_by_key(&app, key).repository_key)
+                .expect("paths")
+                .1;
+            let row = checkout_row_by_key(&app, key).clone();
+            let result = baude_core::git::reconcile_checkout(
+                &common,
+                &row.observed_path.to_path_buf(),
+                row.observed_branch.as_deref(),
+            )
+            .map(|_| ());
+            baude_core::lifecycle::record_checkout_reconciliation(
+                &mut app.repository_state,
+                key,
+                &result,
+            )
+            .expect("record the reconcile");
+            app.save_durable().expect("save the protection");
+            let protected = checkout_row_by_key(&app, key).lifecycle().clone();
+            tick_now(&mut app);
+            let row = checkout_row_by_key(&app, key).clone();
+            let saved = saved_row(&state_root, key);
+            kill_all_and_reap(&mut app);
+            drop(fixture);
+
+            assert!(
+                matches!(protected, CheckoutLifecycle::Protected(_)),
+                "{name}: the fixture protects the row first: {protected:?}"
+            );
+            assert_eq!(row.role, CheckoutRole::ManagedBranch, "{name}");
+            if replaced {
+                assert!(
+                    matches!(
+                        row.lifecycle(),
+                        CheckoutLifecycle::Protected(UnavailableCause::IdentityChanged)
+                    ),
+                    "{name}: {:?}",
+                    row.lifecycle()
+                );
+            } else {
+                assert_eq!(row.health(), &CheckoutHealth::Available, "{name}");
+                assert_eq!(row.lifecycle(), &CheckoutLifecycle::Inactive, "{name}");
+                assert_eq!(saved.lifecycle(), &CheckoutLifecycle::Inactive, "{name}");
+                assert_eq!(saved.role, CheckoutRole::ManagedBranch, "{name}");
+            }
+        }
+    }
+
+    /// Review 24-06 cycle 2 HIGH, applied to the TUI: a main folder that now
+    /// holds another repository's worktree is not applied: one message names
+    /// the repository, and a second tick with the same fingerprint adds none.
+    #[test]
+    fn default_row_main_folder_from_another_repository_is_not_applied() {
+        let fixture = admission_repo_cloned("default-identity");
+        let clone = fixture.path().to_path_buf();
+        let root = fixture.root().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.first_frame_drawn = true;
+        app.admit_repository(&clone).expect("admission");
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let roles_before: Vec<_> = app
+            .repository_state
+            .checkouts
+            .iter()
+            .map(|row| (row.key, row.role, row.observed_branch.clone()))
+            .collect();
+        let default_before = app.default_row(repository).cloned();
+        let canonical = clone.canonicalize().unwrap();
+        std::fs::rename(&canonical, root.join("clone-aside")).unwrap();
+        let unrelated = root.join("unrelated");
+        baude_core::testing::committed_repo(
+            &unrelated,
+            &baude_core::testing::CommittedRepo {
+                branch: Some("main"),
+                file: "file",
+                contents: b"unrelated",
+                name: "Test",
+                email: "test@example.com",
+                message: "unrelated",
+            },
+        );
+        git(
+            &unrelated,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "elsewhere",
+                canonical.to_str().unwrap(),
+            ],
+        );
+
+        app.message = None;
+        tick_now(&mut app);
+        let message = last_message(&app).map(str::to_owned);
+        let roles_after: Vec<_> = app
+            .repository_state
+            .checkouts
+            .iter()
+            .map(|row| (row.key, row.role, row.observed_branch.clone()))
+            .collect();
+        let default_after = app.default_row(repository).cloned();
+        app.message = None;
+        tick_now(&mut app);
+        let second = app.message.clone();
+        kill_all_and_reap(&mut app);
+
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("clone: ") && m.contains("identity changed")),
+            "one message names the repository: {message:?}"
+        );
+        assert_eq!(roles_after, roles_before, "nothing is applied");
+        assert_eq!(default_after, default_before, "the default is unchanged");
+        assert_eq!(second, None, "the same fingerprint shows no new message");
+    }
+
+    // ---- Phase 24 plan 05: the pending default row in the TUI ----
+
+    /// What `git symbolic-ref -q HEAD` names in `worktree`, `None` when
+    /// detached.
+    fn symbolic_head(worktree: &Path) -> Option<String> {
+        let probe = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .unwrap();
+        probe
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&probe.stdout).trim().to_string())
+    }
+
+    /// The pending default row of `repository`, when the sidebar draws one.
+    fn pending_row_of(
+        app: &App,
+        repository: baude_core::repository::RepositoryKey,
+    ) -> Option<crate::hierarchy::LocalPendingDefaultRow> {
+        app.hierarchy_rows().into_iter().find_map(|row| match row {
+            LocalRow::PendingDefault(pending) if pending.repository_key == repository => {
+                Some(pending)
+            }
+            _ => None,
+        })
+    }
+
+    /// Select the pending default of `repository` and press `code` through
+    /// the real key handler.
+    fn press_on_pending(
+        app: &mut App,
+        repository: baude_core::repository::RepositoryKey,
+        code: KeyCode,
+    ) {
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        flush_sidebar_gate(app);
+    }
+
+    /// A clone admitted with its main checkout already on `feature`, after
+    /// the first frame and one tick: the default is not created. Returns the
+    /// app, its state root, the clone and the repository key.
+    fn pending_default_app(
+        fixture: &AdmissionRepo,
+    ) -> (App, PathBuf, PathBuf, baude_core::repository::RepositoryKey) {
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, state_root) = online_add_app(fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        assert_eq!(app.default_row(repository), Some(&not_created("main")));
+        (app, state_root, clone, repository)
+    }
+
+    /// PIN-02, PIN-05, CONTEXT Creation, the tracer: after the main checkout
+    /// left the default branch, the sidebar shows a selectable `default`
+    /// row on main marked not created, right after the repository parent.
+    /// Enter on it creates the default worktree at the managed default path
+    /// through core's `open_default_worktree`, saves it baude-made, opens a
+    /// session on it, and the pending row is gone. The main checkout stays
+    /// on `feature`.
+    #[test]
+    fn pending_default_enter_creates_the_default_worktree_and_opens_it() {
+        use baude_core::default_row::{DefaultRow, DefaultState};
+        let fixture = admission_repo_cloned("pending-enter-creates");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+
+        let rows = app.hierarchy_rows();
+        let parent = rows
+            .iter()
+            .position(|row| matches!(row, LocalRow::Repository(parent) if parent.key == repository))
+            .expect("the repository parent");
+        let LocalRow::PendingDefault(pending) = &rows[parent + 1] else {
+            panic!(
+                "the pending default follows its parent: {:?}",
+                rows[parent + 1]
+            );
+        };
+        assert_eq!(pending.state, DefaultState::NotCreated);
+        assert_eq!(pending.branch.as_deref(), Some("main"));
+        assert!(
+            crate::hierarchy::selectable_local_ids(&rows)
+                .contains(&crate::hierarchy::LocalRowId::PendingDefault(repository)),
+            "the pending row is selectable"
+        );
+        let frame = render_frame(&app, 100, 20);
+        assert!(
+            frame.iter().any(|line| line.contains("default")
+                && line.contains("main")
+                && line.contains("not created")),
+            "the sidebar draws the not-created default:\n{}",
+            frame.join("\n")
+        );
+
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+
+        let physical_key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .expect("repository row")
+            .physical_key
+            .clone();
+        let key = primary_key_of(&app, &common_dir_of(&clone)).expect("a default row");
+        let row = checkout_row_by_key(&app, key).clone();
+        let expected = baude_core::git::managed_default_worktree_path(&physical_key, key.get());
+        let saved = saved_row(&state_root, key);
+        let runtime = app.runtime_checkouts.get(&key).copied();
+        let running = runtime
+            .and_then(|id| app.session(id))
+            .is_some_and(|session| !session.claude.is_exited());
+        let pending_after = pending_row_of(&app, repository);
+        let default_after = app.default_row(repository).cloned();
+        let selected = app.selected_id;
+        let main_head = symbolic_head(&clone);
+        let default_head = symbolic_head(&expected);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            row.observed_path.to_path_buf().canonicalize().unwrap(),
+            expected.canonicalize().unwrap(),
+            "the default worktree is at the managed default path"
+        );
+        assert_eq!(default_head.as_deref(), Some("refs/heads/main"));
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(saved.managed_by_baude, "the saved row is baude-made");
+        assert!(running, "a session runs on the default row");
+        assert_eq!(selected, Some(SelId::Checkout(key)));
+        assert_eq!(pending_after, None, "the pending row is gone");
+        assert_eq!(default_after, Some(DefaultRow::Checkout(key)));
+        assert_eq!(
+            main_head.as_deref(),
+            Some("refs/heads/feature"),
+            "the main checkout's branch is unchanged"
+        );
+    }
+
+    /// Make `clone`'s default branch unresolvable offline: no
+    /// `origin/HEAD`, and no `origin/main` or `origin/master` to fall back on.
+    fn break_default_resolution(clone: &Path) {
+        git(clone, &["remote", "set-head", "origin", "-d"]);
+        git(clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    }
+
+    /// Store row `key` Protected the way an earlier refusal left it, with
+    /// its folder and Git untouched and no reconcile run, so the row is
+    /// unavailable and its parent selectable.
+    fn store_protected(app: &mut App, key: CheckoutKey) {
+        store_protected_as(app, key, UnavailableCause::IdentityChanged);
+        assert!(app.repository_state.validate_for_save().is_ok());
+    }
+
+    /// Store row `key` Protected at `cause`, in memory only.
+    fn store_protected_as(app: &mut App, key: CheckoutKey, cause: UnavailableCause) {
+        let index = app
+            .repository_state
+            .checkouts
+            .iter()
+            .position(|checkout| checkout.key == key)
+            .expect("the row");
+        let saved = app.repository_state.checkouts[index].clone();
+        app.repository_state.checkouts[index] = SavedCheckout::new(
+            saved.key,
+            saved.repository_key,
+            saved.role,
+            saved.managed_by_baude,
+            saved.observed_path,
+            saved.observed_branch,
+            saved.first_seen_order,
+            CheckoutLifecycle::Protected(cause),
+            saved.session,
+        );
+    }
+
+    /// Close the live session row `key` runs, keeping the row.
+    fn close_row_session(app: &mut App, key: CheckoutKey) {
+        let id = *app.runtime_checkouts.get(&key).expect("a live session");
+        app.close_retained_session(id).expect("close the session");
+        assert!(!app.runtime_checkouts.contains_key(&key));
+    }
+
+    /// The first rendered line that carries `needle`, on a wide frame.
+    fn frame_line_with(app: &App, needle: &str) -> Option<String> {
+        render_frame(app, 160, 30)
+            .into_iter()
+            .find(|line| line.contains(needle))
+    }
+
+    /// PIN-04: a default branch checked out in another workspace's managed
+    /// worktree shows a `default` row on main whose text is the HeldBranch
+    /// reason naming that workspace; Enter shows that reason and creates
+    /// nothing.
+    #[test]
+    fn pending_default_held_by_another_workspace_renders_its_reason() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-held-elsewhere");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let held = managed_root().join("smoke/repository-1/primary-1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        git(
+            &clone,
+            &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+        );
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let pending = pending_row_of(&app, repository).expect("a pending default row");
+        let reason = pending.reason.clone().unwrap_or_default();
+        let line = frame_line_with(&app, "default ·");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let rows_before = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending.state, DefaultState::Held);
+        assert_eq!(pending.branch.as_deref(), Some("main"));
+        assert!(reason.contains("workspace smoke"), "{reason}");
+        let line = line.expect("the pending line renders");
+        assert!(
+            line.contains("default · main · branch main is"),
+            "the line shows the reason's head: {line}"
+        );
+        assert!(
+            message.contains(&reason),
+            "Enter shows the reason: {message}"
+        );
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+        assert_eq!(rows_after, rows_before);
+    }
+
+    /// PIN-04, CONTEXT FU-3: a suppressed linked worktree on the default
+    /// branch makes a held default whose text says it was removed from
+    /// baude; Enter creates nothing.
+    #[test]
+    fn pending_default_suppressed_worktree_renders_removed_from_baude() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-suppressed");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let wt = fixture.root().join("wt-default");
+        git(
+            &clone,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        baude_core::suppression::suppress(
+            &baude_core::persist::config_dir(),
+            &wt.canonicalize().unwrap(),
+            &common_dir_of(&clone),
+            1,
+        )
+        .unwrap();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        tick_now(&mut app);
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let pending = pending_row_of(&app, repository).expect("a pending default row");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let rows_before = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending.state, DefaultState::Held);
+        let reason = pending.reason.unwrap_or_default();
+        assert!(reason.contains("removed from baude"), "{reason}");
+        assert!(message.contains("removed from baude"), "{message}");
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+        assert_eq!(rows_after, rows_before);
+    }
+
+    /// PIN-04: a default that cannot be resolved, with no default checkout,
+    /// shows a pending row carrying the public reason and no branch.
+    #[test]
+    fn pending_default_unresolved_without_a_default_checkout_renders_its_reason() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("pending-unresolved");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let pending = pending_row_of(&app, repository);
+        let primary = primary_key_of(&app, &common_dir_of(&clone));
+        let line = frame_line_with(&app, "default ·");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        app.message = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(primary, None, "no default checkout");
+        let pending = pending.expect("a pending default row");
+        assert_eq!(pending.state, DefaultState::Unresolved);
+        assert_eq!(pending.branch, None, "no branch is guessed");
+        let reason = pending.reason.unwrap_or_default();
+        assert!(!reason.is_empty());
+        let line = line.expect("the pending line renders");
+        let head: String = reason.chars().take(12).collect();
+        assert!(
+            line.contains(&format!("default · {head}")),
+            "the line shows the reason: {line}"
+        );
+        assert!(message.contains(&reason), "{message}");
+        assert_eq!(porcelain_after, porcelain);
+    }
+
+    /// CONTEXT FU-4: D, and X too, on a not-created default is refused with
+    /// a message; no modal opens and nothing is suppressed or removed.
+    #[test]
+    fn pending_default_d_is_refused() {
+        use super::{sidebar_action, SidebarAction, SidebarRefusal};
+        let fixture = admission_repo_cloned("pending-d-refused");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let view = pending_row_of(&app, repository)
+            .expect("a pending default row")
+            .actions;
+        let config = baude_core::persist::config_dir();
+        let suppressed_before = baude_core::suppression::paths_for(&config, &common_dir_of(&clone));
+        let state_before = app.repository_state.clone();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let mut outcomes = Vec::new();
+        for key in [
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        ] {
+            let action = sidebar_action(view, key);
+            app.message = None;
+            app.selected_id = Some(SelId::PendingDefault(repository));
+            app.focus = Focus::Sidebar;
+            app.handle_key(key);
+            flush_sidebar_gate(&mut app);
+            outcomes.push((
+                action,
+                last_message(&app).map(str::to_owned),
+                matches!(app.modal, Modal::None),
+            ));
+        }
+        let suppressed_after = baude_core::suppression::paths_for(&config, &common_dir_of(&clone));
+        let state_after = app.repository_state.clone();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        for (action, message, no_modal) in outcomes {
+            assert_eq!(
+                action,
+                SidebarAction::Refuse(SidebarRefusal::PendingDefaultRemove)
+            );
+            let message = message.unwrap_or_default();
+            assert!(
+                message.contains("not created yet") && message.contains("nothing to remove"),
+                "{message}"
+            );
+            assert!(no_modal, "no modal opens");
+        }
+        assert_eq!(suppressed_after, suppressed_before, "nothing is suppressed");
+        assert_eq!(state_after, state_before);
+        assert_eq!(porcelain_after, porcelain);
+    }
+
+    /// Assumption-delta decision, review 24-05 MEDIUM and cycle 2 MEDIUM:
+    /// with the Main row available the parent is not selectable and
+    /// `default_checkout` is None; with the Main row stored Protected, its
+    /// folder and Git intact, the parent is selectable, and Enter on it
+    /// creates the default at the managed path instead of opening the Main
+    /// row.
+    #[test]
+    fn pending_default_parent_enter_never_opens_the_main_row() {
+        use crate::hierarchy::LocalRowId;
+        let fixture = admission_repo_cloned("pending-parent-enter");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        assert_eq!(app.repository_state.checkouts.len(), 1, "only the Main row");
+        let selectable = crate::hierarchy::selectable_local_ids(&app.hierarchy_rows());
+        assert!(!selectable.contains(&LocalRowId::Repository(repository)));
+        assert_eq!(app.default_checkout(repository), None);
+
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        let selectable = crate::hierarchy::selectable_local_ids(&app.hierarchy_rows());
+        assert!(selectable.contains(&LocalRowId::Repository(repository)));
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+
+        let physical_key = app
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .expect("repository row")
+            .physical_key
+            .clone();
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let main_runtime = app.runtime_checkouts.get(&main_key).copied();
+        let default_path = key.map(|key| checkout_row_by_key(&app, key).observed_path.clone());
+        let message = last_message(&app).map(str::to_owned);
+        kill_all_and_reap(&mut app);
+
+        let key = key.unwrap_or_else(|| panic!("a default was created: {message:?}"));
+        let expected = baude_core::git::managed_default_worktree_path(&physical_key, key.get());
+        assert_eq!(
+            default_path.unwrap().to_path_buf().canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+        assert_eq!(main_runtime, None, "the Main row gains no runtime");
+    }
+
+    /// A clone whose main checkout is on `feature`, with a baude-made
+    /// default worktree on main opened by core and then locked, after a
+    /// tick: the default is Held with that row retained.
+    fn locked_retained_default(
+        fixture: &AdmissionRepo,
+    ) -> (App, baude_core::repository::RepositoryKey, CheckoutKey) {
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        git(&clone, &["worktree", "lock", path.to_str().unwrap()]);
+        tick_now(&mut app);
+        (app, repository, key)
+    }
+
+    /// Review 24 WR-02: D on another worktree of the repository makes its
+    /// default due again but keeps what was decided, so before the next
+    /// check the retained, locked default is still described as held with
+    /// its reason, never as a usable checkout on its saved branch.
+    #[test]
+    fn default_row_removal_elsewhere_keeps_describing_a_retained_default_as_held() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("default-retained-after-removal");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, repository, retained) = locked_retained_default(&fixture);
+        let before = app.default_description(repository).expect("described");
+        let topic = fixture.root.join("wt-topic");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                topic.to_str().unwrap(),
+            ],
+        );
+        app.admit_repository(&topic)
+            .expect("admit the user's worktree");
+        let topic_key = row_at_path(&app, &topic.canonicalize().unwrap())
+            .expect("the user's worktree has a row")
+            .key;
+        press_d(&mut app, topic_key);
+        confirm(&mut app);
+        let removed = row_at_path(&app, &topic.canonicalize().unwrap()).is_none();
+        let after = app.default_description(repository);
+        let retained_path = checkout_row_by_key(&app, retained)
+            .observed_path
+            .to_path_buf();
+        git(
+            &clone,
+            &["worktree", "unlock", retained_path.to_str().unwrap()],
+        );
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(before.state, DefaultState::Held, "{before:?}");
+        assert_eq!(before.checkout, Some(retained), "{before:?}");
+        assert!(removed, "D removed the user's worktree row");
+        assert_eq!(after, Some(before), "still held, with the same reason");
+    }
+
+    /// Review 24 iteration 2 WR-02: D on the repository's default, then
+    /// Enter on its parent before any check has run. The kept entry still
+    /// names the removed row, so Enter checks again first and says the
+    /// default was removed, never that its checkout needs repair.
+    #[test]
+    fn default_row_enter_on_the_parent_right_after_removing_the_default_says_removed() {
+        let BaudeMadeDefault {
+            fixture: _fixture,
+            mut app,
+            repository,
+            key,
+            path,
+            ..
+        } = baude_made_default("default-enter-after-removal");
+        press_d(&mut app, key);
+        confirm(&mut app);
+        let gone = !path.exists() && !app.repository_state.checkouts.iter().any(|c| c.key == key);
+        let kept = app.default_row(repository).cloned();
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned);
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert!(gone, "D removed the default's row and folder");
+        assert_eq!(
+            kept,
+            Some(baude_core::default_row::DefaultRow::Checkout(key)),
+            "the removal kept the entry and made it due"
+        );
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("the default checkout was removed from baude"),
+            "{message}"
+        );
+        assert!(!message.contains("repair"), "{message}");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
+    }
+
+    /// Review 24 iteration 2 WR-02: the same for a held default that
+    /// retains a locked worktree. Once D removed that row, neither the
+    /// description nor Enter names it: no key, no path, and Enter checks
+    /// again instead of repeating the lock it no longer has.
+    #[test]
+    fn default_row_held_default_whose_retained_row_was_removed_names_no_checkout() {
+        use baude_core::default_row::DefaultState;
+        let fixture = admission_repo_cloned("default-retained-removed");
+        let (mut app, repository, retained) = locked_retained_default(&fixture);
+        let before = app.default_description(repository).expect("described");
+        press_d(&mut app, retained);
+        confirm(&mut app);
+        let gone = !app
+            .repository_state
+            .checkouts
+            .iter()
+            .any(|c| c.key == retained);
+        let after = app.default_description(repository);
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let default = app.default_row(repository).cloned();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(before.state, DefaultState::Held, "{before:?}");
+        assert_eq!(before.checkout, Some(retained), "{before:?}");
+        assert!(gone, "D removed the retained row");
+        let after = after.expect("still described until the next check");
+        assert_eq!(after.checkout, None, "no removed key is named: {after:?}");
+        assert_eq!(after.path, None, "{after:?}");
+        assert!(
+            message.contains("the default checkout was removed from baude"),
+            "{message}"
+        );
+        assert!(!message.contains("is locked"), "{message}");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Removed),
+            "{default:?}"
+        );
+    }
+
+    /// Review 24-05 cycle 2 MEDIUM: Enter on the parent of a retained
+    /// default, Unresolved with a retained checkout or Held at a retained
+    /// locked worktree, each row stored Protected, sets the description's
+    /// reason, starts nothing, does not move the selection to the retained
+    /// row and changes no worktree.
+    #[test]
+    fn pending_default_parent_enter_on_a_retained_default_shows_the_reason() {
+        use baude_core::default_row::DefaultState;
+        // Unresolved, the main checkout retained as the PrimaryDefault row.
+        let fixture = admission_repo_cloned("pending-retained-unresolved");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        close_row_session(&mut app, retained);
+        store_protected(&mut app, retained);
+        let description = app.default_description(repository).expect("described");
+        // Held, a baude-made default worktree locked and retained.
+        let held_fixture = admission_repo_cloned("pending-retained-held");
+        let held_clone = held_fixture.path().to_path_buf();
+        let (mut held_app, held_repository, held_key) = locked_retained_default(&held_fixture);
+        store_protected(&mut held_app, held_key);
+        let held_description = held_app
+            .default_description(held_repository)
+            .expect("described");
+
+        let mut outcomes = Vec::new();
+        for (app, repository, retained, clone) in [
+            (&mut app, repository, retained, clone.clone()),
+            (&mut held_app, held_repository, held_key, held_clone.clone()),
+        ] {
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            app.message = None;
+            press_on_repository(app, repository, KeyCode::Enter);
+            outcomes.push((
+                last_message(app).map(str::to_owned).unwrap_or_default(),
+                app.runtime_checkouts.get(&retained).copied(),
+                app.selected_id,
+                baude_core::testing::worktree_porcelain(&clone) == porcelain,
+                repository,
+            ));
+        }
+        kill_all_and_reap(&mut app);
+        kill_all_and_reap(&mut held_app);
+
+        assert_eq!(description.state, DefaultState::Unresolved);
+        assert_eq!(description.checkout, Some(retained));
+        assert_eq!(held_description.state, DefaultState::Held);
+        assert_eq!(held_description.checkout, Some(held_key));
+        for ((message, runtime, selected, unchanged, repository), description) in
+            outcomes.into_iter().zip([description, held_description])
+        {
+            let reason = description.reason.expect("a reason");
+            assert!(message.contains(&reason), "{message}");
+            assert_eq!(runtime, None, "no runtime starts");
+            assert_eq!(selected, Some(SelId::Repository(repository)));
+            assert!(unchanged, "no worktree changes");
+        }
+    }
+
+    /// Review 24-05 cycle 3 MEDIUM: a parent whose repository is unavailable
+    /// keeps the existing refusal before any Git, with a not-created default.
+    #[test]
+    fn pending_default_unavailable_repository_parent_keeps_the_existing_refusal() {
+        use super::{sidebar_action, SidebarAction, SidebarRefusal};
+        let fixture = admission_repo_cloned("pending-parent-unavailable");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        if let Some(saved) = app
+            .repository_state
+            .repositories
+            .iter_mut()
+            .find(|saved| saved.key == repository)
+        {
+            saved.health = RepositoryHealth::Unavailable(UnavailableCause::Other("test".into()));
+        }
+        let view = app
+            .hierarchy_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                LocalRow::Repository(parent) if parent.key == repository => Some(parent.actions),
+                _ => None,
+            })
+            .expect("the parent");
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let heads = baude_core::testing::branch_heads(&clone);
+        let rows = app.repository_state.checkouts.len();
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        let heads_after = baude_core::testing::branch_heads(&clone);
+        let rows_after = app.repository_state.checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            sidebar_action(view, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            SidebarAction::Refuse(SidebarRefusal::UnavailableReopen)
+        );
+        assert!(
+            message.starts_with("Cannot open “clone”: its default checkout is unavailable"),
+            "the existing unavailable-parent refusal: {message}"
+        );
+        assert_eq!(porcelain_after, porcelain);
+        assert_eq!(heads_after, heads);
+        assert_eq!(rows_after, rows, "no row is added");
+    }
+
+    /// Review 24-05 cycle 3 MEDIUM, the live-runtime guard on its own: an
+    /// Unresolved default whose retained PrimaryDefault row runs a session,
+    /// so the row is available. Enter on the remembered parent selection
+    /// sets the reason; the selection stays on the parent, no pane is
+    /// focused and the runtime is left as it was.
+    #[test]
+    fn pending_default_parent_enter_does_not_focus_a_retained_live_runtime() {
+        let fixture = admission_repo_cloned("pending-retained-live");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        let runtime = app
+            .admit_repository(&clone)
+            .expect("admission")
+            .expect("the default row runs");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let description = app.default_description(repository).expect("described");
+        app.message = None;
+        press_on_repository(&mut app, repository, KeyCode::Enter);
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        let selected = app.selected_id;
+        let focus = app.focus;
+        let still = app.runtime_checkouts.get(&retained).copied();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(description.checkout, Some(retained));
+        let reason = description.reason.expect("a reason");
+        assert!(message.contains(&reason), "{message}");
+        assert_eq!(selected, Some(SelId::Repository(repository)));
+        assert_eq!(focus, Focus::Sidebar, "no pane is focused");
+        assert_eq!(still, Some(runtime));
+    }
+
+    /// Reviews 24-01 and 24-07 cycle 2 HIGH: a retained locked default whose
+    /// saved branch is main, after origin's default moved to release, shows
+    /// exactly one `default` label, on that row, with release and the locked
+    /// reason, never main. An Unresolved retained row shows `default`, no
+    /// branch and its reason.
+    #[test]
+    fn pending_default_retained_default_shows_the_description_branch_and_reason() {
+        let fixture = admission_repo_cloned("pending-stale-branch");
+        let clone = fixture.path().to_path_buf();
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        let key = open_default_for_test(&mut app, repository);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        move_remote_default_to_fetched_release(&fixture, &clone);
+        git(
+            &clone,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/release",
+            ],
+        );
+        git(&path, &["switch", "-q", "release"]);
+        git(&clone, &["worktree", "lock", path.to_str().unwrap()]);
+        tick_now(&mut app);
+        let saved_branch = checkout_row_by_key(&app, key).session.branch.clone();
+        let description = app.default_description(repository).expect("described");
+        let frame = render_frame(&app, 160, 30);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(description.checkout, Some(key));
+        assert_eq!(description.branch.as_deref(), Some("release"));
+        assert_eq!(
+            saved_branch.as_deref(),
+            Some("main"),
+            "the saved branch is stale"
+        );
+        let labelled: Vec<_> = frame
+            .iter()
+            .filter(|line| line.contains("default ·"))
+            .collect();
+        assert_eq!(
+            labelled.len(),
+            1,
+            "one default label:\n{}",
+            frame.join("\n")
+        );
+        let line = labelled[0];
+        let reason = description.reason.expect("the locked reason");
+        let head: String = reason.chars().take(12).collect();
+        assert!(line.contains("default · release · "), "{line}");
+        assert!(line.contains(&head), "the reason shows: {line}");
+        assert!(!line.contains("main"), "never main on that line: {line}");
+
+        // Unresolved with a retained row: default, no branch, the reason.
+        let unresolved = admission_repo_cloned("pending-unresolved-retained");
+        let clone = unresolved.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&unresolved);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+        break_default_resolution(&clone);
+        tick_now(&mut app);
+        let description = app.default_description(repository).expect("described");
+        let frame = render_frame(&app, 160, 30);
+        kill_all_and_reap(&mut app);
+        let labelled: Vec<_> = frame
+            .iter()
+            .filter(|line| line.contains("default ·"))
+            .collect();
+        assert_eq!(
+            labelled.len(),
+            1,
+            "one default label:\n{}",
+            frame.join("\n")
+        );
+        let reason = description.reason.expect("the public reason");
+        let head: String = reason.chars().take(12).collect();
+        assert!(
+            labelled[0].contains(&format!("default · {head}")),
+            "{}",
+            labelled[0]
+        );
+    }
+
+    /// Review 24-05 MEDIUM: the pending row is always selectable; the parent
+    /// is selectable only while the repository has no available checkout,
+    /// and j and k follow that order. The pending row survives folder
+    /// scoping when its repository is in context.
+    #[test]
+    fn pending_default_navigation_reaches_the_pending_row() {
+        use crate::hierarchy::LocalRowId;
+        let fixture = admission_repo_cloned("pending-navigation");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        app.focus = Focus::Sidebar;
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            flush_sidebar_gate(app);
+            app.selected_id
+        };
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        let down = press(&mut app, KeyCode::Char('j'));
+        let up = press(&mut app, KeyCode::Char('k'));
+        let top = press(&mut app, KeyCode::Char('k'));
+        let rows = app.hierarchy_rows();
+        let context: std::collections::HashSet<_> =
+            [LocalRowId::Checkout(main_key)].into_iter().collect();
+        let scoped = crate::hierarchy::scoped_rows(&rows, false, Some(&context));
+
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        app.selected_id = Some(SelId::PendingDefault(repository));
+        let up_to_parent = press(&mut app, KeyCode::Char('k'));
+        let back = press(&mut app, KeyCode::Char('j'));
+        let to_main = press(&mut app, KeyCode::Char('j'));
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(down, Some(SelId::Checkout(main_key)));
+        assert_eq!(up, Some(SelId::PendingDefault(repository)));
+        assert_eq!(
+            top,
+            Some(SelId::PendingDefault(repository)),
+            "never the parent"
+        );
+        assert!(scoped
+            .iter()
+            .any(|row| row.id() == LocalRowId::PendingDefault(repository)));
+        assert_eq!(up_to_parent, Some(SelId::Repository(repository)));
+        assert_eq!(back, Some(SelId::PendingDefault(repository)));
+        assert_eq!(to_main, Some(SelId::Checkout(main_key)));
+    }
+
+    /// What Enter on a default slot left behind, read right after it.
+    struct EnterOutcome {
+        message: String,
+        porcelain_unchanged: bool,
+        selected: Option<SelId>,
+        default_key: Option<CheckoutKey>,
+        default_runtime: Option<u64>,
+        main_runtime_before: Option<u64>,
+        main_runtime_after: Option<u64>,
+        retained_runtime: Option<u64>,
+    }
+
+    /// Press Enter on the primary use path of `repository`'s default slot:
+    /// the pending row when one is drawn, else the repository parent.
+    fn enter_on_default_slot(
+        app: &mut App,
+        clone: &Path,
+        repository: baude_core::repository::RepositoryKey,
+        retained: Option<CheckoutKey>,
+    ) -> EnterOutcome {
+        let main_key = row_at_path(app, clone).map(|row| row.key);
+        let main_runtime_before = main_key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        let porcelain = baude_core::testing::worktree_porcelain(clone);
+        app.message = None;
+        if pending_row_of(app, repository).is_some() {
+            press_on_pending(app, repository, KeyCode::Enter);
+        } else {
+            press_on_repository(app, repository, KeyCode::Enter);
+        }
+        let default_key = app
+            .default_description(repository)
+            .filter(|description| {
+                description.state == baude_core::default_row::DefaultState::Checkout
+            })
+            .and_then(|description| description.checkout);
+        EnterOutcome {
+            message: last_message(app).map(str::to_owned).unwrap_or_default(),
+            porcelain_unchanged: baude_core::testing::worktree_porcelain(clone) == porcelain,
+            selected: app.selected_id,
+            default_key,
+            default_runtime: default_key.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+            main_runtime_before,
+            main_runtime_after: main_key.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+            retained_runtime: retained.and_then(|key| app.runtime_checkouts.get(&key).copied()),
+        }
+    }
+
+    /// The assumption-delta invariant (review 24-05 cycle 2 MEDIUM): every
+    /// DefaultRow shape round-trips through Enter on its primary use path.
+    /// Checkout opens that checkout, NotCreated creates and opens, Held and
+    /// Unresolved, retained or not, set their reason and change no worktree,
+    /// Removed sets the removed message. No Enter starts or focuses the Main
+    /// row's runtime or a retained checkout's runtime.
+    #[test]
+    fn pending_default_every_variant_round_trips_through_enter() {
+        use baude_core::default_row::DefaultRow;
+        let shape = |app: &App, repository| app.default_row(repository).cloned();
+
+        // Checkout: the main checkout on the default, its session closed.
+        {
+            let fixture = admission_repo_cloned("variant-checkout");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            let key = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+            close_row_session(&mut app, key);
+            assert_eq!(shape(&app, repository), Some(DefaultRow::Checkout(key)));
+            press_on_checkout(&mut app, key, KeyCode::Enter);
+            let runtime = app.runtime_checkouts.get(&key).copied();
+            let selected = app.selected_id;
+            kill_all_and_reap(&mut app);
+            assert!(runtime.is_some(), "Checkout opens that checkout");
+            assert_eq!(selected, Some(SelId::Checkout(key)));
+        }
+
+        // NotCreated: creates and opens; the Main row is not focused.
+        {
+            let fixture = admission_repo_cloned("variant-not-created");
+            let (mut app, _root, clone, repository) = pending_default_app(&fixture);
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            let key = outcome.default_key.expect("NotCreated creates the default");
+            assert!(outcome.default_runtime.is_some(), "and opens it");
+            assert_eq!(outcome.selected, Some(SelId::Checkout(key)));
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Held, another workspace.
+        {
+            let fixture = admission_repo_cloned("variant-held-elsewhere");
+            let clone = fixture.path().to_path_buf();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let held = managed_root().join("smoke/repository-1/primary-1");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            git(
+                &clone,
+                &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+            );
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            tick_now(&mut app);
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held { .. })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+            assert_eq!(outcome.selected, Some(SelId::PendingDefault(repository)));
+        }
+
+        // Held, a worktree removed from baude.
+        {
+            let fixture = admission_repo_cloned("variant-held-removed");
+            let clone = fixture.path().to_path_buf();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root().join("wt-default");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            baude_core::suppression::suppress(
+                &baude_core::persist::config_dir(),
+                &wt.canonicalize().unwrap(),
+                &common_dir_of(&clone),
+                1,
+            )
+            .unwrap();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            tick_now(&mut app);
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held { .. })
+            ));
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(
+                outcome.message.contains("removed from baude"),
+                "{}",
+                outcome.message
+            );
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Held with a retained locked checkout, stored Protected.
+        {
+            let fixture = admission_repo_cloned("variant-held-retained");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, repository, retained) = locked_retained_default(&fixture);
+            store_protected(&mut app, retained);
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Held {
+                    retained: Some(_),
+                    ..
+                })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(retained));
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.retained_runtime, None);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Unresolved with no default checkout.
+        {
+            let fixture = admission_repo_cloned("variant-unresolved");
+            let (mut app, _root, clone, repository) = pending_default_app(&fixture);
+            break_default_resolution(&clone);
+            tick_now(&mut app);
+            assert!(matches!(
+                shape(&app, repository),
+                Some(DefaultRow::Unresolved { .. })
+            ));
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, None);
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+        }
+
+        // Unresolved with a retained checkout, stored Protected.
+        {
+            let fixture = admission_repo_cloned("variant-unresolved-retained");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root) = online_add_app(&fixture);
+            app.admit_repository(&clone).expect("admission");
+            app.first_frame_drawn = true;
+            let repository = repository_key_of(&app, &common_dir_of(&clone)).expect("repository");
+            let retained = primary_key_of(&app, &common_dir_of(&clone)).expect("the default row");
+            break_default_resolution(&clone);
+            tick_now(&mut app);
+            close_row_session(&mut app, retained);
+            store_protected(&mut app, retained);
+            let reason = app
+                .default_description(repository)
+                .and_then(|description| description.reason)
+                .expect("a reason");
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(retained));
+            kill_all_and_reap(&mut app);
+            assert!(outcome.message.contains(&reason), "{}", outcome.message);
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.retained_runtime, None);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+        }
+
+        // Removed: the baude-made default removed with D.
+        {
+            let fixture = admission_repo_cloned("variant-removed");
+            let clone = fixture.path().to_path_buf();
+            let (mut app, _root, repository) = {
+                let (app, root, clone_path, repository) = pending_default_app(&fixture);
+                assert_eq!(clone_path, clone);
+                (app, root, repository)
+            };
+            let key = open_default_for_test(&mut app, repository);
+            let (modal_opened, _message, removed) =
+                remove_default_with_d(&mut app, &common_dir_of(&clone));
+            assert!(modal_opened && removed.is_some(), "D removed the default");
+            assert_eq!(primary_key_of(&app, &common_dir_of(&clone)), None);
+            tick_now(&mut app);
+            assert_eq!(shape(&app, repository), Some(DefaultRow::Removed));
+            let outcome = enter_on_default_slot(&mut app, &clone, repository, Some(key));
+            kill_all_and_reap(&mut app);
+            assert!(
+                outcome.message.contains("removed from baude"),
+                "{}",
+                outcome.message
+            );
+            assert!(outcome.porcelain_unchanged);
+            assert_eq!(outcome.default_key, None, "nothing was created");
+            assert_eq!(outcome.main_runtime_after, outcome.main_runtime_before);
+            assert_eq!(outcome.selected, Some(SelId::Repository(repository)));
+        }
+    }
+
+    /// PIN-01: with the pending row shown, a switch of the main checkout back
+    /// to the default branch makes it the default row again on a tick, and
+    /// the pending row is gone with no worktree created.
+    #[test]
+    fn pending_default_disappears_when_the_main_checkout_returns() {
+        let fixture = admission_repo_cloned("pending-main-returns");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        assert!(pending_row_of(&app, repository).is_some());
+        git(&clone, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        tick_now(&mut app);
+        let pending = pending_row_of(&app, repository);
+        let main_row = row_at_path(&app, &clone).expect("the main-path row");
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(pending, None, "the pending row is gone");
+        assert_eq!(main_row.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(porcelain_after, porcelain, "no worktree was created");
+    }
+
+    /// T-24-19: a save that fails before replacement after Enter created the
+    /// default worktree removes it again with plain `git worktree remove`,
+    /// keeps the branch, rolls memory back, starts no session and publishes
+    /// nothing; with the failure cleared a second Enter creates it anew.
+    #[test]
+    fn pending_default_save_failure_removes_the_worktree_it_created() {
+        let fixture = admission_repo_cloned("pending-save-fails");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        let state_before = app.repository_state.clone();
+        let runtimes_before = app.runtime_checkouts.len();
+        let default_before = app.default_row(repository).cloned();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let failed_message = last_message(&app).map(str::to_owned);
+        let porcelain_failed = baude_core::testing::worktree_porcelain(&clone);
+        let heads_failed = baude_core::testing::branch_heads(&clone);
+        let state_failed = app.repository_state.clone();
+        let runtimes_failed = app.runtime_checkouts.len();
+        let default_failed = app.default_row(repository).cloned();
+        let pending_failed = pending_row_of(&app, repository).is_some();
+        let dirty_failed = app.persistence_dirty;
+
+        app.atomic_failure_for_test = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let saved = key.map(|key| saved_row(&state_root, key));
+        let running = key.and_then(|key| app.runtime_checkouts.get(&key).copied());
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(
+            porcelain_failed, porcelain,
+            "the created worktree is removed"
+        );
+        assert!(
+            heads_failed.contains("refs/heads/main "),
+            "the branch is kept: {heads_failed}"
+        );
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(runtimes_failed, runtimes_before, "no session started");
+        assert_eq!(default_failed, default_before, "nothing is published");
+        assert!(pending_failed, "the pending row is shown again");
+        assert!(!dirty_failed, "the file still matches memory");
+        assert!(
+            failed_message.is_some_and(|message| message.contains("not saved")),
+            "the failure is named"
+        );
+        let saved = saved.expect("the retry creates the default");
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(saved.managed_by_baude);
+        assert!(running.is_some(), "the retry opens it");
+    }
+
+    /// Review 24-05 HIGH: when the compensating `git worktree remove` is
+    /// refused too, because the new worktree holds an untracked file, the
+    /// row stays in memory so baude keeps owning the worktree, persistence
+    /// is dirty and no session starts.
+    #[test]
+    fn pending_default_compensation_failure_keeps_ownership() {
+        let fixture = admission_repo_cloned("pending-compensation-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let runtimes_before = app.runtime_checkouts.len();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        app.created_default_hook_for_test = Some(Box::new(|path: &Path| {
+            std::fs::write(path.join("untracked.txt"), b"keep me").unwrap();
+        }));
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        app.atomic_failure_for_test = None;
+        let key = primary_key_of(&app, &common_dir_of(&clone));
+        let row = key.map(|key| checkout_row_by_key(&app, key).clone());
+        let dirty = app.persistence_dirty;
+        let runtimes_after = app.runtime_checkouts.len();
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        let row = row.expect("the row stays in memory");
+        assert!(row.managed_by_baude);
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(runtimes_after, runtimes_before, "no session started");
+        let path = row.observed_path.to_path_buf();
+        assert!(
+            porcelain.contains(&format!("worktree {}", path.display())),
+            "the worktree is still listed: {porcelain}"
+        );
+    }
+
+    /// Review 24-05 HIGH: a save that fails after replacement keeps the
+    /// durable row and the worktree, marks persistence dirty, publishes the
+    /// entry and starts no session.
+    #[test]
+    fn pending_default_save_failure_after_replacement_keeps_the_row() {
+        let fixture = admission_repo_cloned("pending-save-after-replacement");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let runtimes_before = app.runtime_checkouts.len();
+        let attempts_before = app.save_attempts_for_test.get();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::DirectorySync);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let attempts = app.save_attempts_for_test.get() - attempts_before;
+        let message = last_message(&app).map(str::to_owned).unwrap_or_default();
+        app.atomic_failure_for_test = None;
+        let key = primary_key_of(&app, &common_dir_of(&clone)).expect("the row is kept");
+        let saved = saved_row(&state_root, key);
+        let path = checkout_row_by_key(&app, key).observed_path.to_path_buf();
+        let dirty = app.persistence_dirty;
+        let default = app.default_row(repository).cloned();
+        let runtimes_after = app.runtime_checkouts.len();
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert!(path.is_dir(), "the worktree exists");
+        assert!(dirty, "persistence is marked dirty");
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(key))
+        );
+        assert_eq!(runtimes_after, runtimes_before, "no session started");
+        assert_eq!(attempts, 1, "the one save, and no launch that saves again");
+        assert!(message.contains("may not be durable"), "{message}");
+    }
+
+    /// Review 24-05 cycle 2 HIGH: a save that fails before replacement after
+    /// an Enter that created nothing, because another actor's worktree on
+    /// main was adopted or the main checkout went back to main, rolls back
+    /// memory and the cache, starts no session and removes nothing of the
+    /// other actor's. With the failure cleared, Enter adopts it user-owned.
+    #[test]
+    fn pending_default_save_failure_after_adoption_rolls_back() {
+        // Another actor's worktree on main, made after the tick.
+        let fixture = admission_repo_cloned("pending-adopt-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let other = baude_core::testing::managed_worktree_dir("other-actor");
+        git(
+            &clone,
+            &["worktree", "add", "-q", other.to_str().unwrap(), "main"],
+        );
+        let state_before = app.repository_state.clone();
+        let default_before = app.default_row(repository).cloned();
+        let runtimes_before = app.runtime_checkouts.len();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let state_failed = app.repository_state.clone();
+        let default_failed = app.default_row(repository).cloned();
+        let runtimes_failed = app.runtime_checkouts.len();
+        let porcelain_failed = baude_core::testing::worktree_porcelain(&clone);
+        app.atomic_failure_for_test = None;
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let adopted = row_at_path(&app, &other);
+        let adopted_runtime = adopted
+            .as_ref()
+            .and_then(|row| app.runtime_checkouts.get(&row.key).copied());
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(default_failed, default_before, "the cache is unchanged");
+        assert_eq!(runtimes_failed, runtimes_before, "no session started");
+        assert!(
+            porcelain_failed.contains(&format!(
+                "worktree {}",
+                other.canonicalize().unwrap().display()
+            )),
+            "the other actor's worktree stays: {porcelain_failed}"
+        );
+        let adopted = adopted.expect("the retry adopts the worktree");
+        assert_eq!(adopted.role, CheckoutRole::PrimaryDefault);
+        assert!(!adopted.managed_by_baude, "another actor's worktree");
+        assert!(adopted_runtime.is_some(), "and opens it");
+
+        // The main checkout went back to main after the tick.
+        let fixture = admission_repo_cloned("pending-main-back-fails");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        git(&clone, &["switch", "-q", "main"]);
+        let state_before = app.repository_state.clone();
+        let default_before = app.default_row(repository).cloned();
+        let runtimes_before = app.runtime_checkouts.clone();
+        let live_before = live_session(&app, main_key).branch.clone();
+        app.atomic_failure_for_test = Some(persist::AtomicFailure::Rename);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let state_failed = app.repository_state.clone();
+        let default_failed = app.default_row(repository).cloned();
+        let runtimes_failed = app.runtime_checkouts.clone();
+        let live_failed = live_session(&app, main_key).branch.clone();
+        let role_failed = checkout_row_by_key(&app, main_key).role;
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(state_failed, state_before, "memory is rolled back");
+        assert_eq!(role_failed, CheckoutRole::Main, "the role is unchanged");
+        assert_eq!(default_failed, default_before);
+        assert_eq!(runtimes_failed, runtimes_before);
+        assert_eq!(live_failed, live_before, "the live branch is rolled back");
+    }
+
+    /// Review 24-05 cycle 3 HIGH: the main checkout runs a session on
+    /// `feature`, a tick caches NotCreated, then the main checkout goes back
+    /// to main with no tick. Enter adopts it as the default without creating
+    /// anything, and both the live session and the state file read main.
+    #[test]
+    fn pending_default_enter_after_the_main_checkout_returned_saves_the_live_branch() {
+        let fixture = admission_repo_cloned("pending-main-back-saves");
+        let (mut app, state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        assert_eq!(
+            live_session(&app, main_key).branch.as_deref(),
+            Some("feature")
+        );
+        git(&clone, &["switch", "-q", "main"]);
+        let porcelain = baude_core::testing::worktree_porcelain(&clone);
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let live = live_session(&app, main_key).branch.clone();
+        let saved = saved_row(&state_root, main_key);
+        let default = app.default_row(repository).cloned();
+        let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+        kill_all_and_reap(&mut app);
+
+        assert_eq!(live.as_deref(), Some("main"));
+        assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+        assert_eq!(saved.session.branch.as_deref(), Some("main"));
+        assert_eq!(
+            default,
+            Some(baude_core::default_row::DefaultRow::Checkout(main_key))
+        );
+        assert_eq!(porcelain_after, porcelain, "nothing was created");
+    }
+
+    /// Review 24-05 HIGH, T-24-40: with persistence dirty, or an activation
+    /// pending, Enter on the pending row and on a selectable parent each
+    /// show the persistence refusal and run no Git command that writes.
+    #[test]
+    fn pending_default_enter_is_refused_while_persistence_is_dirty() {
+        let fixture = admission_repo_cloned("pending-refused-dirty");
+        let (mut app, _state_root, clone, repository) = pending_default_app(&fixture);
+        let main_key = row_at_path(&app, &clone).expect("the main row").key;
+        close_row_session(&mut app, main_key);
+        store_protected(&mut app, main_key);
+        let attempt = |app: &mut App, parent: bool| {
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            let heads = baude_core::testing::branch_heads(&clone);
+            let rows = app.repository_state.checkouts.len();
+            app.message = None;
+            if parent {
+                press_on_repository(app, repository, KeyCode::Enter);
+            } else {
+                press_on_pending(app, repository, KeyCode::Enter);
+            }
+            (
+                last_message(app).map(str::to_owned),
+                baude_core::testing::worktree_porcelain(&clone) == porcelain,
+                baude_core::testing::branch_heads(&clone) == heads,
+                app.repository_state.checkouts.len() == rows,
+            )
+        };
+        app.persistence_dirty = true;
+        let dirty_pending = attempt(&mut app, false);
+        let dirty_parent = attempt(&mut app, true);
+        app.persistence_dirty = false;
+        store_protected_as(
+            &mut app,
+            main_key,
+            UnavailableCause::PendingActivation {
+                branch: "feature".into(),
+                created_branch: None,
+                preexisting_branch_owner: None,
+            },
+        );
+        assert!(app.repository_state.has_pending_activation());
+        let activation_pending = attempt(&mut app, false);
+        let activation_parent = attempt(&mut app, true);
+        kill_all_and_reap(&mut app);
+
+        for (message, porcelain, heads, rows) in [
+            dirty_pending,
+            dirty_parent,
+            activation_pending,
+            activation_parent,
+        ] {
+            assert_eq!(message.as_deref(), Some(super::PERSISTENCE_ACTION_REFUSAL));
+            assert!(porcelain && heads && rows, "nothing changed");
+        }
+    }
+
+    /// Review 24-08 MEDIUM: on one topology, after a main-checkout switch
+    /// with a tick, Enter on the pending row, and a switch inside the new
+    /// worktree with a tick, the App's description matches, in state, path
+    /// and branch, `describe_default` over a daemon-shaped state, one Main
+    /// row at the main path, transitioned with the same gathered facts.
+    #[test]
+    fn pending_default_matches_the_daemon_shaped_description() {
+        use baude_core::default_row::{self, DefaultDescription};
+        let fixture = admission_repo_cloned("pending-daemon-shape");
+        let clone = fixture.path().to_path_buf();
+        let (mut app, _state_root) = online_add_app(&fixture);
+        app.admit_repository(&clone).expect("admission");
+        app.first_frame_drawn = true;
+        let common = common_dir_of(&clone);
+        let repository = repository_key_of(&app, &common).expect("repository");
+        let mut daemon = app.repository_state.clone();
+        daemon.checkouts.retain(|row| {
+            row.observed_path == PersistedPath::from_path(&clone.canonicalize().unwrap())
+        });
+        for row in &mut daemon.checkouts {
+            row.role = CheckoutRole::Main;
+        }
+        let main = clone.canonicalize().unwrap();
+        let daemon_describe = |daemon: &mut RepositoryState| {
+            let facts = default_row::gather_default_facts(&main, &common).expect("facts");
+            let outcome = default_row::apply_default_transition(daemon, repository, &facts)
+                .expect("the daemon-shaped transition");
+            default_row::describe_default(daemon, repository, Some(&outcome.default_row))
+        };
+        let key = |description: Option<DefaultDescription>| {
+            description.map(|description| {
+                (
+                    description.state,
+                    description
+                        .path
+                        .map(|path| path.canonicalize().unwrap_or(path)),
+                    description.branch,
+                )
+            })
+        };
+        let mut steps = Vec::new();
+
+        git(&clone, &["switch", "-q", "-c", "feature"]);
+        tick_now(&mut app);
+        steps.push((
+            "main checkout switched",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+
+        press_on_pending(&mut app, repository, KeyCode::Enter);
+        let created = primary_key_of(&app, &common).expect("Enter created the default");
+        let created_path = checkout_row_by_key(&app, created)
+            .observed_path
+            .to_path_buf();
+        steps.push((
+            "Enter on the pending row",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+
+        git(&created_path, &["switch", "-q", "-c", "other"]);
+        tick_now(&mut app);
+        steps.push((
+            "switch inside the new worktree",
+            key(app.default_description(repository)),
+            key(daemon_describe(&mut daemon)),
+        ));
+        kill_all_and_reap(&mut app);
+
+        for (step, tui, daemon) in steps {
+            assert!(tui.is_some(), "{step}: the App describes its default");
+            assert_eq!(tui, daemon, "{step}");
+        }
     }
 }

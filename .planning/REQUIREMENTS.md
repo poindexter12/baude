@@ -11,18 +11,18 @@
 
 ### Default-row pinning
 
-- [ ] **PIN-01**: When the user's main checkout is on the default branch, it remains the repository's default row.
-- [ ] **PIN-02**: When the user's main checkout is switched off the default branch, it keeps its row as the main-checkout row on its real branch, and the default row moves to a worktree on the default branch, reused if one exists, created otherwise.
-- [ ] **PIN-03**: When a baude-made default worktree is switched to another branch, it becomes an ordinary baude-managed branch row on that branch, removable with `D`, and the default row is re-established on the default branch with a visible notice.
-- [ ] **PIN-04**: Re-establishing the default never switches, resets or deletes anything in any checkout or worktree; when the default branch is held where baude cannot use it (for example by another workspace, per #149), the row shows why.
-- [ ] **PIN-05**: The TUI, the daemon `/rows` API and the PWA show the same default row and branch for a repository, because the rule lives in shared `baude-core` lifecycle code.
+- [x] **PIN-01**: When the user's main checkout is on the default branch, it remains the repository's default row.
+- [x] **PIN-02**: When the user's main checkout is switched off the default branch, it keeps its row as the main-checkout row on its real branch, and the default row moves to a worktree on the default branch, reused if one exists, created otherwise.
+- [x] **PIN-03**: When a baude-made default worktree is switched to another branch, it becomes an ordinary baude-managed branch row on that branch, removable with `D`, and the default row is re-established on the default branch with a visible notice.
+- [x] **PIN-04**: Re-establishing the default never switches, resets or deletes anything in any checkout or worktree; when the default branch is held where baude cannot use it (for example by another workspace, per #149), the row shows why.
+- [x] **PIN-05**: The TUI, the daemon `/rows` API and the PWA show the same default row and branch for a repository, because the rule lives in shared `baude-core` lifecycle code.
 
 ### Migration
 
-- [ ] **MIGR-01**: On first load under v3, every default row whose checkout is not on the default branch is transitioned per PIN-02 and PIN-03 without user action, and state is saved at a new schema version.
-- [ ] **MIGR-02**: Migration is idempotent and crash-safe: a crash part-way through reloads and finishes with the same result, and the v2 state file is kept as a backup.
-- [ ] **MIGR-03**: A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository missing) is left as it is with the reason shown, and every other row still loads.
-- [ ] **MIGR-04**: An older baude binary refuses v3 state with a clear message rather than misreading it.
+- [x] **MIGR-01**: On first load under v3, every default row whose checkout is not on the default branch is transitioned per PIN-02 and PIN-03 without user action, and state is saved at a new schema version.
+- [x] **MIGR-02**: Migration is idempotent and crash-safe: a crash part-way through reloads and finishes with the same result, and the v2 state file is kept as a backup.
+- [x] **MIGR-03**: A default row that cannot be transitioned (default branch unresolvable, branch held elsewhere, repository missing) is left as it is with the reason shown, and every other row still loads.
+- [x] **MIGR-04**: An older baude binary refuses v3 state with a clear message rather than misreading it.
 
 ### Default-branch resolution
 
@@ -52,15 +52,15 @@ None deferred; every proposed requirement was taken into v3.0.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PIN-01 | Phase 24 | Pending |
-| PIN-02 | Phase 24 | Pending |
-| PIN-03 | Phase 24 | Pending |
-| PIN-04 | Phase 24 | Pending |
-| PIN-05 | Phase 24 | Pending |
-| MIGR-01 | Phase 25 | Pending |
-| MIGR-02 | Phase 25 | Pending |
-| MIGR-03 | Phase 25 | Pending |
-| MIGR-04 | Phase 25 | Pending |
+| PIN-01 | Phase 24 | Complete |
+| PIN-02 | Phase 24 | Complete |
+| PIN-03 | Phase 24 | Complete |
+| PIN-04 | Phase 24 | Complete |
+| PIN-05 | Phase 24 | Complete |
+| MIGR-01 | Phase 25 | Complete |
+| MIGR-02 | Phase 25 | Complete |
+| MIGR-03 | Phase 25 | Complete |
+| MIGR-04 | Phase 25 | Complete |
 | DEFR-01 | Phase 23 | Complete |
 | DEFR-02 | Phase 23 | Complete |
 | DEFR-03 | Phase 23 | Complete |

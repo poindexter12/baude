@@ -19,8 +19,8 @@ use crate::app::{
     RemovalOrigin, SelId,
 };
 use crate::hierarchy::{
-    ActionKind, ActionView, LocalCheckoutRow, LocalRepositoryRow, LocalRow, LocalStandaloneRow,
-    LocalStatus,
+    ActionKind, ActionView, LocalCheckoutRow, LocalPendingDefaultRow, LocalRepositoryRow, LocalRow,
+    LocalStandaloneRow, LocalStatus,
 };
 use crate::remote::{RemoteInfo, REMOVAL_TIMEOUT};
 use crate::usage::human_cost;
@@ -488,6 +488,15 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, compact_rows: bool) {
                     selected_parent_line = current_parent_line;
                 }
             }
+            LocalRow::PendingDefault(pending) => {
+                let selected =
+                    app.selected_id == Some(SelId::PendingDefault(pending.repository_key));
+                if selected {
+                    selected_line = Some((lines.len(), lines.len()));
+                    selected_parent_line = current_parent_line;
+                }
+                pending_default_row(&mut lines, pending, selected, focused, width);
+            }
             LocalRow::Standalone(standalone) => {
                 current_parent_line = None;
                 let selected = app.selected_id == Some(SelId::Standalone(standalone.key));
@@ -676,6 +685,70 @@ fn pending_add_row(lines: &mut Vec<Line<'static>>, name: &str, focused: bool, wi
     lines.push(Line::from(spans));
 }
 
+/// The text after `default · ` on a pending default line: the dim state
+/// text for a not-created default, else the held or unresolved reason.
+const PENDING_NOT_CREATED: &str = "not created · enter to create";
+
+/// A repository's pending default line (plan 24-05): the gutter, `default`
+/// in the default role's style, the default branch when one is known, then
+/// dim state text, `not created · enter to create` for a not-created default
+/// or the reason for a held or unresolved one. The reason keeps its head when
+/// the line truncates it; `i` shows it whole.
+fn pending_default_row(
+    lines: &mut Vec<Line<'static>>,
+    row: &LocalPendingDefaultRow,
+    selected: bool,
+    focused: bool,
+    width: usize,
+) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let label_style = if selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    let mut spans = vec![
+        gutter(selected, focused),
+        Span::styled("default", label_style),
+        Span::styled(" · ", dim),
+    ];
+    if let Some(branch) = &row.branch {
+        let room = width.saturating_sub(Line::from(spans.clone()).width() + 4);
+        spans.push(Span::styled(
+            truncate(branch, room.max(1)),
+            Style::default().fg(Color::White),
+        ));
+        spans.push(Span::styled(" · ", dim));
+    }
+    let state = match row.state {
+        baude_core::default_row::DefaultState::NotCreated => PENDING_NOT_CREATED.to_string(),
+        _ => row.reason.clone().unwrap_or_default(),
+    };
+    let room = width.saturating_sub(Line::from(spans.clone()).width());
+    if let Some(text) = head_of(&state, room) {
+        spans.push(Span::styled(text, dim));
+    }
+    let mut line = Line::from(spans);
+    if selected {
+        let used = line.width();
+        line.spans
+            .push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        line = line.style(selection_bg());
+    }
+    lines.push(line);
+}
+
+/// `text` cut to `room` cells keeping its head, with `…` marking the cut;
+/// `None` when nothing fits.
+fn head_of(text: &str, room: usize) -> Option<String> {
+    if room == 0 || text.is_empty() {
+        return None;
+    }
+    wrap_text(text, room, 1).into_iter().next()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn checkout_row(
     lines: &mut Vec<Line<'static>>,
@@ -758,32 +831,65 @@ fn checkout_row(
     if compact {
         return;
     }
-    let role = match row.role {
-        CheckoutRole::Main => "main",
-        CheckoutRole::PrimaryDefault => "default",
-        CheckoutRole::ManagedBranch => "worktree",
+    // The shared render rule (`default_row::DefaultDescription`): only the
+    // checkout the default description names is labelled `default`, and it
+    // shows the description's branch, nothing when that is None, and its
+    // reason. A PrimaryDefault row the description does not name reads
+    // `main` at the main path and `worktree` elsewhere, so two default
+    // labels can never render.
+    let (role, role_style) = match (&row.default_detail, row.role) {
+        (Some(_), _) => ("default", Style::default().fg(Color::Cyan)),
+        (None, CheckoutRole::Main) => ("main", Style::default().fg(Color::Blue)),
+        (None, CheckoutRole::PrimaryDefault) if row.at_main_path => {
+            ("main", Style::default().fg(Color::Blue))
+        }
+        (None, CheckoutRole::PrimaryDefault | CheckoutRole::ManagedBranch) => {
+            ("worktree", Style::default().fg(Color::Magenta))
+        }
     };
-    let role_style = match row.role {
-        CheckoutRole::Main => Style::default().fg(Color::Blue),
-        CheckoutRole::PrimaryDefault => Style::default().fg(Color::Cyan),
-        CheckoutRole::ManagedBranch => Style::default().fg(Color::Magenta),
+    let reason = row
+        .default_detail
+        .as_ref()
+        .and_then(|detail| detail.reason.clone());
+    // A usable default's branch is its own, shown on the status line; a
+    // retained default with a reason shows the description's branch here,
+    // since its saved branch can be stale (review 24-07 cycle 2 HIGH).
+    let label = match (
+        row.default_detail
+            .as_ref()
+            .and_then(|d| d.branch.as_deref()),
+        &reason,
+    ) {
+        (Some(branch), Some(_)) => format!("{role} · {branch} · "),
+        _ => format!("{role} · "),
     };
-    if let Some(runtime_id) = row.runtime_id {
+    let dim = Style::default().fg(Color::DarkGray);
+    // A default with a reason shows the reason in place of the session
+    // chips: the user has to act on it before the default can be used.
+    if let (Some(runtime_id), None) = (row.runtime_id, &reason) {
         if let Some(session) = app.session(runtime_id) {
             let mut meta = meta_line(session, selected, focused, width);
-            meta.spans
-                .insert(2, Span::styled(format!("{role} · "), role_style));
+            meta.spans.insert(2, Span::styled(label, role_style));
             lines.push(meta);
             return;
         }
     }
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut meta = Line::from(vec![
+    let mut spans = vec![
         gutter(selected, focused),
         Span::styled("  ↳ ", dim),
-        Span::styled(format!("{role} · "), role_style),
-        Span::styled(state_text.to_string(), dim),
-    ]);
+        Span::styled(label, role_style),
+    ];
+    match &reason {
+        // The description's reason stands in for the row's own state text.
+        Some(reason) => {
+            let room = width.saturating_sub(Line::from(spans.clone()).width());
+            if let Some(text) = head_of(reason, room) {
+                spans.push(Span::styled(text, dim));
+            }
+        }
+        None => spans.push(Span::styled(state_text.to_string(), dim)),
+    }
+    let mut meta = Line::from(spans);
     if selected {
         let used = Line::from(meta.spans.clone()).width();
         meta.spans
@@ -1481,7 +1587,7 @@ fn tilde_path(p: &std::path::Path) -> String {
 /// Status bar: `hints │ ~/path ⎇ branch` with right-aligned session counts
 /// and rate-limit reset times. Transient messages take over the whole bar.
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    if let Some((msg, _)) = &app.message {
+    if let Some(msg) = app.status_text() {
         let line = Line::from(Span::styled(
             format!(" {msg}"),
             Style::default().fg(Color::Black).bg(Color::Yellow),
@@ -1502,7 +1608,24 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     // Selected session's full path + branch — too wide for the sidebar.
     if let Some(s) = app.selected() {
         let mut loc = format!(" │ {}", tilde_path(&s.cwd));
-        if let Some(b) = s.branch.as_deref().or(s.meta.git_branch.as_deref()) {
+        // The default row shows the description's branch in place of its
+        // own session branch, nothing when the description names none.
+        let default_branch = match app.selected_id {
+            Some(SelId::Checkout(key)) => {
+                app.hierarchy_rows().into_iter().find_map(|row| match row {
+                    LocalRow::Checkout(child) if child.key == key => {
+                        child.default_detail.map(|detail| detail.branch)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        let branch = match default_branch {
+            Some(branch) => branch,
+            None => s.branch.clone().or_else(|| s.meta.git_branch.clone()),
+        };
+        if let Some(b) = branch {
             loc.push_str(&format!(" ⎇ {b}"));
         }
         if used + cell_width(&loc) <= width {
@@ -1572,6 +1695,14 @@ fn action_status_hint(focus: Focus, view: Option<ActionView>, width: usize) -> &
             };
             if view.kind == ActionKind::Remote {
                 return "enter attach · r restart · x close · D remove* · ? help";
+            }
+            if view.kind == ActionKind::PendingDefault {
+                return match (view.creatable_default, width < 80) {
+                    (true, false) => "enter create default · ? help",
+                    (true, true) => "enter create · ? more",
+                    (false, false) => "i why · ? help",
+                    (false, true) => "i why · ? more",
+                };
             }
             // `r` on a repository parent, available or not, refreshes the
             // default branch (plan 23-06), ahead of any retry capability an
@@ -1790,7 +1921,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
         }
         Modal::ConfirmKill { id } => {
             let name = match id {
-                SelId::Repository(_) => None,
+                SelId::Repository(_) | SelId::PendingDefault(_) => None,
                 SelId::Checkout(key) => app
                     .selected_id
                     .filter(|selected| selected == id)
@@ -2087,7 +2218,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 } else {
                     format!("{child_count} checkouts · {running} running")
                 };
-                let lines = vec![
+                let mut lines = vec![
                     row(
                         "repository",
                         parent
@@ -2105,9 +2236,43 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                     ),
                     row("sessions", runtime_summary),
                     row("health", format!("{:?}", repository.health)),
-                    Line::raw(""),
-                    Line::from(Span::styled("  press any key to close", dim)),
                 ];
+                // The default slot as every surface describes it; `i` on a
+                // pending default shows its whole reason here.
+                if let Some(description) = app.default_description(repository.key) {
+                    use baude_core::default_row::DefaultState;
+                    let state = match description.state {
+                        DefaultState::Checkout => "checkout",
+                        DefaultState::NotCreated => "not created · enter to create",
+                        DefaultState::Held => "held",
+                        DefaultState::Unresolved => "unresolved",
+                        DefaultState::Removed => "removed from baude",
+                    };
+                    let value = match &description.branch {
+                        Some(branch) => format!("{branch} · {state}"),
+                        None => state.to_string(),
+                    };
+                    lines.push(row("default", value));
+                    if let Some(reason) = &description.reason {
+                        for (index, text) in wrap_text(reason, 56, 6).into_iter().enumerate() {
+                            lines.push(row(if index == 0 { "why" } else { "" }, text));
+                        }
+                    }
+                }
+                // Whether the v3 migration demoted this repository or left
+                // it as it was, and why, until its default changes. It sits
+                // on its own row whether or not a default line exists: a
+                // repository whose facts could not be gathered has none, and
+                // the one-row status bar cannot hold every reason (MIGR-03,
+                // D-IN01).
+                if let Some((kind, reason)) = app.migration_note(repository.key) {
+                    lines.push(row("migration", kind.label().to_string()));
+                    for (index, text) in wrap_text(reason, 56, 6).into_iter().enumerate() {
+                        lines.push(row(if index == 0 { "why" } else { "" }, text));
+                    }
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled("  press any key to close", dim)));
                 let rect = centered(area, 76, lines.len() as u16 + 2);
                 frame.render_widget(Clear, rect);
                 frame.render_widget(
@@ -2880,6 +3045,22 @@ pub(crate) fn remove_project_confirmation_lines(
     let hidden = rows.len().saturating_sub(scroll + max_rows);
     if hidden > 0 {
         lines.push(entry(&format!("+{hidden} more")));
+    }
+
+    // Removing the repository's default writes `suppress_primary`, which
+    // the rows and paths above cannot tell apart from an ordinary worktree
+    // removal, so it is said in its own section (review 24 iteration 2
+    // WR-01). `removal.js` shows the same words.
+    if !report.primary_suppressed.is_empty() {
+        heading(
+            &mut lines,
+            baude_core::removal::PRIMARY_SUPPRESSED_HEADING,
+            report.primary_suppressed.len(),
+        );
+        for key in &report.primary_suppressed {
+            lines.push(entry(&row_name(key)));
+        }
+        lines.push(entry(baude_core::removal::PRIMARY_SUPPRESSED_NOTE));
     }
 
     heading(&mut lines, "runtimes killed", report.runtimes_killed.len());
@@ -3909,9 +4090,16 @@ mod tests {
         }
 
         let selected = state.checkouts[0].key;
+        let default = state.checkouts[1].key;
         let _fixture = UiFixture::new("tracer-render");
         let mut app = App::new(Path::new("/tmp/not-a-repository").to_path_buf());
         app.install_hierarchy_state_for_test(state, HashMap::new());
+        // The default a transition decided: since review 24 WR-02 a role
+        // alone names no default.
+        app.set_default_row_for_test(
+            repository,
+            baude_core::default_row::DefaultRow::Checkout(default),
+        );
         app.selected_id = Some(SelId::Checkout(selected));
 
         let backend = TestBackend::new(100, 24);
@@ -4038,6 +4226,7 @@ mod tests {
                 persistence: PersistenceOutcome::Planned,
                 cleared: Vec::new(),
                 clearing_failures: Vec::new(),
+                primary_suppressed: Vec::new(),
             }
         }
 

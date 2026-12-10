@@ -7,6 +7,12 @@
 #   gate.sh           run the gate on this machine
 #   gate.sh --linux   run it in rust:1-bookworm as uid 1000, which is how the
 #                     Linux-only defects of v2.3 would have shown up before CI
+#   gate.sh --linux-tests <filterset>
+#                     run only `cargo nextest run -p baude-core -E <filterset>`
+#                     in that same image, as the same user, with the same
+#                     mounts and environment: proof of platform code on the
+#                     image's older Git without the whole gate, for a tree the
+#                     full gate cannot pass yet
 #
 # Every step runs unpiped and its own exit status decides the result: piping a
 # gate command into tail or grep reports the pipe's status and has already
@@ -20,16 +26,29 @@
 # Cargo state for the container lives under target/linux-gate so it never
 # mixes with the host build.
 #
+# GATE_LINUX_TARGET_DIR names the target directory inside the container, and
+# defaults to the bind-mounted /work/target/linux-gate/target. Set it to a
+# container-local path such as /tmp/linux-gate-target when the bind-mounted
+# default hits BL-15's E0463 race. A host CARGO_TARGET_DIR never reaches the
+# container. CARGO_HOME stays on the bind mount so the registry cache survives.
+#
 # Exit codes: 0 every step passed, 1 a step failed, 2 usage error.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
 
-if [[ "${1:-}" == "--linux" ]]; then
+# Build the Linux gate image and run `script` in it as uid 1000, with every
+# further argument as the script's positional parameters, so a caller's value
+# never becomes shell text. --linux and --linux-tests both go through here, so
+# their image, mounts and environment cannot drift apart.
+linux_container() {
+  local script="$1"
+  shift
   # A linked worktree's .git is a file naming the main checkout's git dir by
   # absolute path, so that dir is mounted at the same path or git cannot find
   # the repository inside the container.
+  local git_common
   git_common="$(cd "$(git rev-parse --git-common-dir)" && pwd)" || exit 2
   # The stock image lacks rustfmt and clippy, and uid 1000 cannot add them to
   # its root-owned toolchain, so they are baked into a local image; docker's
@@ -38,8 +57,8 @@ if [[ "${1:-}" == "--linux" ]]; then
   # image. Its major must stay equal to node-version in ci.yml. cargo-nextest
   # comes from its release archive, checked against the published sha256, at
   # the version ci.yml pins.
-  nextest_version=0.9.150
-  nextest_base="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-\$(uname -m)-unknown-linux-gnu"
+  local nextest_version=0.9.150
+  local nextest_base="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-\$(uname -m)-unknown-linux-gnu"
   printf '%s\n' \
     'FROM rust:1-bookworm' \
     'RUN rustup component add rustfmt clippy' \
@@ -51,14 +70,25 @@ if [[ "${1:-}" == "--linux" ]]; then
     -v "$git_common":"$git_common" \
     -e HOME=/work/target/linux-gate/home \
     -e CARGO_HOME=/work/target/linux-gate/cargo \
-    -e CARGO_TARGET_DIR=/work/target/linux-gate/target \
+    -e CARGO_TARGET_DIR="${GATE_LINUX_TARGET_DIR:-/work/target/linux-gate/target}" \
     -e RUSTUP_HOME=/usr/local/rustup \
     -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     baude-gate \
-    bash -c 'mkdir -p "$HOME" "$CARGO_HOME" && git config --global --add safe.directory /work && bash scripts/gate.sh'
-elif [[ $# -gt 0 ]]; then
-  echo "usage: gate.sh [--linux]" >&2
+    bash -c "mkdir -p \"\$HOME\" \"\$CARGO_HOME\" && git config --global --add safe.directory /work && $script" linux-gate "$@"
+}
+
+usage() {
+  echo "usage: gate.sh [--linux | --linux-tests <filterset>]" >&2
   exit 2
+}
+
+if [[ "${1:-}" == "--linux" ]]; then
+  linux_container 'bash scripts/gate.sh'
+elif [[ "${1:-}" == "--linux-tests" ]]; then
+  [[ $# -eq 2 && -n "$2" ]] || usage
+  linux_container 'cargo nextest run -p baude-core -E "$1"' "$2"
+elif [[ $# -gt 0 ]]; then
+  usage
 fi
 
 step() {

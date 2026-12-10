@@ -278,6 +278,13 @@ fn removal_refusal(
 }
 
 /// The 200 body of `POST /repositories/{key}/refresh-default`.
+///
+/// It reports the remote's answer, which is what was recorded. It is not the
+/// default row: `GET /rows` is authoritative for that, because the next
+/// default-row pass resolves offline over the refs this refresh recorded,
+/// the same refs the TUI's post-refresh transition reads (review 24-03
+/// cycle 2 HIGH), and the two can differ when a local branch of that name
+/// tracks another remote.
 #[derive(Serialize)]
 struct RefreshDefaultResponse {
     remote: String,
@@ -375,7 +382,6 @@ fn public_refresh_refusal(key: u64, failure: &RefreshFailure) -> (StatusCode, St
                 (StatusCode::SERVICE_UNAVAILABLE, error.public_message())
             }
             DefaultBranchUnavailable::UnsupportedCommand { .. }
-            | DefaultBranchUnavailable::DetachedMainHead
             | DefaultBranchUnavailable::UnbornMainHead { .. }
             | DefaultBranchUnavailable::NoCandidate { .. }
             | DefaultBranchUnavailable::MalformedMainHead { .. }
@@ -406,7 +412,10 @@ fn refresh_refusal(key: u64, failure: &RefreshFailure) -> axum::response::Respon
 /// await or a network call, and no reservation is held while the remote is
 /// asked, so removal and activation are never blocked by a slow remote.
 /// The daemon stores no default branch: nothing in its state changes and
-/// nothing is saved.
+/// nothing is saved. After the answer is recorded the repository's cached
+/// default row is dropped, so the next poll pass gathers it offline over the
+/// recorded refs; `GET /rows` is authoritative for the default row, and this
+/// response keeps reporting the remote's answer.
 async fn refresh_default(
     State(state): State<Shared>,
     Path(key): Path<u64>,
@@ -494,7 +503,14 @@ fn run_refresh_default(
         Err(_) => return refresh_refusal(key, &RefreshFailure::Unreadable),
     };
     match git::apply_default_branch_proposal(&fresh, &proposal) {
-        Ok(default) => Json(RefreshDefaultResponse::new(&default)).into_response(),
+        Ok(default) => {
+            // The refs just recorded may move the default row. The next
+            // default-row pass gathers offline over them, the refs the TUI's
+            // post-refresh transition reads, so both converge (review 24-03
+            // cycle 2 HIGH); this response stays the remote's answer.
+            lock(state).forget_default_row(target.repository);
+            Json(RefreshDefaultResponse::new(&default)).into_response()
+        }
         Err(error) => refresh_refusal(key, &RefreshFailure::Resolve(error)),
     }
 }
@@ -1936,6 +1952,9 @@ mod tests {
             crate::manager::lock(&fixture.shared).stored_observed_branch_for_test(fixture.main_key),
             Some(expected)
         );
+        let rows = rows_body(&fixture.app).await;
+        let main_row = rows_checkout_for_session(&rows, fixture.main_id);
+        assert_eq!(main_row["role"], "main", "{rows}");
         removal_teardown(&fixture.shared, &fixture.root);
     }
 
@@ -6101,8 +6120,9 @@ mod tests {
 
     /// The field names the `GET /rows` wire contract pins for a repository
     /// parent entry, sorted.
-    const ROWS_REPOSITORY_FIELDS: [&str; 5] = [
+    const ROWS_REPOSITORY_FIELDS: [&str; 6] = [
         "checkouts",
+        "default",
         "display_name",
         "health",
         "path",
@@ -6518,8 +6538,11 @@ mod tests {
         let main_row = rows_checkout_for_session(&rows, fixture.main_id);
         let worktree_row = rows_checkout_for_session(&rows, fixture.worktree_id);
         assert_eq!(main_row["path"], main_path.to_str().unwrap());
+        // 21-09 role pin, as phase 24 changes it: the checkout at the
+        // repository path on the default branch is the default row after
+        // admission's transition, and never a managed branch.
         assert_eq!(
-            main_row["role"], "main",
+            main_row["role"], "primary_default",
             "21-09 role pin: the checkout at the repository path was served as {}",
             main_row["role"]
         );
@@ -6781,8 +6804,11 @@ mod tests {
         for entry in checkouts {
             assert_eq!(entry["path"], repo.to_str().unwrap(), "{entry}");
         }
-        let (mains, others): (Vec<_>, Vec<_>) =
-            checkouts.iter().partition(|entry| entry["role"] == "main");
+        // Phase 24: the first is the default row after admission's
+        // transition, which holds the main role for the second admission.
+        let (mains, others): (Vec<_>, Vec<_>) = checkouts
+            .iter()
+            .partition(|entry| entry["role"] == "primary_default");
         assert_eq!(mains.len(), 1, "{rows}");
         assert_eq!(others.len(), 1, "{rows}");
         let other = others[0];
@@ -9307,7 +9333,9 @@ mod tests {
         let main_row = rows_checkout_for_session(&rows, main_id);
         let worktree_row = rows_checkout_for_session(&rows, worktree_id);
         assert_eq!(main_row["path"], clone.to_str().unwrap(), "{main_row}");
-        assert_eq!(main_row["role"], "main", "{main_row}");
+        // Phase 24: admission runs the default-row transition, so the main
+        // checkout on the default branch is the repository's default row.
+        assert_eq!(main_row["role"], "primary_default", "{main_row}");
         assert_eq!(worktree_row["managed_by_baude"], true, "{worktree_row}");
         let target = serde_json::json!({ "repository": repositories[0]["repository_key"] });
         assert_eq!(main_row["repository_key"], target["repository"]);
@@ -10351,6 +10379,3043 @@ mod tests {
             assert!(body.contains("was removed"), "{body}");
             assert!(!body.contains("git fetch"), "{body}");
             assert_eq!(recorded_origin_head(&fixture.repo_path), None);
+        }
+
+        /// Review 24-03 MEDIUM: a refresh that moves origin/HEAD makes the
+        /// next poll pass move the default row to the corrected branch.
+        #[tokio::test]
+        async fn default_row_refresh_default_moves_the_default_on_the_next_poll() {
+            let fixture = refresh_fixture("default-refresh-moves").await;
+            let repo = &fixture.repo_path;
+            record_origin_main(repo);
+            git(repo, &["switch", "-c", "release"]);
+            git(repo, &["push", "-u", "origin", "release"]);
+            git(repo, &["switch", "main"]);
+            super::default_row_api::poll(&fixture.shared);
+            git(
+                &fixture.origin,
+                &["symbolic-ref", "HEAD", "refs/heads/release"],
+            );
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+            let json = ok_json(status, &body);
+            assert_eq!(json["branch"], "release", "{body}");
+            assert_eq!(super::default_row_api::poll(&fixture.shared), 1);
+            let parent = super::default_row_api::only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "release", "{parent}");
+        }
+
+        /// Review 24-03 cycle 2 HIGH, orchestrator ruling: after a refresh
+        /// the next pass resolves offline over the recorded refs and serves
+        /// the branch the TUI computes from them, before and after a switch.
+        #[tokio::test]
+        async fn default_row_refresh_default_converges_with_the_offline_resolution() {
+            let fixture = refresh_fixture("default-refresh-converges").await;
+            let repo = &fixture.repo_path;
+            let fork = fixture.root.join("fork.git");
+            std::fs::create_dir_all(&fork).unwrap();
+            git(&fork, &["init", "--bare", "-q", "-b", "develop"]);
+            let fork_url = fork.to_str().unwrap();
+            git(repo, &["push", "-q", fork_url, "HEAD:refs/heads/develop"]);
+            git(repo, &["push", "-q", fork_url, "HEAD:refs/heads/release"]);
+            git(repo, &["remote", "add", "fork", fork_url]);
+            git(repo, &["fetch", "-q", "fork"]);
+            git(repo, &["remote", "set-head", "fork", "develop"]);
+            git(repo, &["branch", "-q", "release"]);
+            git(
+                repo,
+                &[
+                    "branch",
+                    "-q",
+                    "--set-upstream-to",
+                    "fork/release",
+                    "release",
+                ],
+            );
+            git(
+                repo,
+                &["push", "-q", "origin", "release:refs/heads/release"],
+            );
+            git(
+                &fixture.origin,
+                &["symbolic-ref", "HEAD", "refs/heads/release"],
+            );
+
+            let (status, body) = refresh(&fixture.app, fixture.key).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            super::default_row_api::poll(&fixture.shared);
+            let snapshot = baude_core::git::discover_repository(repo).unwrap();
+            let independent = baude_core::default_row::gather_default_facts(
+                &snapshot.main_worktree,
+                &snapshot.common_dir,
+            )
+            .expect("gather after the refresh")
+            .default
+            .expect("resolves after the refresh");
+            let parent = super::default_row_api::only_repository(&fixture.app).await;
+            assert_eq!(
+                parent["default"]["branch"],
+                independent.local_branch.as_str(),
+                "{parent}"
+            );
+
+            git(repo, &["switch", "-q", "-c", "other"]);
+            super::default_row_api::poll(&fixture.shared);
+            let parent = super::default_row_api::only_repository(&fixture.app).await;
+            assert_eq!(
+                parent["default"]["branch"],
+                independent.local_branch.as_str(),
+                "{parent}"
+            );
+        }
+    }
+
+    /// The default row in the daemon (phase 24 plan 06): the shared
+    /// default-row rule runs in the daemon's poll pass, at admission, reopen
+    /// and removal, and `GET /rows` serves its description.
+    mod migration_api {
+        use super::default_row_api::{
+            baude_made_default, checkout_entry, close_session, default_row_fixture,
+            default_row_fixture_with, only_repository, poll, saved_checkout, DefaultRowFixture,
+        };
+        use super::*;
+        use baude_core::repository::{CheckoutRole, RepositoryKey, RepositoryState, SavedCheckout};
+
+        /// MIGR-01 tracer, daemon: a `daemon-state` file v2.9.0 left behind,
+        /// its default main checkout followed onto a feature branch by a
+        /// real `git switch`, is migrated by a fresh daemon's restore: raw
+        /// schema 4, the backup byte-equal to the v2 bytes, and `GET /rows`
+        /// shows the checkout as Main on its branch with the default not
+        /// created.
+        #[tokio::test]
+        async fn migration_tracer_daemon_restore_saves_schema_4() {
+            let fixture = default_row_fixture("migration-tracer-daemon");
+            let clone = fixture.clone_path();
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let state_file = removal_state_file(&fixture.root, &fixture.workspace);
+            let mut state = baude_core::persist::load_current_at(
+                &fixture.root,
+                &fixture.workspace.state_file("daemon-state"),
+            )
+            .expect("the daemon saved its state")
+            .state;
+            baude_core::testing::drift_like_v2(&mut state);
+            let rewritten = baude_core::testing::write_schema3_state(&state_file, &state);
+
+            let mut restored = Manager::new(REMOVAL_AGENT_CMD.into(), true);
+            restored.persist_at_for_test(&fixture.root, &fixture.workspace, None);
+            restored.restore_at(&fixture.root, &fixture.workspace);
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let backup = std::fs::read(baude_core::persist::backup_path_for(&state_file)).ok();
+            let shared: Shared = Arc::new(Mutex::new(restored));
+            let app = super::super::router(Arc::clone(&shared));
+            poll(&shared);
+            let parent = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(raw, 4);
+            assert_eq!(backup, Some(rewritten), "the backup holds the v2 bytes");
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// Criterion 1, daemon, on the `git init` shape: a repository pushed
+        /// with `push -u` and no `refs/remotes/origin/HEAD`, its default main
+        /// checkout followed onto a feature branch by a real `git switch` the
+        /// v2 way, is migrated by a fresh daemon's restore. The transition is
+        /// attributed to the migration itself through the report recorded at
+        /// the migration boundary, and the first `GET /rows`, read before any
+        /// poll, already serves it. Disk and Git agree, and a later poll
+        /// changes neither the response nor the saved row.
+        #[tokio::test]
+        async fn migration_tracer_daemon_restore_on_an_init_repository() {
+            let fixture = default_row_fixture_with(
+                "migration-tracer-daemon-init",
+                baude_core::testing::default_row_pushed,
+            );
+            let clone = fixture.clone_path();
+            let refs = baude_core::testing::branch_heads(&clone);
+            assert!(
+                !refs
+                    .lines()
+                    .any(|line| line.starts_with("refs/remotes/origin/HEAD ")),
+                "the pushed shape records no origin/HEAD: {refs}"
+            );
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, v2, _) = rewrite_like_v2(&fixture);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            let heads = baude_core::testing::branch_heads(&clone);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            let first = only_repository(&app).await;
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let backup = std::fs::read(baude_core::persist::backup_path_for(&state_file)).ok();
+            let saved_first = saved_checkout(&fixture, key);
+            let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+            let heads_after = baude_core::testing::branch_heads(&clone);
+            let polled = poll(&shared);
+            let second = only_repository(&app).await;
+            let saved_second = saved_checkout(&fixture, key);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            // At the migration boundary, before recovery, reopen and save.
+            let (report, status) = boundary.expect("the migration arm recorded its report");
+            assert!(!status.blocked && !status.dirty, "{status:?}");
+            assert_eq!(report.degraded, None, "{report:?}");
+            assert_eq!(report.repositories.len(), 1, "{report:?}");
+            assert_eq!(
+                report.repositories[0].outcome,
+                baude_core::migration::RepositoryMigration::Moved(
+                    baude_core::default_row::DefaultRow::NotCreated {
+                        branch: "main".into()
+                    }
+                ),
+                "{report:?}"
+            );
+            let migrated = report
+                .state
+                .checkouts
+                .iter()
+                .find(|row| row.key == key)
+                .expect("the migrated state keeps the admitted row");
+            assert_eq!(migrated.role, CheckoutRole::Main);
+            assert_eq!(
+                migrated.observed_branch.as_deref(),
+                Some("refs/heads/claude/deps-sweep-in-range")
+            );
+
+            // The first response, read before any poll.
+            let entry = checkout_entry(&first, key);
+            assert_eq!(entry["role"], "main", "{first}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{first}");
+            assert_eq!(first["default"]["state"], "not_created", "{first}");
+            assert_eq!(first["default"]["branch"], "main", "{first}");
+
+            // Disk and Git.
+            assert_eq!(raw, 4);
+            assert_eq!(backup, Some(v2), "the backup holds the v2 bytes");
+            assert_eq!(saved_first.role, CheckoutRole::Main);
+            assert_eq!(
+                saved_first.observed_branch.as_deref(),
+                Some("refs/heads/claude/deps-sweep-in-range")
+            );
+            assert_eq!(
+                porcelain_after, porcelain,
+                "the restore changed no worktree"
+            );
+            assert_eq!(heads_after, heads, "the restore created or moved no ref");
+
+            // Idempotence: a later poll changes nothing.
+            assert_eq!(polled, 0, "the migrated repository needed no poll change");
+            assert_eq!(checkout_entry(&second, key), entry, "{second}");
+            assert_eq!(second["default"], first["default"], "{second}");
+            assert_eq!(saved_second, saved_first);
+        }
+
+        /// The state the fixture's daemon last saved, rewritten the way a
+        /// running v2.9.0 left it after whatever `git switch` the test made:
+        /// followed by v2 and written at schema 3. Returns the state file, the
+        /// v2 bytes and the v2 state.
+        fn rewrite_like_v2(fixture: &DefaultRowFixture) -> (PathBuf, Vec<u8>, RepositoryState) {
+            rewrite_like_v2_with(fixture, |_| {})
+        }
+
+        /// [`rewrite_like_v2`] with `edit` applied to the saved state first,
+        /// the way a crash or a v2 action left it.
+        fn rewrite_like_v2_with(
+            fixture: &DefaultRowFixture,
+            edit: impl FnOnce(&mut RepositoryState),
+        ) -> (PathBuf, Vec<u8>, RepositoryState) {
+            let state_file = removal_state_file(&fixture.root, &fixture.workspace);
+            let mut state = baude_core::persist::load_current_at(
+                &fixture.root,
+                &fixture.workspace.state_file("daemon-state"),
+            )
+            .expect("the daemon saved its state")
+            .state;
+            edit(&mut state);
+            baude_core::testing::drift_like_v2(&mut state);
+            let v2 = baude_core::testing::write_schema3_state(&state_file, &state);
+            (state_file, v2, state)
+        }
+
+        /// A fresh persisting daemon over the fixture's root, `configure`d
+        /// before its `restore_at`, wrapped in a router. Returns how many
+        /// sessions restore brought back.
+        fn restored_daemon(
+            fixture: &DefaultRowFixture,
+            configure: impl FnOnce(&mut Manager),
+        ) -> (usize, Shared, Router) {
+            let mut restored = Manager::new(REMOVAL_AGENT_CMD.into(), true);
+            restored.persist_at_for_test(&fixture.root, &fixture.workspace, None);
+            configure(&mut restored);
+            let count = restored.restore_at(&fixture.root, &fixture.workspace);
+            let shared: Shared = Arc::new(Mutex::new(restored));
+            let app = super::super::router(Arc::clone(&shared));
+            (count, shared, app)
+        }
+
+        /// The migration lines the daemon logged.
+        fn migration_lines(shared: &Shared) -> Vec<String> {
+            crate::manager::lock(shared)
+                .default_row_log_for_test()
+                .into_iter()
+                .filter(|line| line.starts_with("state migration: "))
+                .collect()
+        }
+
+        /// How many gathers one poll pass makes, counted at the poll's
+        /// `Gathering` hook, which fires before every gather. The gate is
+        /// released at once, so the pass never parks.
+        fn gathers_in_one_pass(shared: &Shared) -> usize {
+            let pause = crate::manager::lock(shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            pause.release();
+            poll(shared);
+            pause.entered()
+        }
+
+        /// MIGR-01, review L107@fdd35d1: a v3 daemon started on a v2 file
+        /// whose default main checkout was followed onto a feature branch
+        /// serves the moved default on its very first `GET /rows`, with no
+        /// poll pass run. The next pass makes no repeat gather for the
+        /// freshly seeded, unchanged repository, and still gathers it once
+        /// its HEAD changes. The daemon logs exactly one migration line.
+        #[tokio::test]
+        async fn migration_rows_are_right_on_the_first_request() {
+            let fixture = default_row_fixture("migration-rows-first");
+            let clone = fixture.clone_path();
+            let (_id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, _, _) = rewrite_like_v2(&fixture);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let parent = only_repository(&app).await;
+            let unchanged_gathers = gathers_in_one_pass(&shared);
+            git(&clone, &["switch", "-q", "-c", "topic"]);
+            let changed_gathers = gathers_in_one_pass(&shared);
+            let lines = migration_lines(&shared);
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let (report, status) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(report.moved(), 1);
+            assert!(!status.blocked && !status.dirty, "{status:?}");
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "claude/deps-sweep-in-range", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            assert!(parent.get("migration").is_none(), "{parent}");
+            assert_eq!(
+                unchanged_gathers, 0,
+                "the freshly seeded, unchanged repository was gathered again"
+            );
+            assert_eq!(
+                changed_gathers, 1,
+                "a changed HEAD fingerprint is still gathered"
+            );
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "state migration: moved 1 default row to their default branch; backup at {}",
+                    baude_core::persist::backup_path_for(&state_file).display()
+                )]
+            );
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+        }
+
+        /// The `GET /rows` repository entry whose display name is `name`.
+        fn repository_named(rows: &serde_json::Value, name: &str) -> serde_json::Value {
+            rows["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["display_name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no repository {name} in {rows}"))
+        }
+
+        /// `repository`'s rows in `state`, in order.
+        fn rows_of(state: &RepositoryState, repository: RepositoryKey) -> Vec<SavedCheckout> {
+            state
+                .checkouts
+                .iter()
+                .filter(|checkout| checkout.repository_key == repository)
+                .cloned()
+                .collect()
+        }
+
+        /// A real `git clone` of the fixture's upstream at `<root>/<name>`,
+        /// inside the fixture's redirect, as discovery reports its path.
+        fn sibling_clone(fixture: &DefaultRowFixture, name: &str) -> PathBuf {
+            let clone = fixture.root.join(name);
+            git(
+                &fixture.root,
+                &[
+                    "clone",
+                    "-q",
+                    fixture.topology.origin.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
+            );
+            clone.canonicalize().unwrap()
+        }
+
+        /// MIGR-01, PIN-03 carried: a daemon-made default worktree that v2
+        /// followed to `gsd/v2.3-milestone-close`, after the main checkout
+        /// went back to `main`, is served after restore as a baude-made
+        /// managed branch whose folder a removal deletes, and the main
+        /// checkout is the default. Restore creates and moves no worktree.
+        #[tokio::test]
+        async fn migration_shapes_daemon_made_default_becomes_removable() {
+            let made = baude_made_default("migration-shapes-made").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            // The user also works in the main checkout, on `feature`.
+            let (_, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            assert_eq!(
+                checkout_entry(&only_repository(&fixture.app).await, main_key)["role"],
+                "main"
+            );
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &made.path,
+                &["switch", "-q", "-c", "gsd/v2.3-milestone-close"],
+            );
+            git(&clone, &["switch", "-q", "main"]);
+            rewrite_like_v2(fixture);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+
+            let (_, shared, app) = restored_daemon(fixture, |_| {});
+            let parent = only_repository(&app).await;
+            let porcelain_after = baude_core::testing::worktree_porcelain(&clone);
+            let report = preview_report(&app, made.key).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let made_entry = checkout_entry(&parent, made.key);
+            assert_eq!(made_entry["role"], "managed_branch", "{parent}");
+            assert_eq!(made_entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(made_entry["branch"], "gsd/v2.3-milestone-close", "{parent}");
+            let main_entry = checkout_entry(&parent, main_key);
+            assert_eq!(main_entry["role"], "primary_default", "{parent}");
+            assert_eq!(main_entry["branch"], "main", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            assert!(parent.get("migration").is_none(), "{parent}");
+            let deleted = report_paths(&report, "paths_deleted");
+            assert!(
+                deleted.contains(&made.path.display().to_string()),
+                "{report}"
+            );
+            assert_eq!(porcelain_after, porcelain, "restore changed no worktree");
+        }
+
+        /// MIGR-03, D-HELD, D-LEFT, review L113@82942f6: one v2 file with a
+        /// healthy drifted repository, a repository whose default another
+        /// workspace holds, and a repository whose main folder was moved
+        /// away while its checkout was active. The migration leaves the
+        /// missing one's rows exactly as the source held them; ordinary
+        /// restore then records the missing folder on the row without
+        /// deleting it, the healthy session runs, the held default carries
+        /// its reason, and the one log line names both left repositories.
+        #[tokio::test]
+        async fn migration_shapes_left_repositories_are_named_and_the_healthy_one_works() {
+            let fixture = default_row_fixture("migration-shapes-left");
+            let healthy = fixture.clone_path();
+            let held = sibling_clone(&fixture, "held");
+            let missing = sibling_clone(&fixture, "missing");
+            let (_, healthy_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &healthy, None).await;
+            admit_removal_session(&fixture.shared, &fixture.app, &held, None).await;
+            let (missing_id, missing_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &missing, None).await;
+            {
+                let mut manager = crate::manager::lock(&fixture.shared);
+                manager.session_id_for_test(missing_id, "resume-missing");
+                manager.save();
+                manager.kill_all_and_reap_for_test();
+            }
+
+            git(
+                &healthy,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            git(&held, &["switch", "-q", "-c", "feature"]);
+            // `<managed root>/<active workspace>/probe`, so two levels up is
+            // the managed root another workspace's worktrees live under.
+            let ours = baude_core::testing::managed_worktree_dir("probe");
+            let holder = ours
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("other/repository-1/primary-1");
+            std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+            git(
+                &held,
+                &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+            );
+            let (state_file, _, source) = rewrite_like_v2(&fixture);
+            let moved_aside = fixture.root.join("missing-moved-aside");
+            std::fs::rename(&missing, &moved_aside).unwrap();
+            let source_row = source
+                .checkouts
+                .iter()
+                .find(|row| row.key == missing_key)
+                .cloned()
+                .expect("the missing checkout is in the source");
+            assert!(
+                matches!(
+                    source_row.lifecycle(),
+                    baude_core::repository::CheckoutLifecycle::Active
+                        | baude_core::repository::CheckoutLifecycle::Running(_)
+                ),
+                "the missing checkout is active, so reopen runs for it: {:?}",
+                source_row.lifecycle()
+            );
+            assert_eq!(
+                source_row.session.resume_id.as_deref(),
+                Some("resume-missing")
+            );
+            let missing_repository = source_row.repository_key;
+
+            let (restored, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let sessions = body_json(app.clone().oneshot(get("/sessions")).await.unwrap()).await;
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let saved = saved_checkout(&fixture, missing_key);
+
+            // At the migration boundary.
+            let (report, _) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(
+                rows_of(&report.state, missing_repository),
+                rows_of(&source, missing_repository),
+                "the migration left the missing repository's rows as the source held them"
+            );
+            let outcome = &report
+                .repositories
+                .iter()
+                .find(|migrated| migrated.repository == missing_repository)
+                .expect("the missing repository was looked at")
+                .outcome;
+            assert!(
+                matches!(
+                    outcome,
+                    baude_core::migration::RepositoryMigration::Left { row: None, .. }
+                ),
+                "{outcome:?}"
+            );
+
+            // After the whole restore.
+            assert!(restored >= 1, "restore brought back {restored}");
+            let healthy_path = healthy.display().to_string();
+            assert!(
+                sessions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|session| session["cwd"] == healthy_path.as_str()),
+                "the healthy session runs: {sessions}"
+            );
+            let healthy_entry = repository_named(&rows, "clone");
+            assert!(healthy_entry.get("migration").is_none(), "{healthy_entry}");
+            assert_eq!(
+                checkout_entry(&healthy_entry, healthy_key)["role"],
+                "main",
+                "{healthy_entry}"
+            );
+            let held_entry = repository_named(&rows, "held");
+            assert_eq!(held_entry["default"]["state"], "held", "{held_entry}");
+            assert_eq!(held_entry["default"]["branch"], "main", "{held_entry}");
+            let held_reason = held_entry["default"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(held_reason.contains("workspace other"), "{held_reason}");
+            assert_eq!(held_entry["migration"]["state"], "demoted", "{held_entry}");
+            let held_note = held_entry["migration"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                held_note.starts_with("the default branch main is held: ")
+                    && held_note.contains("workspace other"),
+                "{held_entry}"
+            );
+            let missing_entry = repository_named(&rows, "missing");
+            assert_eq!(
+                missing_entry["migration"]["state"], "left",
+                "{missing_entry}"
+            );
+            let left_reason = missing_entry["migration"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                left_reason.contains("cannot inspect the saved main worktree with Git"),
+                "{missing_entry}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            let missing_view = checkout_entry(&missing_entry, missing_key);
+            assert_eq!(
+                missing_view["session_id"],
+                serde_json::Value::Null,
+                "{missing_entry}"
+            );
+            assert_eq!(saved.key, source_row.key);
+            assert_eq!(saved.session.name, source_row.session.name);
+            assert_eq!(saved.session.branch, source_row.session.branch);
+            assert_eq!(saved.observed_path, source_row.observed_path);
+            assert_eq!(saved.session.resume_id, source_row.session.resume_id);
+            assert_ne!(
+                saved.health(),
+                &baude_core::repository::CheckoutHealth::Available,
+                "ordinary restore records the missing folder on the row: {saved:?}"
+            );
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            let line = &lines[0];
+            assert!(
+                line.starts_with(
+                    "state migration: moved 1 default row; demoted 1; left 1 as it was; backup at "
+                ),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!(
+                    "backup at {}",
+                    baude_core::persist::backup_path_for(&state_file).display()
+                )),
+                "{line}"
+            );
+            assert!(
+                line.contains("; demoted held: the default branch main is held: ")
+                    && line.contains(&held_reason),
+                "{line}"
+            );
+            assert!(
+                line.contains("; left missing: cannot inspect the saved main worktree with Git"),
+                "{line}"
+            );
+            assert!(!line.contains("fatal:"), "{line}");
+            assert!(moved_aside.exists() && !missing.exists());
+        }
+
+        /// MIGR-03, D-LEFT, review L106@fdd35d1: a repository the migration
+        /// left with no default row, whose checkout was stopped by the user
+        /// so it never enters reopen, carries its reason on the very first
+        /// `GET /rows`, and loses it once a default is published for it.
+        #[tokio::test]
+        async fn migration_rows_left_inactive_repository_shows_its_reason_until_a_default_is_published(
+        ) {
+            let fixture = default_row_fixture("migration-rows-left-inactive");
+            let clone = fixture.clone_path();
+            let (id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            close_session(&fixture.app, id).await;
+            assert_eq!(
+                saved_checkout(&fixture, key).lifecycle(),
+                &baude_core::repository::CheckoutLifecycle::Inactive,
+                "the stopped checkout never enters reopen"
+            );
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            rewrite_like_v2(&fixture);
+            let aside = fixture.root.join("clone-moved-aside");
+            std::fs::rename(&clone, &aside).unwrap();
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let first = only_repository(&app).await;
+            std::fs::rename(&aside, &clone).unwrap();
+            let mut published = 0;
+            for _ in 0..5 {
+                published += poll(&shared);
+                if published > 0 {
+                    break;
+                }
+            }
+            let after = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(first["default"], serde_json::Value::Null, "{first}");
+            assert_eq!(
+                first["migration"],
+                serde_json::json!({
+                    "state": "left",
+                    "reason": "cannot inspect the saved main worktree with Git",
+                }),
+                "{first}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            assert!(
+                published > 0,
+                "a default was published once the folder came back"
+            );
+            assert_ne!(after["default"], serde_json::Value::Null, "{after}");
+            assert!(after.get("migration").is_none(), "{after}");
+        }
+
+        /// IN-01, D-IN01, review 26-02 LOW: a removed default the v2 file
+        /// still followed onto a feature branch is demoted by the migration,
+        /// and the very first `GET /rows`, read before any poll, serves the
+        /// removed default, which names no branch, beside a `demoted` note
+        /// that says why.
+        #[tokio::test]
+        async fn migration_rows_removed_default_is_served_as_demoted() {
+            let fixture = default_row_fixture("migration-rows-removed");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            // The user removed a default checkout from baude earlier; the
+            // shared store records it as the repository's removed primary.
+            baude_core::suppression::suppress_primary(
+                &baude_core::persist::config_dir(),
+                &fixture.root.join("old-default"),
+                &fixture.topology.common_dir,
+                1,
+            )
+            .unwrap();
+            rewrite_like_v2_with(&fixture, |_| {});
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let body = String::from_utf8(rows_bytes(&app).await).unwrap();
+            let parent = only_repository(&app).await;
+            let boundary = crate::manager::lock(&shared).last_migration_for_test();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+            assert_eq!(
+                parent["default"]["branch"],
+                serde_json::Value::Null,
+                "{parent}"
+            );
+            assert_eq!(
+                parent["migration"],
+                serde_json::json!({
+                    "state": "demoted",
+                    "reason": "the default checkout was removed from baude",
+                }),
+                "{parent}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+            let (report, _) = boundary.expect("the migration arm recorded its report");
+            assert_eq!(report.repositories.len(), 1, "{:?}", report.repositories);
+            assert!(
+                matches!(
+                    &report.repositories[0].outcome,
+                    baude_core::migration::RepositoryMigration::Demoted {
+                        row: baude_core::default_row::DefaultRow::Removed,
+                        ..
+                    }
+                ),
+                "{:?}",
+                report.repositories[0].outcome
+            );
+        }
+
+        /// IN-01, review 26-02 MEDIUM: the daemon keeps a demoted note while
+        /// a poll republishes the same held default, so a phone opened after
+        /// the first 30 second recheck still sees it, and drops it once a
+        /// poll publishes a different default for the repository.
+        #[tokio::test]
+        async fn migration_rows_demoted_note_survives_an_unchanged_poll() {
+            let fixture = default_row_fixture("migration-rows-demoted-lifetime");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            // `<managed root>/<active workspace>/probe`, so two levels up is
+            // the managed root another workspace's worktrees live under.
+            let ours = baude_core::testing::managed_worktree_dir("probe");
+            let holder = ours
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("other/repository-1/primary-1");
+            std::fs::create_dir_all(holder.parent().unwrap()).unwrap();
+            git(
+                &clone,
+                &["worktree", "add", "-q", holder.to_str().unwrap(), "main"],
+            );
+            rewrite_like_v2(&fixture);
+
+            let (_, shared, app) = restored_daemon(&fixture, |_| {});
+            let first = only_repository(&app).await;
+            let (report, _) = crate::manager::lock(&shared)
+                .last_migration_for_test()
+                .expect("the migration arm recorded its report");
+            let held = report.repositories[0].repository;
+            let seeded_at = crate::manager::lock(&shared)
+                .default_checked_at_for_test(held)
+                .expect("the migration seeded the cache");
+            crate::manager::lock(&shared).forget_default_row(held);
+            let republished = poll(&shared);
+            let rechecked_at = crate::manager::lock(&shared)
+                .default_checked_at_for_test(held)
+                .expect("the cache entry is kept");
+            let kept = only_repository(&app).await;
+
+            git(
+                &clone,
+                &["worktree", "remove", "--force", holder.to_str().unwrap()],
+            );
+            let mut published = 0;
+            for _ in 0..5 {
+                crate::manager::lock(&shared).forget_default_row(held);
+                published += poll(&shared);
+                if only_repository(&app).await["default"]["state"] != "held" {
+                    break;
+                }
+            }
+            let after = only_repository(&app).await;
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(first["default"]["state"], "held", "{first}");
+            assert_eq!(first["migration"]["state"], "demoted", "{first}");
+            assert_eq!(republished, 1, "the poll republished the held default");
+            assert!(
+                rechecked_at > seeded_at,
+                "the poll republished the held default: {rechecked_at} > {seeded_at}"
+            );
+            assert_eq!(kept["default"], first["default"], "{kept}");
+            assert_eq!(
+                kept["migration"], first["migration"],
+                "an unchanged poll keeps the demoted note: {kept}"
+            );
+            assert!(published > 0, "a different default was published");
+            assert_ne!(after["default"]["state"], "held", "{after}");
+            assert!(after.get("migration").is_none(), "{after}");
+        }
+
+        /// D-SHARED: the daemon migrates only its own file. The TUI's
+        /// `state-<ws>.json` at schema 3 in the same directory stays
+        /// byte-equal and gets no backup.
+        #[tokio::test]
+        async fn migration_own_file_leaves_the_tui_state_alone() {
+            let fixture = default_row_fixture("migration-own-file-daemon");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            let (state_file, v2, _) = rewrite_like_v2(&fixture);
+            let tui_file = fixture.root.join(fixture.workspace.state_file("state"));
+            // A v2 TUI's own schema 3 file: the same v2.8.1 bytes shape.
+            std::fs::write(&tui_file, &v2).unwrap();
+
+            let (_, shared, _) = restored_daemon(&fixture, |_| {});
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&tui_file).ok(), Some(v2));
+            assert!(
+                !baude_core::persist::backup_path_for(&tui_file).exists(),
+                "no TUI backup"
+            );
+        }
+
+        /// The Task 1 shape: the clone admitted through `POST /sessions`, its
+        /// runtimes reaped, then `git switch -c claude/deps-sweep-in-range`
+        /// and the saved state rewritten the way v2 left it, `edit`ed first.
+        /// Returns the state file, the v2 bytes and the v2 state.
+        async fn drifted_v2_daemon_file(
+            fixture: &DefaultRowFixture,
+            edit: impl FnOnce(&mut RepositoryState),
+        ) -> (PathBuf, Vec<u8>, RepositoryState) {
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            crate::manager::lock(&fixture.shared).kill_all_and_reap_for_test();
+            git(
+                &clone,
+                &["switch", "-q", "-c", "claude/deps-sweep-in-range"],
+            );
+            rewrite_like_v2_with(fixture, edit)
+        }
+
+        /// The ending of a migration failure that left the file at schema 3.
+        fn still_schema3_ending(source: &Path) -> String {
+            format!(
+                "; {} is still at schema 3 and the next start retries the migration",
+                source.display()
+            )
+        }
+
+        const UNCONFIRMED_ENDING: &str = "; restart bauded to load the state file as it is on disk";
+
+        /// Whether any row of `state` holds a pending or recovering activation.
+        fn has_pending_activation(state: &RepositoryState) -> bool {
+            state.checkouts.iter().any(|row| {
+                matches!(
+                    row.health(),
+                    baude_core::repository::CheckoutHealth::Unavailable(
+                        baude_core::repository::UnavailableCause::PendingActivation { .. }
+                            | baude_core::repository::UnavailableCause::ActivationRecovery { .. }
+                    )
+                )
+            })
+        }
+
+        /// `GET /sessions` as a JSON array.
+        async fn sessions_of(app: &Router) -> Vec<serde_json::Value> {
+            body_json(app.clone().oneshot(get("/sessions")).await.unwrap())
+                .await
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// MIGR-02, D-CRASH, D-KEEP, RESEARCH Pitfall 1, review L101@2c4a1bd
+        /// and L36@2c4a1bd: a migration write that fails before replacement,
+        /// with a real pending activation in the v2 file and a fault only the
+        /// migration's write can consume, leaves the v2 file byte-equal ahead
+        /// of every recovery, publishes the backup first, blocks persistence
+        /// with the schema 3 hint naming the file the loader read, and the
+        /// next start migrates, recovers and logs once, keeping the backup.
+        #[tokio::test]
+        async fn migration_failure_save_before_replacement_keeps_schema_3_and_retries() {
+            let fixture = default_row_fixture("migration-failure-before-replacement");
+            // A second repository in the same root, cloned, with a worktree a
+            // crash mid-activation left recorded as pending.
+            let second = sibling_clone(&fixture, "recovering");
+            git(&second, &["branch", "occupied-before-crash"]);
+            let occupied = fixture.root.join("occupied-before-crash");
+            git(
+                &second,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    occupied.to_str().unwrap(),
+                    "occupied-before-crash",
+                ],
+            );
+            let (state_file, v2, source) = drifted_v2_daemon_file(&fixture, |state| {
+                let snapshot = baude_core::git::discover_repository(&second).unwrap();
+                let prepared = baude_core::lifecycle::prepare_activation(
+                    state,
+                    &snapshot,
+                    "occupied-before-crash",
+                )
+                .unwrap();
+                baude_core::lifecycle::record_pending_activation(state, &snapshot, &prepared)
+                    .unwrap();
+            })
+            .await;
+            assert!(
+                has_pending_activation(&source),
+                "the v2 file holds a pending activation"
+            );
+            let backup = baude_core::persist::backup_path_for(&state_file);
+            let file_name = state_file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+
+            let (restored, shared, app) = restored_daemon(&fixture, |manager| {
+                manager.migration_failure_for_test =
+                    Some(baude_core::persist::AtomicFailure::Rename);
+                baude_core::persist::created_temps_for_test();
+            });
+            let temps = baude_core::persist::created_temps_for_test();
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+            let bytes = std::fs::read(&state_file).unwrap();
+            let backup_bytes = std::fs::read(&backup).ok();
+            let sessions = sessions_of(&app).await;
+            let rows = rows_body(&app).await;
+            let (status, memory) = {
+                let manager = crate::manager::lock(&shared);
+                (
+                    manager.persistence_status(),
+                    manager.repository_state_for_test(),
+                )
+            };
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            drop(app);
+            drop(shared);
+
+            assert_eq!(
+                raw, 3,
+                "a save ran ahead of the migration and stamped schema {raw}"
+            );
+            assert_eq!(bytes, v2, "no recovery saved ahead of the migration");
+            assert_eq!(
+                backup_bytes.as_ref(),
+                Some(&v2),
+                "the backup is the v2 file"
+            );
+            let names: Vec<String> = temps
+                .iter()
+                .map(|temp| temp.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .first()
+                    .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema3.bak.tmp-"))),
+                "the backup temp is the first temp created: {names:?}"
+            );
+            assert!(
+                names
+                    .get(1)
+                    .is_some_and(|name| name.starts_with(&format!(".{file_name}.schema4.tmp-"))),
+                "then the migration's attempt: {names:?}"
+            );
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name.starts_with(&format!(".{file_name}.tmp-"))),
+                "no ordinary save ran: {names:?}"
+            );
+            assert_eq!(restored, 0, "no session restored");
+            assert!(sessions.is_empty(), "{sessions:?}");
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.clone().unwrap_or_default();
+            assert!(error.contains(&state_file.display().to_string()), "{error}");
+            assert!(
+                error.ends_with(&still_schema3_ending(&state_file)),
+                "{error}"
+            );
+            assert_eq!(memory, source, "memory holds the schema 3 rows");
+            for repository in rows["repositories"].as_array().unwrap() {
+                assert_eq!(repository["default"], serde_json::Value::Null, "{rows}");
+                assert!(repository.get("migration").is_none(), "{rows}");
+            }
+            assert!(lines.is_empty(), "{lines:#?}");
+
+            // The next start, without the failure, finishes the migration.
+            let (_, retry, _) = restored_daemon(&fixture, |_| {});
+            let retry_lines = migration_lines(&retry);
+            let retry_state = crate::manager::lock(&retry).repository_state_for_test();
+            crate::manager::lock(&retry).kill_all_and_reap_for_test();
+
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&backup).ok(), Some(v2), "D-KEEP");
+            assert!(
+                !has_pending_activation(&retry_state),
+                "the activation recovery ran after the migration"
+            );
+            assert_eq!(retry_lines.len(), 1, "{retry_lines:#?}");
+            assert!(
+                retry_lines[0].starts_with("state migration: moved 1 default row"),
+                "{retry_lines:#?}"
+            );
+        }
+
+        /// D-BACKUP: a backup that cannot be written blocks persistence,
+        /// names the backup path with the schema 3 hint, and leaves no
+        /// backup, no backup temp and the state file unchanged.
+        #[tokio::test]
+        async fn migration_failure_backup_write_blocks_and_changes_nothing() {
+            let fixture = default_row_fixture("migration-failure-backup-write");
+            let (state_file, v2, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+
+            let fault = baude_core::persist::fault_backups_for_test(
+                baude_core::persist::BackupFault::Write,
+            );
+            let (restored, shared, _) = restored_daemon(&fixture, |_| {});
+            drop(fault);
+            let status = crate::manager::lock(&shared).persistence_status();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let temps: Vec<String> = std::fs::read_dir(&fixture.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".schema3.bak.tmp-"))
+                .collect();
+
+            assert_eq!(restored, 0);
+            assert!(!backup.exists(), "no backup");
+            assert!(temps.is_empty(), "no backup temp: {temps:?}");
+            assert_eq!(std::fs::read(&state_file).unwrap(), v2);
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.unwrap_or_default();
+            assert!(error.contains(&backup.display().to_string()), "{error}");
+            assert!(
+                error.ends_with(&still_schema3_ending(&state_file)),
+                "{error}"
+            );
+        }
+
+        /// Review L34@fdd35d1: a read-back failure after replacement makes no
+        /// claim that the file is still at schema 3, restores no session, and
+        /// the next start loads the file as current with no migration line.
+        #[tokio::test]
+        async fn migration_failure_read_back_after_replacement_is_not_called_schema_3() {
+            let fixture = default_row_fixture("migration-failure-read-back");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+
+            let fault = baude_core::migration::fail_read_back_for_test();
+            let (restored, shared, app) = restored_daemon(&fixture, |_| {});
+            drop(fault);
+            let sessions = sessions_of(&app).await;
+            let parent = only_repository(&app).await;
+            let status = crate::manager::lock(&shared).persistence_status();
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+            let raw = baude_core::testing::raw_schema_version(&state_file);
+
+            let (_, next, _) = restored_daemon(&fixture, |_| {});
+            let next_lines = migration_lines(&next);
+            let next_status = crate::manager::lock(&next).persistence_status();
+            crate::manager::lock(&next).kill_all_and_reap_for_test();
+
+            assert_eq!(restored, 0);
+            assert!(sessions.is_empty(), "{sessions:?}");
+            assert!(status.blocked, "{status:?}");
+            let error = status.error.unwrap_or_default();
+            assert!(
+                error.contains(&state_file.display().to_string())
+                    && error.contains(&backup.display().to_string()),
+                "{error}"
+            );
+            assert!(error.ends_with(UNCONFIRMED_ENDING), "{error}");
+            assert!(!error.contains("still at schema 3"), "{error}");
+            assert_eq!(raw, 4);
+            assert!(parent.get("migration").is_none(), "{parent}");
+            assert!(next_lines.is_empty(), "{next_lines:#?}");
+            assert!(!next_status.blocked, "{next_status:?}");
+        }
+
+        /// Review L112@82942f6: a migration write that fails after
+        /// replacement is a degraded success. The status the manager records
+        /// at the migration arm is dirty, not blocked, with the error set;
+        /// the closing save then clears it. The file is at schema 4, the
+        /// line is logged once and the default is served.
+        #[tokio::test]
+        async fn migration_failure_after_replacement_is_degraded_at_the_migration_and_cleared_by_the_next_save(
+        ) {
+            let fixture = default_row_fixture("migration-failure-degraded");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+
+            let (_, shared, app) = restored_daemon(&fixture, |manager| {
+                manager.fail_saves_after_for_test(
+                    0,
+                    1,
+                    baude_core::persist::AtomicFailure::DirectorySync,
+                );
+            });
+            let parent = only_repository(&app).await;
+            let (boundary, status) = {
+                let manager = crate::manager::lock(&shared);
+                (
+                    manager.last_migration_for_test(),
+                    manager.persistence_status(),
+                )
+            };
+            let lines = migration_lines(&shared);
+            crate::manager::lock(&shared).kill_all_and_reap_for_test();
+
+            let (report, at_migration) = boundary.expect("the migration arm recorded its report");
+            assert!(report.degraded.is_some(), "{:?}", report.degraded);
+            assert!(at_migration.dirty, "{at_migration:?}");
+            assert!(!at_migration.blocked, "{at_migration:?}");
+            assert!(
+                at_migration
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("directory sync")),
+                "{at_migration:?}"
+            );
+            assert!(!status.dirty, "the closing save cleared it: {status:?}");
+            assert_eq!(status.error, None, "{status:?}");
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// A second start after a successful migration loads schema 4 as
+        /// current: no backup write and no migration line.
+        #[tokio::test]
+        async fn migration_relaunch_after_success_does_nothing_again() {
+            let fixture = default_row_fixture("migration-relaunch");
+            let (state_file, _, _) = drifted_v2_daemon_file(&fixture, |_| {}).await;
+            let backup = baude_core::persist::backup_path_for(&state_file);
+            let (_, first, _) = restored_daemon(&fixture, |_| {});
+            let first_lines = migration_lines(&first);
+            crate::manager::lock(&first).kill_all_and_reap_for_test();
+            let backup_bytes = std::fs::read(&backup).unwrap();
+            let backup_modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
+
+            let (_, second, _) = restored_daemon(&fixture, |_| {});
+            let second_lines = migration_lines(&second);
+            crate::manager::lock(&second).kill_all_and_reap_for_test();
+
+            assert_eq!(first_lines.len(), 1, "{first_lines:#?}");
+            assert_eq!(baude_core::testing::raw_schema_version(&state_file), 4);
+            assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+            assert_eq!(
+                std::fs::metadata(&backup).unwrap().modified().unwrap(),
+                backup_modified
+            );
+            assert!(second_lines.is_empty(), "{second_lines:#?}");
+        }
+    }
+
+    mod default_row_api {
+        use super::*;
+        use baude_core::repository::RepositoryKey;
+
+        /// One real repository behind a persisting daemon. Fields drop in
+        /// declaration order, so the root directory goes last, after the
+        /// redirects and the manager.
+        pub(super) struct DefaultRowFixture {
+            pub(super) app: Router,
+            pub(super) shared: Shared,
+            pub(super) topology: baude_core::testing::DefaultRowRepo,
+            pub(super) workspace: Workspace,
+            pub(super) _repo: FixtureRepo,
+            pub(super) root: FixtureRoot,
+        }
+
+        impl Drop for DefaultRowFixture {
+            fn drop(&mut self) {
+                removal_teardown(&self.shared, &self.root);
+            }
+        }
+
+        impl DefaultRowFixture {
+            /// The main checkout, as discovery reports it.
+            pub(super) fn clone_path(&self) -> PathBuf {
+                self.topology.clone.clone()
+            }
+        }
+
+        /// Build `build`'s repository under a fresh isolated root and the
+        /// literal `claude` workspace, then a persisting daemon over it. No
+        /// session is admitted yet.
+        pub(super) fn default_row_fixture_with(
+            label: &str,
+            build: impl FnOnce(&Path) -> baude_core::testing::DefaultRowRepo,
+        ) -> DefaultRowFixture {
+            let root = removal_root(label);
+            let redirect = baude_core::testing::TestRedirect::new(&root);
+            let identity = baude_core::workspace::override_for_test(
+                &baude_core::persist::Config {
+                    workspace: Some("claude".to_string()),
+                    ..baude_core::persist::Config::default()
+                },
+                None,
+            );
+            let topology = build(&root);
+            let repo = FixtureRepo {
+                repo: topology.clone.clone(),
+                _identity: identity,
+                _redirect: redirect,
+            };
+            let (workspace, shared, app) = removal_daemon(&root);
+            DefaultRowFixture {
+                app,
+                shared,
+                topology,
+                workspace,
+                _repo: repo,
+                root,
+            }
+        }
+
+        /// A real clone on `main` with `origin/HEAD` recorded.
+        pub(super) fn default_row_fixture(label: &str) -> DefaultRowFixture {
+            default_row_fixture_with(label, baude_core::testing::default_row_clone)
+        }
+
+        /// The only repository parent `GET /rows` serves.
+        pub(super) async fn only_repository(app: &Router) -> serde_json::Value {
+            let rows = rows_body(app).await;
+            let repositories = rows["repositories"].as_array().unwrap();
+            assert_eq!(repositories.len(), 1, "{rows}");
+            repositories[0].clone()
+        }
+
+        /// The checkout entry of `parent` whose key is `key`.
+        pub(super) fn checkout_entry(
+            parent: &serde_json::Value,
+            key: CheckoutKey,
+        ) -> serde_json::Value {
+            parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["checkout_key"] == key.get())
+                .cloned()
+                .unwrap_or_else(|| panic!("no checkout {} in {parent}", key.get()))
+        }
+
+        /// The `GET /sessions` entry whose id is `id`.
+        pub(super) async fn session_entry(app: &Router, id: u64) -> serde_json::Value {
+            let response = app.clone().oneshot(get("/sessions")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let sessions = body_json(response).await;
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no session {id}: {sessions}"))
+        }
+
+        /// One daemon default-row poll pass, as the poll thread runs it.
+        pub(super) fn poll(shared: &Shared) -> usize {
+            crate::manager::poll_default_rows(shared)
+        }
+
+        /// PIN-01, PIN-02, PIN-05 tracer: a real `git switch` in a
+        /// daemon-admitted main checkout moves the default in `GET /rows`
+        /// after one unlocked poll pass, the running session kept and no
+        /// worktree created.
+        #[tokio::test]
+        async fn default_row_rows_follow_a_main_checkout_switch() {
+            let fixture = default_row_fixture("default-follow");
+            let clone = fixture.clone_path();
+            let (id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // The admission transition is Task 2's; one pass establishes it here.
+            poll(&fixture.shared);
+
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(
+                parent["default"],
+                serde_json::json!({
+                    "state": "checkout",
+                    "checkout_key": key.get(),
+                    "branch": "main",
+                    "path": clone.display().to_string(),
+                    "reason": null,
+                }),
+                "{parent}"
+            );
+
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let porcelain = baude_core::testing::worktree_porcelain(&clone);
+            assert_eq!(poll(&fixture.shared), 1, "one pass applies the switch");
+
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "feature", "{parent}");
+            assert_eq!(entry["session_id"], id, "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], serde_json::Value::Null);
+            assert_eq!(session_entry(&fixture.app, id).await["branch"], "feature");
+            assert_eq!(
+                baude_core::testing::worktree_porcelain(&clone),
+                porcelain,
+                "no worktree was created"
+            );
+            assert_eq!(poll(&fixture.shared), 0, "nothing changed since the pass");
+        }
+
+        /// Each `worktree` block of `git worktree list --porcelain` as its
+        /// path and its `branch` line, None when detached.
+        fn porcelain_worktrees(porcelain: &str) -> Vec<(String, Option<String>)> {
+            porcelain
+                .split("\n\n")
+                .filter_map(|block| {
+                    let mut path = None;
+                    let mut branch = None;
+                    for line in block.lines() {
+                        if let Some(rest) = line.strip_prefix("worktree ") {
+                            path = Some(rest.to_string());
+                        } else if let Some(rest) = line.strip_prefix("branch ") {
+                            branch = Some(rest.to_string());
+                        }
+                    }
+                    path.map(|path| (path, branch))
+                })
+                .collect()
+        }
+
+        /// Criterion 1, PIN-05 carried, on the `git init` shape: a repository
+        /// pushed with `push -u` and no `refs/remotes/origin/HEAD` walks every
+        /// pinning transition through the daemon's poll. After each step
+        /// `GET /rows`, the saved row's role and branch read from disk, the
+        /// worktree porcelain and every ref agree.
+        #[tokio::test]
+        async fn e2e_daemon_pinning_walk_on_an_init_repository() {
+            use baude_core::repository::CheckoutRole;
+            use baude_core::testing::{branch_heads, worktree_porcelain};
+
+            let fixture = default_row_fixture_with(
+                "e2e-daemon-walk-init",
+                baude_core::testing::default_row_pushed,
+            );
+            let main = fixture.clone_path();
+            let refs = branch_heads(&main);
+            assert!(
+                !refs
+                    .lines()
+                    .any(|line| line.starts_with("refs/remotes/origin/HEAD ")),
+                "the pushed shape records no origin/HEAD: {refs}"
+            );
+
+            // P1: the main checkout on main is the default.
+            let (_id, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &main, None).await;
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            let porcelain = worktree_porcelain(&main);
+            assert_eq!(porcelain_worktrees(&porcelain).len(), 1, "{porcelain}");
+
+            // P2: a switch off the default leaves the default not created.
+            git(&main, &["switch", "-q", "-c", "feature"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(poll(&fixture.shared), 1, "P2: one pass applies the switch");
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "main", "{parent}");
+            assert_eq!(entry["branch"], "feature", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::Main);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/feature"));
+            assert_eq!(worktree_porcelain(&main), porcelain, "P2: the poll");
+            assert_eq!(branch_heads(&main), heads, "P2: the poll");
+
+            // Back: switching to main makes it the default again.
+            git(&main, &["switch", "-q", "main"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(
+                poll(&fixture.shared),
+                1,
+                "Back: one pass applies the switch"
+            );
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, main_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                main_key.get(),
+                "{parent}"
+            );
+            let saved = saved_checkout(&fixture, main_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            assert_eq!(worktree_porcelain(&main), porcelain, "Back: the poll");
+            assert_eq!(branch_heads(&main), heads, "Back: the poll");
+
+            // P2c: off the default again, a session on main makes a
+            // baude-made default worktree.
+            git(&main, &["switch", "-q", "feature"]);
+            assert_eq!(poll(&fixture.shared), 1, "P2c: one pass applies the switch");
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            let (_made_id, made_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &main, Some("main")).await;
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made_key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                made_key.get(),
+                "{parent}"
+            );
+            assert_eq!(
+                checkout_entry(&parent, main_key)["role"],
+                "main",
+                "{parent}"
+            );
+            let saved = saved_checkout(&fixture, made_key);
+            assert_eq!(saved.role, CheckoutRole::PrimaryDefault);
+            assert!(saved.managed_by_baude);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/main"));
+            let before = porcelain_worktrees(&porcelain);
+            let after_porcelain = worktree_porcelain(&main);
+            let after = porcelain_worktrees(&after_porcelain);
+            assert_eq!(after.len(), before.len() + 1, "{after_porcelain}");
+            let added: Vec<_> = after
+                .iter()
+                .filter(|worktree| !before.contains(worktree))
+                .collect();
+            assert_eq!(
+                added,
+                vec![&(
+                    saved.observed_path.to_path_buf().display().to_string(),
+                    Some("refs/heads/main".to_string())
+                )],
+                "{after_porcelain}"
+            );
+            assert_eq!(
+                branch_heads(&main),
+                heads,
+                "P2c: the admission created or moved no ref"
+            );
+            let made_path = saved.observed_path.to_path_buf();
+
+            // P3: a switch inside the baude-made default makes it a managed
+            // branch row; the default is not created again.
+            git(&made_path, &["switch", "-q", "-c", "other"]);
+            let porcelain = worktree_porcelain(&main);
+            let heads = branch_heads(&main);
+            assert_eq!(poll(&fixture.shared), 1, "P3: one pass applies the switch");
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made_key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["branch"], "other", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            let saved = saved_checkout(&fixture, made_key);
+            assert_eq!(saved.role, CheckoutRole::ManagedBranch);
+            assert_eq!(saved.observed_branch.as_deref(), Some("refs/heads/other"));
+            let saved_main = saved_checkout(&fixture, main_key);
+            assert_eq!(saved_main.role, CheckoutRole::Main);
+            assert_eq!(
+                saved_main.observed_branch.as_deref(),
+                Some("refs/heads/feature")
+            );
+            assert_eq!(worktree_porcelain(&main), porcelain, "P3: the poll");
+            assert_eq!(branch_heads(&main), heads, "P3: the poll");
+            assert_eq!(
+                poll(&fixture.shared),
+                0,
+                "P3: nothing changed since the pass"
+            );
+        }
+
+        /// The repository key of a `GET /rows` parent entry.
+        pub(super) fn repository_key(parent: &serde_json::Value) -> RepositoryKey {
+            serde_json::from_value(parent["repository_key"].clone()).unwrap()
+        }
+
+        /// The checkout entry of `parent` whose path is `path`, if any.
+        pub(super) fn checkout_at(
+            parent: &serde_json::Value,
+            path: &Path,
+        ) -> Option<serde_json::Value> {
+            let path = path.display().to_string();
+            parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path.as_str())
+                .cloned()
+        }
+
+        /// A checkout key read from a `GET /rows` entry.
+        pub(super) fn key_of(entry: &serde_json::Value) -> CheckoutKey {
+            serde_json::from_value(entry["checkout_key"].clone()).unwrap()
+        }
+
+        /// The row `key` as the daemon last saved it.
+        pub(super) fn saved_checkout(
+            fixture: &DefaultRowFixture,
+            key: CheckoutKey,
+        ) -> baude_core::repository::SavedCheckout {
+            let loaded = baude_core::persist::load_for_workspace_strict_at(
+                &fixture.root,
+                "daemon-state",
+                &fixture.workspace,
+                |_: &baude_core::persist::SavedSession| -> baude_core::persist::LegacyReconciliation {
+                    unreachable!("the daemon writes the current format")
+                },
+            )
+            .expect("the saved state loads");
+            let state = match loaded {
+                baude_core::persist::LoadOutcome::Current(file) => file.state,
+                baude_core::persist::LoadOutcome::Missing => panic!("no saved state"),
+                baude_core::persist::LoadOutcome::NeedsDefaultMigration(_) => {
+                    panic!("the daemon saves schema 4 once it has migrated")
+                }
+            };
+            state
+                .checkouts
+                .into_iter()
+                .find(|row| row.key == key)
+                .unwrap_or_else(|| panic!("no saved checkout {}", key.get()))
+        }
+
+        /// One poll pass on its own thread, with this thread's redirects, so
+        /// the test can act while it is parked at a test pause.
+        pub(super) fn spawn_poll(shared: &Shared) -> std::thread::JoinHandle<usize> {
+            let redirects = baude_core::testing::capture();
+            let shared = Arc::clone(shared);
+            std::thread::spawn(move || {
+                let _redirect = baude_core::testing::TestRedirect::install(redirects);
+                crate::manager::poll_default_rows(&shared)
+            })
+        }
+
+        /// End a runtime the way a crashed agent does and wait until the
+        /// daemon reports the session exited.
+        pub(super) async fn exit_runtime(fixture: &DefaultRowFixture, id: u64, key: CheckoutKey) {
+            let report = preview_report(&fixture.app, key).await;
+            let pid = previewed_agent_pid(&report, key);
+            assert!(Command::new("kill")
+                .arg(pid.to_string())
+                .status()
+                .unwrap()
+                .success());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while crate::manager::lock(&fixture.shared)
+                .info(id)
+                .unwrap()
+                .status
+                != "exited"
+            {
+                assert!(Instant::now() < deadline, "runtime {pid} never exited");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        /// Close session `id` through `DELETE /sessions/{id}`, leaving its row
+        /// with no runtime, the state a protection can be stored in.
+        pub(super) async fn close_session(app: &Router, id: u64) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::delete(format!("/sessions/{id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            assert!(status.is_success(), "close {id}: {status}");
+        }
+
+        /// Whether a `default_row_moved` message arrives within `within`.
+        pub(super) async fn moved_frame(
+            events: &mut EventsBody,
+            within: Duration,
+        ) -> Option<SseFrame> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = next_sse_frame(events, left).await?;
+                if frame.event == "default_row_moved" {
+                    return Some(frame);
+                }
+            }
+        }
+
+        /// A baude-made default worktree: the main checkout on `feature`,
+        /// then `POST /sessions {repo, worktree: "main"}`, which creates a
+        /// managed worktree on `main` that the admission transition makes
+        /// the repository's `primary_default` row.
+        pub(super) struct MadeDefault {
+            pub(super) id: u64,
+            pub(super) key: CheckoutKey,
+            pub(super) path: PathBuf,
+            pub(super) fixture: DefaultRowFixture,
+        }
+
+        pub(super) async fn baude_made_default(label: &str) -> MadeDefault {
+            let fixture = default_row_fixture(label);
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let (id, key, info) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, Some("main")).await;
+            let path = PathBuf::from(info["cwd"].as_str().unwrap());
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], key.get(), "{parent}");
+            MadeDefault {
+                id,
+                key,
+                path,
+                fixture,
+            }
+        }
+
+        /// PIN-02: an existing worktree on the default branch is reused as
+        /// the default row with managed_by_baude false; the main checkout on
+        /// another branch stays the main row.
+        #[tokio::test]
+        async fn default_row_rows_reuse_an_existing_worktree_on_default() {
+            let fixture = default_row_fixture("default-reuse");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root.join("wt-main");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            let wt = wt.canonicalize().unwrap();
+            let (_id, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+
+            let parent = only_repository(&fixture.app).await;
+            let adopted = checkout_at(&parent, &wt)
+                .unwrap_or_else(|| panic!("the worktree on main is adopted: {parent}"));
+            assert_eq!(adopted["role"], "primary_default", "{parent}");
+            assert_eq!(adopted["managed_by_baude"], false, "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], adopted["checkout_key"]);
+            assert_eq!(parent["default"]["path"], wt.display().to_string());
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+            assert_eq!(
+                checkout_entry(&parent, main_key)["role"],
+                "main",
+                "{parent}"
+            );
+        }
+
+        /// PIN-04: a default held by another workspace's managed worktree is
+        /// served held with HeldBranch text and no Git stderr, and no row is
+        /// created for that worktree.
+        #[tokio::test]
+        async fn default_row_rows_held_reason_is_public() {
+            let fixture = default_row_fixture("default-held");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature/work"]);
+            // `<managed root>/<active workspace>/probe`, so two levels up is
+            // the managed root another workspace's worktrees live under.
+            let ours = baude_core::testing::managed_worktree_dir("probe");
+            let smoke = ours.parent().unwrap().parent().unwrap().join("smoke");
+            let held = smoke.join("repository-1/primary-1");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            git(
+                &clone,
+                &["worktree", "add", "-q", held.to_str().unwrap(), "main"],
+            );
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+
+            let body = String::from_utf8(rows_bytes(&fixture.app).await).unwrap();
+            let parent = only_repository(&fixture.app).await;
+            let default = &parent["default"];
+            assert_eq!(default["state"], "held", "{parent}");
+            assert_eq!(default["branch"], "main", "{parent}");
+            assert_eq!(default["checkout_key"], serde_json::Value::Null);
+            let reason = default["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains("workspace"), "{reason}");
+            assert!(!body.contains("fatal:"), "{body}");
+            let smoke = smoke.canonicalize().unwrap();
+            for entry in parent["checkouts"].as_array().unwrap() {
+                assert!(
+                    !PathBuf::from(entry["path"].as_str().unwrap()).starts_with(&smoke),
+                    "no row points into another workspace: {parent}"
+                );
+            }
+        }
+
+        /// PIN-04: an unresolvable default is served unresolved with
+        /// `DefaultBranchUnavailable::public_message()` and no Git stderr.
+        #[tokio::test]
+        async fn default_row_rows_unresolved_reason_is_public() {
+            let fixture = default_row_fixture_with("default-unresolved", |root| {
+                let origin = root.join("origin.git");
+                let repo = root.join("repo");
+                baude_core::testing::pushed_repo(
+                    &origin,
+                    &repo,
+                    &baude_core::testing::CommittedRepo {
+                        branch: Some("trunk"),
+                        file: "file",
+                        contents: b"one",
+                        name: "Test",
+                        email: "test@example.com",
+                        message: "initial",
+                    },
+                );
+                let snapshot = baude_core::git::discover_repository(&repo).unwrap();
+                baude_core::testing::DefaultRowRepo {
+                    root: root.to_path_buf(),
+                    origin,
+                    clone: snapshot.main_worktree,
+                    common_dir: snapshot.common_dir,
+                }
+            });
+            let clone = fixture.clone_path();
+            let expected = baude_core::git::resolve_default_branch(
+                &baude_core::git::discover_repository(&clone).unwrap(),
+            )
+            .expect_err("neither main nor master resolves")
+            .public_message();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+
+            let body = String::from_utf8(rows_bytes(&fixture.app).await).unwrap();
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "unresolved", "{parent}");
+            assert_eq!(parent["default"]["reason"], expected.as_str(), "{parent}");
+            assert_eq!(parent["default"]["branch"], serde_json::Value::Null);
+            assert!(
+                expected.contains("git remote set-head origin -a"),
+                "{expected}"
+            );
+            assert!(!body.contains("fatal:"), "{body}");
+        }
+
+        /// A removed primary recorded in the shared store, with nothing on
+        /// the default branch, is served removed.
+        #[tokio::test]
+        async fn default_row_rows_removed() {
+            let fixture = default_row_fixture("default-removed");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            baude_core::suppression::suppress_primary(
+                &baude_core::persist::config_dir(),
+                &fixture.root.join("old-default"),
+                &fixture.topology.common_dir,
+                1,
+            )
+            .unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+        }
+
+        /// Reopen runs the transition first: a restart after a switch in the
+        /// default main checkout is accepted with the row as main on the new
+        /// branch.
+        #[tokio::test]
+        async fn default_row_reopen_runs_the_transition() {
+            let fixture = default_row_fixture("default-reopen");
+            let clone = fixture.clone_path();
+            let (id, key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, key)["role"], "primary_default");
+            let _reapers = crate::manager::lock(&fixture.shared).runtime_reapers_for_test();
+            exit_runtime(&fixture, id, key).await;
+            git(&clone, &["switch", "-q", "-c", "changed"]);
+
+            let (status, body) = removal_call(
+                &fixture.app,
+                &format!("/sessions/{id}/restart"),
+                &serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, key)["role"], "main", "{parent}");
+            assert_eq!(
+                crate::manager::lock(&fixture.shared).stored_observed_branch_for_test(key),
+                Some("refs/heads/changed".to_owned())
+            );
+        }
+
+        /// A second plain session on a main checkout that is the default
+        /// row is stored managed_branch, so the default's later demotion to
+        /// main never meets a second main row.
+        #[tokio::test]
+        async fn default_row_second_plain_session_on_main_keeps_one_main_role() {
+            let fixture = default_row_fixture("default-two-plain");
+            let clone = fixture.clone_path();
+            let (_, first, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let (_, second, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, first)["role"], "primary_default");
+            assert_eq!(
+                checkout_entry(&parent, second)["role"],
+                "managed_branch",
+                "{parent}"
+            );
+
+            git(&clone, &["switch", "-q", "-c", "x"]);
+            assert_eq!(poll(&fixture.shared), 1, "the demotion saved");
+            let parent = only_repository(&fixture.app).await;
+            let mains = parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["role"] == "main")
+                .count();
+            assert_eq!(mains, 1, "{parent}");
+            assert!(!crate::manager::lock(&fixture.shared).persistence_dirty);
+        }
+
+        /// PIN-05 concurrency: a busy repository is skipped with its default
+        /// unchanged, and applied once the reservation is free.
+        #[tokio::test]
+        async fn default_row_poll_skips_a_busy_repository() {
+            let fixture = default_row_fixture("default-busy");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let parent = only_repository(&fixture.app).await;
+            let before = parent["default"].clone();
+            assert_eq!(before["state"], "checkout", "{parent}");
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let hold = crate::manager::lock(&fixture.shared)
+                .reserve_repository_for_test(repository_key(&parent));
+            assert_eq!(poll(&fixture.shared), 0);
+            assert_eq!(only_repository(&fixture.app).await["default"], before);
+            drop(hold);
+            assert_eq!(poll(&fixture.shared), 1);
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created"
+            );
+        }
+
+        /// Review 24 WR-05: the default-row pass has a loop of its own, so a
+        /// pass stuck in its Git work, here parked after its gather the way
+        /// a hung `git` would hold it, leaves the metadata loop that drives
+        /// session status and push notifications running.
+        #[tokio::test]
+        async fn default_row_parked_pass_leaves_the_metadata_loop_running() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let fixture = default_row_fixture("default-own-loop");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // A switch makes the repository due for the next pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let running = Arc::new(AtomicBool::new(true));
+            let push_state: crate::push::SharedPush = Arc::new(std::sync::Mutex::new(
+                crate::push::PushState::load(false).expect("push state"),
+            ));
+            let spawn_loop = |body: Box<dyn FnOnce() + Send>| {
+                let redirects = baude_core::testing::capture();
+                std::thread::spawn(move || {
+                    let _redirect = baude_core::testing::TestRedirect::install(redirects);
+                    body();
+                })
+            };
+            let polls = || crate::manager::lock(&fixture.shared).meta_polls_for_test();
+            // The metadata loop starts first, so a pass it ran itself would
+            // be the one to park.
+            let meta_loop = {
+                let shared = Arc::clone(&fixture.shared);
+                let running = Arc::clone(&running);
+                let push_state = Arc::clone(&push_state);
+                spawn_loop(Box::new(move || {
+                    crate::meta_poll_loop(&shared, &push_state, &running)
+                }))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pause.entered() == 0 && polls() < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let default_loop = {
+                let shared = Arc::clone(&fixture.shared);
+                let running = Arc::clone(&running);
+                spawn_loop(Box::new(move || {
+                    crate::default_row_poll_loop(&shared, &running)
+                }))
+            };
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "a default-row pass parks after its gather"
+            );
+            let before = polls();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while polls() < before + 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let during = polls();
+            running.store(false, Ordering::Relaxed);
+            pause.release();
+            default_loop.join().unwrap();
+            meta_loop.join().unwrap();
+
+            assert!(
+                during >= before + 2,
+                "the metadata loop kept polling while the default-row pass was parked: \
+                 {before} then {during}"
+            );
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created",
+                "the released pass applied the switch"
+            );
+        }
+
+        /// Review 24 WR-03, replacing the 24-06 rule that refused it busy: a
+        /// removal confirmed while a pass is parked between its gather and
+        /// its commit succeeds at once, because the pass holds no
+        /// reservation across its Git work. The pass then sees that the
+        /// repository was reserved since its gather and discards its facts,
+        /// so facts read before the removal never undo it, and the next pass
+        /// serves exactly removed.
+        #[tokio::test]
+        async fn default_row_paused_poll_lets_a_removal_through_and_discards_its_facts() {
+            let fixture = default_row_fixture("default-paused-removal");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root.join("wt-user");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            let wt = wt.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let parent = only_repository(&fixture.app).await;
+            let adopted = checkout_at(&parent, &wt)
+                .unwrap_or_else(|| panic!("the user's worktree is adopted: {parent}"));
+            assert_eq!(adopted["role"], "primary_default", "{parent}");
+            let key = key_of(&adopted);
+            git(&wt, &["switch", "-q", "-c", "other"]);
+            git(&wt, &["switch", "-q", "main"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks after its gather"
+            );
+            let report = preview_report(&fixture.app, key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            pause.release();
+            let applied = pass.join().unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                applied, 0,
+                "the pass discarded facts read before the removal"
+            );
+            assert!(wt.is_dir(), "the user's directory is kept");
+
+            assert_eq!(poll(&fixture.shared), 1);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+            assert!(checkout_at(&parent, &wt).is_none(), "{parent}");
+            assert_eq!(
+                baude_core::suppression::removed_primary(
+                    &baude_core::persist::config_dir(),
+                    &fixture.topology.common_dir
+                )
+                .map(|path| path.canonicalize().unwrap_or(path)),
+                Some(wt.clone())
+            );
+        }
+
+        /// Review 24 iteration 2 WR-03: a repository removed while a pass is
+        /// parked after its gather makes the pass's staging fail. That
+        /// failure follows the same generation rule as a commit, so it
+        /// records no failure memo, logs nothing, and leaves no cache entry
+        /// for the repository that is gone.
+        #[tokio::test]
+        async fn default_row_paused_poll_leaves_no_entry_for_a_repository_removed_after_its_gather()
+        {
+            let fixture = default_row_fixture("default-paused-repo-staged");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            // A switch makes the repository due for the parked pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks after its gather"
+            );
+            let target = serde_json::json!({ "repository": repository.get() });
+            let report = preview_target(&fixture.app, &target).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                None,
+                "no cache entry for a removed repository"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
+        /// Review 24 iteration 2 WR-03: the same for a gather that fails
+        /// because the user removed the repository from baude and deleted
+        /// its folder while the pass was about to read it.
+        #[tokio::test]
+        async fn default_row_paused_poll_leaves_no_entry_for_a_repository_removed_during_its_gather(
+        ) {
+            let fixture = default_row_fixture("default-paused-repo-gathering");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks before its gather"
+            );
+            let target = serde_json::json!({ "repository": repository.get() });
+            let report = preview_target(&fixture.app, &target).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            std::fs::remove_dir_all(&clone).expect("the user deletes the folder");
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                None,
+                "no cache entry for a removed repository"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
+        /// Review 24 iteration 2 WR-03: a pass whose gather fails after a
+        /// removal committed in the repository during it, here because the
+        /// user was moving the repository's folder at that moment, records
+        /// no failure memo over the removal's due mark. The next pass
+        /// gathers afresh instead of trusting the entry for another 30 s.
+        #[tokio::test]
+        async fn default_row_paused_poll_failure_keeps_the_due_mark_of_a_removal_during_its_gather()
+        {
+            let fixture = default_row_fixture("default-paused-failure-due");
+            let clone = fixture.clone_path();
+            let (id, _, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let repository = repository_key_of_session(&fixture.app, id).await;
+            let topic = fixture.root.join("wt-topic");
+            git(
+                &clone,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "topic",
+                    topic.to_str().unwrap(),
+                ],
+            );
+            let (_, topic_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &topic, None).await;
+            // The recheck interval passes, so the next pass is due.
+            crate::manager::lock(&fixture.shared)
+                .age_default_row_for_test(repository, baude_core::default_row::DEFAULT_RECHECK_MS);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathering);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks before its gather"
+            );
+            let report = preview_report(&fixture.app, topic_key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            let due = crate::manager::lock(&fixture.shared).default_checked_at_for_test(repository);
+            let moved = fixture.root.join("clone-moving");
+            std::fs::rename(&clone, &moved).expect("the user moves the folder");
+            pause.release();
+            let applied = pass.join().unwrap();
+            std::fs::rename(&moved, &clone).expect("and moves it back");
+
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(due, Some(0), "the removal made the entry due");
+            assert_eq!(applied, 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(
+                manager.default_checked_at_for_test(repository),
+                Some(0),
+                "the failed pass left the entry due"
+            );
+            assert_eq!(manager.default_row_log_for_test(), Vec::<String>::new());
+        }
+
+        /// Review 24 WR-03: background housekeeping never refuses a user. A
+        /// `POST /sessions` for a repository whose pass is parked in its Git
+        /// work is admitted at once, and the pass, which saw the repository
+        /// reserved since its gather, commits nothing over the admission.
+        #[tokio::test]
+        async fn default_row_paused_poll_lets_a_new_session_in() {
+            let fixture = default_row_fixture("default-paused-session");
+            let clone = fixture.clone_path();
+            let (main_id, main_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            // A switch makes the repository due for the parked pass.
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Gathered);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks after its gather"
+            );
+            let body = serde_json::json!({ "repo": clone, "worktree": "topic" });
+            let response = fixture
+                .app
+                .clone()
+                .oneshot(post_json("/sessions", &body.to_string()))
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            pause.release();
+            let applied = pass.join().unwrap();
+
+            assert_eq!(status, StatusCode::CREATED, "{text}");
+            assert_eq!(
+                applied, 0,
+                "the pass discarded facts read before the admission"
+            );
+            let info: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let topic_id = info["id"].as_u64().unwrap();
+            let topic_key = crate::manager::lock(&fixture.shared)
+                .checkout_key_for_runtime_for_test(topic_id)
+                .expect("the new session has a row");
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            let main = checkout_entry(&parent, main_key);
+            assert_eq!(main["role"], "main", "{parent}");
+            assert_eq!(main["branch"], "feature", "{parent}");
+            assert_eq!(main["session_id"], main_id, "{parent}");
+            assert_eq!(checkout_entry(&parent, topic_key)["branch"], "topic");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// Review 24-06 cycle 2 HIGH: a main folder that now holds another
+        /// repository's worktree applies nothing, is logged once, and a
+        /// second pass with the same fingerprint gathers nothing.
+        #[tokio::test]
+        async fn default_row_poll_ignores_a_main_folder_from_another_repository() {
+            let fixture = default_row_fixture("default-foreign-main");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let before = only_repository(&fixture.app).await;
+            let repository = repository_key(&before);
+            std::fs::rename(&clone, fixture.root.join("clone-aside")).unwrap();
+            let unrelated = fixture.root.join("unrelated");
+            baude_core::testing::committed_repo(&unrelated, &FIXTURE_REPO);
+            git(
+                &unrelated,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "elsewhere",
+                    clone.to_str().unwrap(),
+                ],
+            );
+
+            assert_eq!(poll(&fixture.shared), 0);
+            let after = only_repository(&fixture.app).await;
+            assert_eq!(after["checkouts"], before["checkouts"]);
+            assert_eq!(after["default"], before["default"]);
+            let (log, checked) = {
+                let manager = crate::manager::lock(&fixture.shared);
+                (
+                    manager.default_row_log_for_test(),
+                    manager.default_checked_at_for_test(repository),
+                )
+            };
+            assert_eq!(
+                log.iter()
+                    .filter(|line| line.contains("repository identity changed"))
+                    .count(),
+                1,
+                "{log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(poll(&fixture.shared), 0);
+            let manager = crate::manager::lock(&fixture.shared);
+            assert_eq!(manager.default_checked_at_for_test(repository), checked);
+            assert_eq!(manager.default_row_log_for_test(), log);
+        }
+
+        /// Reviews 24-06 cycles 2 and 3 HIGH: a linked demotion whose save
+        /// fails before replacement publishes nothing; the next pass applies it.
+        #[tokio::test]
+        async fn default_row_poll_save_failure_publishes_nothing() {
+            let made = baude_made_default("default-save-fails").await;
+            let fixture = &made.fixture;
+            let mut events = open_events(&fixture.app).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            crate::manager::lock(&fixture.shared).fail_saves_after_for_test(
+                0,
+                1,
+                baude_core::persist::AtomicFailure::Rename,
+            );
+
+            assert_eq!(poll(&fixture.shared), 0, "the failed save applied nothing");
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made.key);
+            assert_eq!(entry["role"], "primary_default", "{parent}");
+            assert_eq!(entry["branch"], "main", "{parent}");
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], made.key.get());
+            assert!(moved_frame(&mut events, Duration::from_millis(500))
+                .await
+                .is_none());
+
+            assert_eq!(poll(&fixture.shared), 1, "the next pass applies it");
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+            let frame = moved_frame(&mut events, Duration::from_secs(5))
+                .await
+                .expect("the applied demotion publishes its event");
+            assert_eq!(moved_json(&frame)["checkout_key"], made.key.get());
+            assert!(
+                moved_frame(&mut events, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "exactly one event"
+            );
+        }
+
+        /// Review 24-06 cycle 3 HIGH: while a pass verifies a protected row
+        /// with the lock released, GET /rows serves the old rows; the
+        /// demotion and its lift land together in one save.
+        #[tokio::test]
+        async fn default_row_poll_paused_during_verification_serves_the_old_rows() {
+            let made = baude_made_default("default-paused-verify").await;
+            let fixture = &made.fixture;
+            close_session(&fixture.app, made.id).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            crate::manager::lock(&fixture.shared).protect_checkout_for_test(made.key);
+            assert!(matches!(
+                saved_checkout(fixture, made.key).lifecycle(),
+                baude_core::repository::CheckoutLifecycle::Protected(_)
+            ));
+            let mut events = open_events(&fixture.app).await;
+
+            let pause = crate::manager::lock(&fixture.shared)
+                .pause_default_poll_for_test(crate::manager::DefaultPollPoint::Verifying);
+            let pass = spawn_poll(&fixture.shared);
+            assert!(
+                pause.wait_entered(1, Duration::from_secs(10)),
+                "the pass parks while it verifies"
+            );
+            let during = only_repository(&fixture.app).await;
+            let frame = moved_frame(&mut events, Duration::from_millis(300)).await;
+            pause.release();
+            assert_eq!(pass.join().unwrap(), 1);
+            let after = moved_frame(&mut events, Duration::from_secs(5)).await;
+
+            let entry = checkout_entry(&during, made.key);
+            assert_eq!(entry["role"], "primary_default", "{during}");
+            assert_eq!(entry["branch"], "main", "{during}");
+            assert!(frame.is_none(), "no event while verifying: {frame:?}");
+            let after = after.expect("one event after the one save");
+            assert_eq!(moved_json(&after)["checkout_key"], made.key.get());
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, made.key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["branch"], "other", "{parent}");
+            let saved = saved_checkout(fixture, made.key);
+            assert_eq!(
+                saved.role,
+                baude_core::repository::CheckoutRole::ManagedBranch
+            );
+            assert_eq!(
+                saved.lifecycle(),
+                &baude_core::repository::CheckoutLifecycle::Inactive
+            );
+        }
+
+        /// Review 24-02 cycle 2 HIGH through the daemon: a demoted row's
+        /// stale protection is lifted by the pass's verified re-check; a
+        /// folder replaced by an unrelated repository stays protected.
+        #[tokio::test]
+        async fn default_row_poll_lifts_a_stale_protection_on_a_demoted_row() {
+            for replaced in [false, true] {
+                let label = if replaced {
+                    "default-lift-identity"
+                } else {
+                    "default-lift-branch"
+                };
+                let made = baude_made_default(label).await;
+                let fixture = &made.fixture;
+                close_session(&fixture.app, made.id).await;
+                git(&made.path, &["switch", "-q", "-c", "other"]);
+                if replaced {
+                    std::fs::remove_dir_all(&made.path).unwrap();
+                    baude_core::testing::committed_repo(
+                        &made.path,
+                        &baude_core::testing::CommittedRepo {
+                            branch: Some("other"),
+                            file: "file",
+                            contents: b"unrelated",
+                            name: "Test",
+                            email: "test@example.com",
+                            message: "unrelated",
+                        },
+                    );
+                }
+                crate::manager::lock(&fixture.shared).protect_checkout_for_test(made.key);
+                assert!(
+                    matches!(
+                        saved_checkout(fixture, made.key).lifecycle(),
+                        baude_core::repository::CheckoutLifecycle::Protected(_)
+                    ),
+                    "{label}: the fixture protects the row first"
+                );
+
+                assert_eq!(poll(&fixture.shared), 1, "{label}");
+                let saved = saved_checkout(fixture, made.key);
+                assert_eq!(
+                    saved.role,
+                    baude_core::repository::CheckoutRole::ManagedBranch,
+                    "{label}"
+                );
+                if replaced {
+                    assert!(
+                        matches!(
+                            saved.lifecycle(),
+                            baude_core::repository::CheckoutLifecycle::Protected(_)
+                        ),
+                        "{label}: {:?}",
+                        saved.lifecycle()
+                    );
+                } else {
+                    assert_eq!(
+                        saved.lifecycle(),
+                        &baude_core::repository::CheckoutLifecycle::Inactive,
+                        "{label}"
+                    );
+                }
+            }
+        }
+
+        /// Review 24-04 cycle 2 HIGH, applied to the daemon: a removal sent
+        /// after a switch and before the next pass rechecks, answers drift,
+        /// and then removes the row by its current role without writing a
+        /// removed primary.
+        #[tokio::test]
+        async fn default_row_removal_after_a_switch_without_a_poll_rechecks() {
+            let made = baude_made_default("default-removal-recheck").await;
+            let fixture = &made.fixture;
+            let report = preview_report(&fixture.app, made.key).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::CONFLICT, "drift: {body}");
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!made.path.exists(), "the managed directory is deleted");
+            assert!(git_read(
+                &fixture.clone_path(),
+                &["rev-parse", "-q", "--verify", "refs/heads/other"]
+            )
+            .is_some());
+            assert_eq!(
+                baude_core::suppression::removed_primary(
+                    &baude_core::persist::config_dir(),
+                    &fixture.topology.common_dir
+                ),
+                None
+            );
+            poll(&fixture.shared);
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created"
+            );
+        }
+
+        /// Review 24 WR-01: a poll that makes the previewed row the default
+        /// again between preview and confirm, here after an agent switched
+        /// the ex-default worktree back to main, answers drift: the run
+        /// would record a removed primary the preview never promised. The
+        /// fresh preview's confirm then writes it.
+        #[tokio::test]
+        async fn default_row_removal_after_a_poll_made_the_row_the_default_again_rechecks() {
+            let made = baude_made_default("default-removal-promoted").await;
+            let fixture = &made.fixture;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+            let report = preview_report(&fixture.app, made.key).await;
+            // Git allows it: the default is not created, so main is free.
+            git(&made.path, &["switch", "-q", "main"]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "primary_default");
+
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::CONFLICT, "drift: {body}");
+            // The fresh report a client redraws names the default it now
+            // removes, which is what its confirmation shows.
+            let fresh: baude_core::removal::RemovalReport =
+                serde_json::from_str(&body).expect("a 409 body is a report");
+            assert_eq!(
+                fresh.primary_suppressed,
+                vec![baude_core::removal::RowKey::Checkout(made.key)]
+            );
+            let previewed: baude_core::removal::RemovalReport =
+                serde_json::from_value(report.clone()).expect("the preview is a report");
+            assert_eq!(
+                fresh.recheck_notice(&previewed),
+                baude_core::removal::RECHECK_NOW_DEFAULT_NOTICE
+            );
+            assert!(made.path.is_dir(), "nothing deleted");
+            let config = baude_core::persist::config_dir();
+            assert_eq!(
+                baude_core::suppression::removed_primary(&config, &fixture.topology.common_dir),
+                None,
+                "suppress_primary is not written"
+            );
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!made.path.exists(), "the managed directory is deleted");
+            assert!(baude_core::suppression::removed_primary(
+                &config,
+                &fixture.topology.common_dir
+            )
+            .is_some());
+        }
+
+        /// Review 24-04 cycle 3 HIGH, applied to the daemon: a confirm-time
+        /// transition whose save fails before replacement refuses the
+        /// removal; nothing is deleted or suppressed.
+        #[tokio::test]
+        async fn default_row_removal_refused_when_the_transition_save_fails() {
+            let made = baude_made_default("default-removal-blocked").await;
+            let fixture = &made.fixture;
+            let report = preview_report(&fixture.app, made.key).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            crate::manager::lock(&fixture.shared).fail_saves_after_for_test(
+                0,
+                1,
+                baude_core::persist::AtomicFailure::Rename,
+            );
+
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "blocked: {body}");
+            assert!(made.path.is_dir(), "nothing deleted");
+            let config = baude_core::persist::config_dir();
+            assert!(!baude_core::suppression::is_suppressed(&config, &made.path));
+            assert_eq!(
+                baude_core::suppression::removed_primary(&config, &fixture.topology.common_dir),
+                None
+            );
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "primary_default");
+
+            // Clear the failure: a removal's own save reads the armed failure
+            // directly, not through the window.
+            crate::manager::lock(&fixture.shared).persist_at_for_test(
+                &fixture.root,
+                &fixture.workspace,
+                None,
+            );
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "drift after the failure: {body}"
+            );
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        /// Review 24 iteration 2 WR-02: once a removal drops the row a held
+        /// default retains, GET /rows names no checkout for the default
+        /// until the next pass, never the removed row's key or path.
+        #[tokio::test]
+        async fn default_row_rows_never_serve_a_removed_retained_checkout() {
+            let made = baude_made_default("default-retained-removed").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            git(&clone, &["worktree", "lock", made.path.to_str().unwrap()]);
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "held", "{parent}");
+            assert_eq!(
+                parent["default"]["checkout_key"],
+                made.key.get(),
+                "{parent}"
+            );
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let parent = only_repository(&fixture.app).await;
+            let listed: Vec<u64> = parent["checkouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|checkout| checkout["checkout_key"].as_u64().unwrap())
+                .collect();
+            assert!(
+                !listed.contains(&made.key.get()),
+                "the row is gone: {parent}"
+            );
+            let default = &parent["default"];
+            assert_eq!(default["checkout_key"], serde_json::Value::Null, "{parent}");
+            assert_eq!(default["path"], serde_json::Value::Null, "{parent}");
+
+            poll(&fixture.shared);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "removed", "{parent}");
+        }
+
+        /// Review 24-01 cycle 2 HIGH: a retained default is served held with
+        /// the retained checkout, the resolved branch and its reason, never
+        /// the row's stale saved branch.
+        #[tokio::test]
+        async fn default_row_rows_serve_a_retained_default_with_its_reason() {
+            let made = baude_made_default("default-retained").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            git(&fixture.topology.origin, &["branch", "release"]);
+            git(&clone, &["fetch", "-q", "origin"]);
+            git(&clone, &["remote", "set-head", "origin", "release"]);
+            git(
+                &made.path,
+                &["switch", "-q", "-c", "release", "origin/release"],
+            );
+            git(&clone, &["worktree", "lock", made.path.to_str().unwrap()]);
+
+            poll(&fixture.shared);
+            let body = String::from_utf8(rows_bytes(&fixture.app).await).unwrap();
+            let parent = only_repository(&fixture.app).await;
+            let default = &parent["default"];
+            assert_eq!(default["state"], "held", "{parent}");
+            assert_eq!(default["checkout_key"], made.key.get(), "{parent}");
+            assert_eq!(default["branch"], "release", "{parent}");
+            assert_eq!(
+                default["path"],
+                checkout_entry(&parent, made.key)["path"],
+                "{parent}"
+            );
+            let reason = default["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains("is locked"), "{reason}");
+            assert_eq!(checkout_entry(&parent, made.key)["branch"], "main");
+            assert!(!body.contains("fatal:"), "{body}");
+            git(&clone, &["worktree", "unlock", made.path.to_str().unwrap()]);
+        }
+
+        /// Review 24 WR-02: committing a removal elsewhere in the repository
+        /// makes its default due again but never drops what was decided, so
+        /// until the next pass `GET /rows` still serves the retained default
+        /// as held with its reason, never as a usable checkout on the row's
+        /// stale saved branch.
+        #[tokio::test]
+        async fn default_row_removal_elsewhere_keeps_serving_a_retained_default_as_held() {
+            let made = baude_made_default("default-retained-after-removal").await;
+            let fixture = &made.fixture;
+            let clone = fixture.clone_path();
+            let (_topic_id, topic_key, _) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, Some("topic")).await;
+            git(&fixture.topology.origin, &["branch", "release"]);
+            git(&clone, &["fetch", "-q", "origin"]);
+            git(&clone, &["remote", "set-head", "origin", "release"]);
+            git(
+                &made.path,
+                &["switch", "-q", "-c", "release", "origin/release"],
+            );
+            git(&clone, &["worktree", "lock", made.path.to_str().unwrap()]);
+            poll(&fixture.shared);
+            let before = only_repository(&fixture.app).await["default"].clone();
+            assert_eq!(before["state"], "held", "{before}");
+            assert_eq!(before["checkout_key"], made.key.get(), "{before}");
+
+            let report = preview_report(&fixture.app, topic_key).await;
+            let (status, body) = removal_call(&fixture.app, "/removals", &report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let parent = only_repository(&fixture.app).await;
+            git(&clone, &["worktree", "unlock", made.path.to_str().unwrap()]);
+
+            assert_eq!(parent["default"], before, "{parent}");
+            assert!(
+                checkout_at(&parent, &made.path).is_some(),
+                "the retained row stands: {parent}"
+            );
+        }
+
+        /// Review 24-06 HIGH and MEDIUM: on both admission routes the POST
+        /// response agrees with the following GET /sessions entry, and
+        /// GET /rows serves the default straight after POST.
+        #[tokio::test]
+        async fn default_row_post_response_matches_rows_after_admission() {
+            let fixture = default_row_fixture("default-post-response");
+            let clone = fixture.clone_path();
+            let same = |posted: &serde_json::Value, listed: &serde_json::Value| {
+                for field in ["id", "name", "branch", "cwd", "repo_root", "is_worktree"] {
+                    assert_eq!(
+                        posted[field], listed[field],
+                        "{field}: {posted} vs {listed}"
+                    );
+                }
+            };
+            let (id, key, posted) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            same(&posted, &session_entry(&fixture.app, id).await);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], key.get(), "{parent}");
+
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let (id, key, posted) =
+                admit_removal_session(&fixture.shared, &fixture.app, &clone, Some("main")).await;
+            same(&posted, &session_entry(&fixture.app, id).await);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(parent["default"]["checkout_key"], key.get(), "{parent}");
+        }
+
+        /// The TUI-shaped state for one repository: PrimaryDefault at the
+        /// main path plus a ManagedBranch row for the swept linked worktree.
+        fn tui_shaped_state(
+            main: &Path,
+            common: &Path,
+            linked: &Path,
+            linked_branch: &str,
+        ) -> (baude_core::repository::RepositoryState, RepositoryKey) {
+            use baude_core::repository::{
+                CheckoutLifecycle, CheckoutRole, PersistedPath, RepositoryHealth, RepositoryState,
+                RetainedSessionState, SavedCheckout, SavedRepository,
+            };
+            let mut state = RepositoryState::default();
+            let repository = state.allocate_repository_key().unwrap();
+            let order = state.allocate_first_seen_order().unwrap();
+            state.repositories.push(SavedRepository {
+                key: repository,
+                observed_common_dir: PersistedPath::from_path(common),
+                observed_main_worktree: PersistedPath::from_path(main),
+                first_seen_order: order,
+                health: RepositoryHealth::Available,
+                physical_key: repository.get().to_string(),
+            });
+            for (path, role, branch) in [
+                (main, CheckoutRole::PrimaryDefault, "main"),
+                (linked, CheckoutRole::ManagedBranch, linked_branch),
+            ] {
+                let key = state.allocate_checkout_key().unwrap();
+                let order = state.allocate_first_seen_order().unwrap();
+                let persisted = PersistedPath::from_path(path);
+                state.checkouts.push(SavedCheckout::new(
+                    key,
+                    repository,
+                    role,
+                    false,
+                    persisted.clone(),
+                    Some(format!("refs/heads/{branch}")),
+                    order,
+                    CheckoutLifecycle::Inactive,
+                    RetainedSessionState {
+                        name: branch.to_owned(),
+                        cwd: persisted,
+                        repo_root: PersistedPath::from_path(main),
+                        branch: Some(branch.to_owned()),
+                        is_worktree: path != main,
+                        shell_open: false,
+                        archived: false,
+                        archived_by_user: false,
+                        resume_id: None,
+                    },
+                ));
+            }
+            state
+                .validate_for_save()
+                .expect("the TUI-shaped state validates");
+            (state, repository)
+        }
+
+        /// Review 24-08 MEDIUM: after each switch, the daemon's `default`
+        /// equals `describe_default` over a TUI-shaped state given the same
+        /// facts.
+        #[tokio::test]
+        async fn default_row_rows_match_the_tui_shaped_description_after_each_switch() {
+            let fixture = default_row_fixture("default-tui-shaped");
+            let clone = fixture.clone_path();
+            let linked = fixture.root.join("kept");
+            git(
+                &clone,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "kept/feature",
+                    linked.to_str().unwrap(),
+                ],
+            );
+            let linked = linked.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let common = fixture.topology.common_dir.clone();
+            let (mut tui, repository) = tui_shaped_state(&clone, &common, &linked, "kept/feature");
+
+            for step in ["none", "feature", "main"] {
+                match step {
+                    "none" => {}
+                    "feature" => git(&clone, &["switch", "-q", "-c", "feature"]),
+                    _ => git(&clone, &["switch", "-q", "main"]),
+                }
+                if step != "none" {
+                    poll(&fixture.shared);
+                }
+                let facts =
+                    baude_core::default_row::gather_default_facts(&clone, &common).expect("gather");
+                let outcome =
+                    baude_core::default_row::apply_default_transition(&mut tui, repository, &facts)
+                        .expect("the TUI-shaped transition applies");
+                let expected = baude_core::default_row::describe_default(
+                    &tui,
+                    repository,
+                    Some(&outcome.default_row),
+                )
+                .expect("a description");
+                let parent = only_repository(&fixture.app).await;
+                let served = &parent["default"];
+                assert_eq!(
+                    served["state"],
+                    serde_json::to_value(expected.state).unwrap(),
+                    "{step}: {parent}"
+                );
+                assert_eq!(
+                    served["path"],
+                    serde_json::to_value(expected.path.map(|path| path.display().to_string()))
+                        .unwrap(),
+                    "{step}: {parent}"
+                );
+                assert_eq!(
+                    served["branch"],
+                    serde_json::to_value(expected.branch).unwrap(),
+                    "{step}: {parent}"
+                );
+            }
+        }
+
+        /// Review 24-03 MEDIUM: with no Git change a pass gathers nothing,
+        /// and once the entry is DEFAULT_RECHECK_MS old the next pass
+        /// gathers again and sees the other client's suppression.
+        #[tokio::test]
+        async fn default_row_poll_rechecks_after_the_bounded_interval() {
+            let fixture = default_row_fixture("default-recheck");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root.join("wt-main");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            let wt = wt.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let parent = only_repository(&fixture.app).await;
+            let repository = repository_key(&parent);
+            assert_eq!(parent["default"]["state"], "checkout", "{parent}");
+            assert_eq!(poll(&fixture.shared), 0, "nothing changed");
+
+            baude_core::suppression::suppress(
+                &baude_core::persist::config_dir(),
+                &wt,
+                &fixture.topology.common_dir,
+                1,
+            )
+            .unwrap();
+            assert_eq!(poll(&fixture.shared), 0, "the fingerprint cannot see it");
+            crate::manager::lock(&fixture.shared)
+                .age_default_row_for_test(repository, baude_core::default_row::DEFAULT_RECHECK_MS);
+            assert_eq!(poll(&fixture.shared), 1, "the aged entry is gathered");
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(parent["default"]["state"], "held", "{parent}");
+            let reason = parent["default"]["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains("removed from baude"), "{reason}");
+        }
+
+        /// The one `default_row_moved` frame, pinned to its wire framing, as
+        /// JSON.
+        pub(super) fn moved_json(frame: &SseFrame) -> serde_json::Value {
+            assert!(
+                frame.raw.starts_with("event: default_row_moved\ndata: {")
+                    && frame.raw.ends_with("}\n\n")
+                    && !frame.data.contains('\n'),
+                "unexpected wire framing: {:?}",
+                frame.raw
+            );
+            serde_json::from_str(&frame.data).unwrap()
+        }
+
+        /// PIN-03: a switch inside a baude-made default worktree publishes
+        /// one `default_row_moved` event with the shared wording; the row is
+        /// an ordinary managed branch and the default is re-established.
+        #[tokio::test]
+        async fn default_row_moved_event_names_the_switched_worktree() {
+            let made = baude_made_default("default-moved-event").await;
+            let fixture = &made.fixture;
+            let mut events = open_events(&fixture.app).await;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            let frame = moved_frame(&mut events, Duration::from_secs(5))
+                .await
+                .expect("one default_row_moved event");
+            let data = moved_json(&frame);
+            let parent = only_repository(&fixture.app).await;
+            let expected = baude_core::default_row::DefaultNotice {
+                repository: repository_key(&parent),
+                checkout: made.key,
+                branch: Some("other".to_owned()),
+                default_branch: "main".to_owned(),
+                resulting: baude_core::default_row::DefaultState::NotCreated,
+                resulting_detail: None,
+            }
+            .message(parent["display_name"].as_str().unwrap());
+            assert_eq!(data["repository_key"], parent["repository_key"], "{data}");
+            assert_eq!(data["checkout_key"], made.key.get(), "{data}");
+            assert_eq!(data["branch"], "other", "{data}");
+            assert_eq!(data["default_branch"], "main", "{data}");
+            assert_eq!(data["message"], expected.as_str(), "{data}");
+            assert!(
+                moved_frame(&mut events, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "exactly one event"
+            );
+
+            let entry = checkout_entry(&parent, made.key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["managed_by_baude"], true, "{parent}");
+            assert_eq!(entry["branch"], "other", "{parent}");
+            assert_eq!(parent["default"]["state"], "not_created", "{parent}");
+            assert_eq!(parent["default"]["branch"], "main", "{parent}");
+        }
+
+        /// PIN-03: the demoted baude-made worktree is removable and its
+        /// directory is listed for deletion.
+        #[tokio::test]
+        async fn default_row_demoted_worktree_previews_its_directory_removal() {
+            let made = baude_made_default("default-moved-preview").await;
+            let fixture = &made.fixture;
+            git(&made.path, &["switch", "-q", "-c", "other"]);
+            assert_eq!(poll(&fixture.shared), 1);
+            let parent = only_repository(&fixture.app).await;
+            assert_eq!(checkout_entry(&parent, made.key)["role"], "managed_branch");
+
+            let report = preview_report(&fixture.app, made.key).await;
+            let deleted = report_paths(&report, "paths_deleted");
+            assert!(
+                deleted.contains(&made.path.display().to_string()),
+                "{report}"
+            );
+        }
+
+        /// CONTEXT Notices: a main-checkout switch publishes no event.
+        #[tokio::test]
+        async fn default_row_main_switch_publishes_no_event() {
+            let fixture = default_row_fixture("default-main-silent");
+            let clone = fixture.clone_path();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let mut events = open_events(&fixture.app).await;
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            assert_eq!(
+                only_repository(&fixture.app).await["default"]["state"],
+                "not_created"
+            );
+            let frame = moved_frame(&mut events, Duration::from_millis(500)).await;
+            assert!(frame.is_none(), "{frame:?}");
+        }
+
+        /// CONTEXT Notices: the user's own worktree switched away is demoted
+        /// silently, and its removal keeps the directory.
+        #[tokio::test]
+        async fn default_row_user_worktree_switched_away_publishes_no_event() {
+            let fixture = default_row_fixture("default-user-silent");
+            let clone = fixture.clone_path();
+            git(&clone, &["switch", "-q", "-c", "feature"]);
+            let wt = fixture.root.join("wt-user");
+            git(
+                &clone,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+            );
+            let wt = wt.canonicalize().unwrap();
+            admit_removal_session(&fixture.shared, &fixture.app, &clone, None).await;
+            let key = key_of(
+                &checkout_at(&only_repository(&fixture.app).await, &wt)
+                    .expect("the user's worktree is adopted"),
+            );
+            let mut events = open_events(&fixture.app).await;
+            git(&wt, &["switch", "-q", "-c", "other"]);
+
+            assert_eq!(poll(&fixture.shared), 1);
+            let parent = only_repository(&fixture.app).await;
+            let entry = checkout_entry(&parent, key);
+            assert_eq!(entry["role"], "managed_branch", "{parent}");
+            assert_eq!(entry["managed_by_baude"], false, "{parent}");
+            let frame = moved_frame(&mut events, Duration::from_millis(500)).await;
+            assert!(frame.is_none(), "{frame:?}");
+            let report = preview_report(&fixture.app, key).await;
+            assert!(
+                report_paths(&report, "paths_kept").contains(&wt.display().to_string()),
+                "{report}"
+            );
         }
     }
 }

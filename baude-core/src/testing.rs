@@ -494,6 +494,185 @@ pub fn inventory_path(snapshot: &crate::git::RepositorySnapshot, path: &Path) ->
         })
 }
 
+// ---- default-row fixtures (phase 24) ----
+
+/// A repository the default-row rule runs over: the origin it came from, the
+/// main checkout, and the common directory, every path as
+/// [`crate::git::discover_repository`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRowRepo {
+    /// The fixture directory the repository was built in.
+    pub root: PathBuf,
+    /// The upstream the clone was made from, or the bare origin of the pushed shape.
+    pub origin: PathBuf,
+    /// The main checkout, on `main` as returned.
+    pub clone: PathBuf,
+    /// The main checkout's common directory.
+    pub common_dir: PathBuf,
+}
+
+fn default_row_repo(root: &Path, origin: PathBuf, main: &Path) -> DefaultRowRepo {
+    let snapshot = crate::git::discover_repository(main).expect("discover default-row repository");
+    DefaultRowRepo {
+        root: root.to_path_buf(),
+        origin,
+        clone: snapshot.main_worktree,
+        common_dir: snapshot.common_dir,
+    }
+}
+
+/// A real `git clone` of an upstream with one commit on `main`, so
+/// `refs/remotes/origin/HEAD` is recorded the way a user's clone has it. The
+/// main checkout is left on `main`.
+pub fn default_row_clone(root: &Path) -> DefaultRowRepo {
+    let upstream = root.join("upstream");
+    committed_repo(&upstream, &UPSTREAM_SPEC);
+    let clone = root.join("clone");
+    git_in(
+        root,
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().expect("utf-8 upstream path"),
+            clone.to_str().expect("utf-8 clone path"),
+        ],
+    );
+    default_row_repo(root, upstream, &clone)
+}
+
+/// The shape `gh repo create` leaves: a repository pushed to a bare origin
+/// with `git push -u`, so there is no `refs/remotes/origin/HEAD` and the
+/// default comes from the `origin/main` name fallback. The main checkout is
+/// on `main`.
+pub fn default_row_pushed(root: &Path) -> DefaultRowRepo {
+    let origin = root.join("origin.git");
+    let repo = root.join("repo");
+    pushed_repo(&origin, &repo, &UPSTREAM_SPEC);
+    default_row_repo(root, origin, &repo)
+}
+
+/// `<managed root>/<active workspace>/<name>`: a directory this workspace's
+/// [`crate::git::ManagedScope`] owns, so a worktree placed there is this
+/// workspace's and never another's. The parent is created.
+///
+/// Requires an active [`TestRedirect`] on this thread and panics otherwise,
+/// as [`cloned_topology`] does.
+pub fn managed_worktree_dir(name: &str) -> PathBuf {
+    assert!(
+        worktrees_base_override().is_some(),
+        "managed_worktree_dir requires an active TestRedirect on this thread; without one the \
+         worktree would be created under the real managed root"
+    );
+    let path = crate::git::worktrees_base()
+        .join(&crate::workspace::active().name)
+        .join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create managed worktree parent");
+    }
+    path
+}
+
+/// `git worktree list --porcelain` in `repo`, for asserting that a step left
+/// every worktree exactly as it was. Compare outputs, never Git's stderr.
+pub fn worktree_porcelain(repo: &Path) -> String {
+    git_in(repo, &["worktree", "list", "--porcelain"])
+}
+
+/// Every ref and the object it names in `repo`, for asserting that a step
+/// created, moved and deleted no branch.
+pub fn branch_heads(repo: &Path) -> String {
+    git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+// ---- v2 state fixtures (phase 25) ----
+
+/// Apply v2.9.0's `reobserve_branch` rule to `row`, verbatim from
+/// `git show v2.9.0:baude-core/src/lifecycle.rs` lines 529-534: the retained
+/// session branch becomes the short name of what Git reported, and the
+/// observed branch becomes the full ref, `None` when detached.
+///
+/// v2.x bound `Main` and `PrimaryDefault` rows with `Follows`, so every
+/// `git switch` in such a checkout was written into its row this way. That
+/// is the drifted shape the v3 migration has to move, and it differs from
+/// Phase 24's unobserved-switch shape, whose row still says `main`.
+pub fn followed_by_v2(row: &mut crate::repository::SavedCheckout, git_reported: Option<String>) {
+    row.session.branch = git_reported
+        .as_deref()
+        .map(|full| full.strip_prefix("refs/heads/").unwrap_or(full).to_owned());
+    row.observed_branch = git_reported;
+}
+
+/// The full ref `git symbolic-ref -q HEAD` prints in `worktree`, or `None`
+/// when HEAD is detached. Not built on [`git_in`], because the call exits 1
+/// on a detached HEAD, which is an answer here, not a fixture failure.
+pub fn head_ref(worktree: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .current_dir(worktree)
+        .output()
+        .unwrap_or_else(|error| panic!("run git symbolic-ref in {}: {error}", worktree.display()));
+    match output.status.code() {
+        Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+        Some(1) => None,
+        _ => panic!(
+            "git symbolic-ref -q HEAD in {}: {}",
+            worktree.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+/// Rewrite `state` the way a running v2.9.0 left it: every `Main` and
+/// `PrimaryDefault` row whose folder exists, the roles v2 bound with
+/// `Follows`, takes whatever branch Git now reports there through
+/// [`followed_by_v2`]. Pair it with a real `git switch` in the checkout.
+pub fn drift_like_v2(state: &mut crate::repository::RepositoryState) {
+    use crate::repository::CheckoutRole;
+    for row in &mut state.checkouts {
+        if !matches!(row.role, CheckoutRole::Main | CheckoutRole::PrimaryDefault) {
+            continue;
+        }
+        let path = row.observed_path.to_path_buf();
+        if !path.is_dir() {
+            continue;
+        }
+        followed_by_v2(row, head_ref(&path));
+    }
+}
+
+/// Write `state` to `path` as a schema 3 state file and return the bytes.
+///
+/// These are the bytes v2.8.x wrote: `persist.rs` and `repository.rs` are
+/// unchanged since v2.8.1, v2.x saved `StateFile { schema_version: 3, .. }`
+/// through `serde_json::to_vec_pretty`, and this does the same with a plain
+/// `fs::write` that takes no lock. Plan 25-02 pins it against bytes the
+/// v2.8.1 tag itself produces.
+pub fn write_schema3_state(path: &Path, state: &crate::repository::RepositoryState) -> Vec<u8> {
+    let file = crate::persist::StateFile {
+        schema_version: 3,
+        state: state.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&file).expect("serialize a schema 3 state file");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create the state file's directory");
+    }
+    std::fs::write(path, &bytes).expect("write the schema 3 state file");
+    bytes
+}
+
+/// The `schema_version` field of the JSON file at `path`, read straight from
+/// disk and never through the loader, so a test cannot mistake a file the
+/// loader accepts for one it migrated (RESEARCH Pitfall 8).
+pub fn raw_schema_version(path: &Path) -> u64 {
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    value["schema_version"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{} has no unsigned schema_version", path.display()))
+}
+
 // ---- per-run fixture repository template ----
 
 /// The repository [`committed_repo`] builds: one file committed once by one

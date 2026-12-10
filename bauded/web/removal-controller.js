@@ -273,6 +273,7 @@
       }
       // Back to loading with the old plan still drawn: Confirm is off, Cancel
       // works, and a frame naming the target closes it as removed elsewhere.
+      const previewed = modal.report;
       setModal({ ...modal, phase: "loading", errorText: null });
       return refetchRows().catch(() => {}).then(() => {
         if (modal === null || modal.seq !== mine) return;
@@ -284,6 +285,9 @@
           errorText: null,
           drift: true,
         });
+        // Why it came back, in the TUI's words: a default the run now
+        // removes would otherwise look like the plan on screen before.
+        say(removal.recheckNotice(drift.report, previewed));
       });
     }
 
@@ -401,6 +405,25 @@
       deps.onChange();
     }
 
+    // One default_row_moved frame from GET /events: a baude-made default
+    // worktree was switched to another branch and is now an ordinary
+    // worktree. The daemon sends it only then (PIN-03), with the notice the
+    // TUI shows too as `message`. The toast shows that text, and the list
+    // reloads through refetchRows, since a GET /rows already in flight left
+    // before the move and its body may predate it. A frame that cannot be
+    // read, or carries no message, does nothing.
+    function onDefaultRowMoved(data) {
+      let event = null;
+      try {
+        event = JSON.parse(data);
+      } catch (_) {
+        event = null;
+      }
+      if (!isRecord(event) || typeof event.message !== "string" || event.message === "") return;
+      deps.notify(event.message);
+      refetchRows().catch(() => {});
+    }
+
     function unsubscribe() {
       if (events === null) return;
       const source = events;
@@ -409,8 +432,8 @@
     }
 
     // Open GET /events, replacing any source already open, and return it.
-    // Listeners are registered by name: the daemon sends the named event
-    // rows_removed, which never reaches onmessage. The stream has no replay,
+    // Listeners are registered by name: the daemon sends the named events
+    // rows_removed and default_row_moved, which never reach onmessage. The stream has no replay,
     // so an open that follows an error, or a source replacing an earlier one,
     // reconciles through GET /rows.
     function subscribe() {
@@ -421,6 +444,9 @@
       everSubscribed = true;
       source.addEventListener("rows_removed", (event) => {
         if (events === source) onRowsRemoved(event.data);
+      });
+      source.addEventListener("default_row_moved", (event) => {
+        if (events === source) onDefaultRowMoved(event.data);
       });
       source.addEventListener("open", () => {
         if (events !== source || !missedFrames) return;
@@ -457,6 +483,9 @@
     return Array.isArray(value) ? value : [];
   }
 
+  // The default states that draw a line of their own when no checkout is named.
+  const PENDING_DEFAULT_STATES = ["not_created", "held", "unresolved"];
+
   // A remove control for one durable row key, or nothing when the key is not
   // a safe integer. It is a sibling of the card, never a descendant of it: a
   // button inside a button is invalid HTML and a tap would mean two things.
@@ -469,11 +498,19 @@
       + `aria-label="${label}" title="${label}">✕</button>`;
   }
 
-  // A row with no live session: nothing to open, so nothing to tap.
-  function plainLine(removal, row) {
+  function nonEmptyString(value) {
+    return typeof value === "string" && value !== "";
+  }
+
+  // A row with no live session: nothing to open, so nothing to tap. The row
+  // the repository's `default` names takes its branch from that description,
+  // never from its own saved branch, so a retained default whose description
+  // has no branch shows none.
+  function plainLine(removal, row, defaultDetail) {
     const esc = removal.escapeHtml;
+    const branch = isRecord(defaultDetail) ? defaultDetail.branch : row.branch;
     const detail = [
-      typeof row.branch === "string" && row.branch !== "" ? `⎇ ${esc(row.branch)}` : null,
+      nonEmptyString(branch) ? `⎇ ${esc(branch)}` : null,
       esc(row.path),
     ].filter(Boolean).join(" · ");
     return `<div class="rowline">`
@@ -488,12 +525,29 @@
     return typeof html === "string" && html !== "" ? html : null;
   }
 
-  // What a checkout is, in the two words a user has for it. The repository's
-  // own checkout is `main` whichever of its two roles the daemon gave it.
+  // What a checkout is, from its role alone: the fallback for a body that
+  // carries no `default` object. primary_default is the default row, not the
+  // repository's main checkout (PIN-05).
   function roleLabel(role) {
-    if (role === "main" || role === "primary_default") return "main";
+    if (role === "main") return "main";
+    if (role === "primary_default") return "default";
     if (role === "managed_branch") return "worktree";
     return "";
+  }
+
+  // What a checkout is when its repository carries a `default` object, the
+  // description the TUI renders too. That object is then the only source of
+  // the `default` label: exactly the checkout it names reads `default`,
+  // whatever its role. Any other primary_default checkout reads `main` at the
+  // repository's own path and `worktree` elsewhere, so the page never shows
+  // two default rows even when a role and the description disagree.
+  function describedLabel(repository, checkout) {
+    const named = repository.default.checkout_key;
+    if (Number.isSafeInteger(named) && checkout.checkout_key === named) return "default";
+    if (checkout.role === "primary_default") {
+      return checkout.path === repository.path ? "main" : "worktree";
+    }
+    return roleLabel(checkout.role);
   }
 
   // The rows of one group in the order served, archived ones after the rest.
@@ -524,13 +578,69 @@
     return archivedLast(asArray(sessions).filter((session) => isRecord(session) && !claimed.has(session.id)));
   }
 
+  // The repository's default as a line of its own, or nothing. Drawn only
+  // when the description names no checkout and the default is not_created,
+  // held or unresolved: the one predicate the TUI's pending row follows too.
+  // A description that names a checkout labels that checkout instead, and a
+  // removed default draws nothing. The line is display only in Phase 24: it
+  // has no remove control and no create control, since creating the default
+  // stays indirect, through POST /sessions.
+  function defaultLine(removal, repository) {
+    const view = repository.default;
+    if (!isRecord(view)) return "";
+    if (view.checkout_key !== null && view.checkout_key !== undefined) return "";
+    if (!PENDING_DEFAULT_STATES.includes(view.state)) return "";
+    const esc = removal.escapeHtml;
+    const branch = nonEmptyString(view.branch) ? `<span class="name">⎇ ${esc(view.branch)}</span>` : "";
+    const status = view.state === "not_created"
+      ? "not created"
+      : nonEmptyString(view.reason) ? esc(view.reason) : "";
+    return `<div class="rowwrap pendingdefault"><div class="rowline">`
+      + `<div class="line1"><span class="role">default</span>${branch}</div>`
+      + `${status !== "" ? `<div class="line2">${status}</div>` : ""}</div></div>`;
+  }
+
+  // Why the v3 state migration demoted the repository's default or left it
+  // with no default row, as a line of its own, or nothing. GET /rows carries
+  // `migration` for such a repository until its published default changes, so
+  // a phone-only user reads the reason under the heading whether or not the
+  // checkout is active. The label is one of two constants chosen by `state`,
+  // never copied from it: `demoted` for a demoted note, `left as it was` for
+  // any other. The same markup shape as defaultLine, so the stylesheet needs
+  // no change.
+  function migrationLine(removal, repository) {
+    const note = repository.migration;
+    if (!isRecord(note) || !nonEmptyString(note.reason)) return "";
+    const esc = removal.escapeHtml;
+    const label = note.state === "demoted" ? "demoted" : "left as it was";
+    return `<div class="rowwrap pendingdefault migrationleft"><div class="rowline">`
+      + `<div class="line1"><span class="role">migration</span>${label}</div>`
+      + `<div class="line2">${esc(note.reason)}</div></div></div>`;
+  }
+
   // One row: its card when it has a live session the page knows, else its
   // name and path, then what it is, then its remove control.
-  function rowHtml(removal, kind, key, row, role, options) {
+  //
+  // defaultDetail is the repository's `default` object, passed only for the
+  // checkout it names. That row shows the description, not its own fields:
+  // the tag carries the description's branch, the plain line takes its branch
+  // from it, and its reason follows the body. A live card is left as the page
+  // renders it, since its branch is the session's own live fact; the tag
+  // beside it still names the default branch.
+  function rowHtml(removal, kind, key, row, role, options, defaultDetail) {
+    const esc = removal.escapeHtml;
+    const detail = isRecord(defaultDetail) ? defaultDetail : null;
     const card = cardFor(options, row.session_id);
-    const body = card !== null ? card : plainLine(removal, row);
-    const tag = role !== "" ? `<span class="role">${removal.escapeHtml(role)}</span>` : "";
-    return `<div class="rowwrap${row.archived === true ? " archived" : ""}">${body}${tag}`
+    const body = card !== null ? card : plainLine(removal, row, detail);
+    const reason = detail !== null && nonEmptyString(detail.reason)
+      ? `<div class="reason">${esc(detail.reason)}</div>`
+      : "";
+    const main = reason === "" ? body : `<div class="rowmain">${body}${reason}</div>`;
+    let tag = role !== "" ? `<span class="role">${esc(role)}</span>` : "";
+    if (detail !== null && nonEmptyString(detail.branch)) {
+      tag += `<span class="rolebranch">${esc(detail.branch)}</span>`;
+    }
+    return `<div class="rowwrap${row.archived === true ? " archived" : ""}">${main}${tag}`
       + `${removeControl(removal, kind, key, row.display_name)}</div>`;
   }
 
@@ -555,8 +665,13 @@
         + `<span class="path">${esc(repository.path)}</span></div>`
         + `${removeControl(removal, "repository", repository.repository_key, repository.display_name)}`
         + `</div>`;
+      html += defaultLine(removal, repository);
+      html += migrationLine(removal, repository);
+      const described = isRecord(repository.default);
       for (const checkout of archivedLast(repository.checkouts)) {
-        html += rowHtml(removal, "checkout", checkout.checkout_key, checkout, roleLabel(checkout.role), options);
+        const label = described ? describedLabel(repository, checkout) : roleLabel(checkout.role);
+        const detail = described && label === "default" ? repository.default : null;
+        html += rowHtml(removal, "checkout", checkout.checkout_key, checkout, label, options, detail);
       }
       html += "</div>";
     }

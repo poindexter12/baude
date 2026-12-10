@@ -196,6 +196,94 @@ pub struct RemovalReport {
     /// Clearings the real run attempted and could not perform. Always empty
     /// in a preview.
     pub clearing_failures: Vec<ClearingFailure>,
+    /// The removed checkout rows that hold the repository's default role
+    /// while their parent survives, whose removal records a removed primary
+    /// with `suppress_primary` and so stops the repository's default being
+    /// re-established. Absent from reports of older versions, read as none.
+    #[serde(default)]
+    pub primary_suppressed: Vec<RowKey>,
+}
+
+/// The confirmation section heading for [`RemovalReport::primary_suppressed`].
+/// The TUI and the PWA's `removal.js` both show these words.
+pub const PRIMARY_SUPPRESSED_HEADING: &str = "default checkout removed";
+
+/// The line under that section, saying what removing the default means.
+pub const PRIMARY_SUPPRESSED_NOTE: &str =
+    "baude will not recreate it until its folder is opened again";
+
+/// The notice for a confirm that was asked again because what the run would
+/// do changed since the preview.
+pub const RECHECK_NOTICE: &str =
+    "rows changed since the preview; review the refreshed confirmation";
+
+/// The notice for a confirm asked again because the row became the
+/// repository's default after the preview.
+pub const RECHECK_NOW_DEFAULT_NOTICE: &str =
+    "this row is now the repository's default; review the refreshed confirmation";
+
+/// The notice for a confirm asked again because the row stopped being the
+/// repository's default after the preview.
+pub const RECHECK_NO_LONGER_DEFAULT_NOTICE: &str =
+    "this row is no longer the repository's default; review the refreshed confirmation";
+
+impl RemovalReport {
+    /// The notice a client shows when `self`, recomputed at confirm time,
+    /// replaced `previewed` on screen. A removed default the preview did not
+    /// promise comes first, because it is the change the user cannot see
+    /// from the rows and paths alone (review 24 iteration 2 WR-01); then one
+    /// the preview promised and the run no longer performs; otherwise the
+    /// rows changed. `removal.js` `recheckNotice` decides the same way.
+    pub fn recheck_notice(&self, previewed: &RemovalReport) -> &'static str {
+        let gained = self
+            .primary_suppressed
+            .iter()
+            .any(|key| !previewed.primary_suppressed.contains(key));
+        let lost = previewed
+            .primary_suppressed
+            .iter()
+            .any(|key| !self.primary_suppressed.contains(key));
+        if gained {
+            RECHECK_NOW_DEFAULT_NOTICE
+        } else if lost {
+            RECHECK_NO_LONGER_DEFAULT_NOTICE
+        } else {
+            RECHECK_NOTICE
+        }
+    }
+
+    /// Whether `self`, recomputed at confirm time, promises what `previewed`
+    /// promised (D-08): the same rows, the same runtimes killed, the same
+    /// paths deleted and the same removed primaries. A difference means the
+    /// user is asked again instead of the removal running. `cleared` and
+    /// `already_removed` are filesystem probes that would make the check
+    /// flap on advisory state, so they are not compared; a removed primary
+    /// is compared because the same rows and paths can be removed either as
+    /// the repository's default, which suppresses it, or as an ordinary
+    /// worktree (review 24 WR-01).
+    pub fn same_action(&self, previewed: &RemovalReport) -> bool {
+        self.rows_removed == previewed.rows_removed
+            && self.runtimes_killed == previewed.runtimes_killed
+            && self.paths_deleted == previewed.paths_deleted
+            && self.primary_suppressed == previewed.primary_suppressed
+    }
+}
+
+/// The checkout rows among `checkouts` whose removal writes a removed
+/// primary: a `PrimaryDefault` row whose repository is not removed with it,
+/// the rule `update_suppression` applies.
+fn primary_suppressions<'a>(
+    checkouts: impl IntoIterator<Item = &'a SavedCheckout>,
+    removed_repositories: &[RepositoryKey],
+) -> Vec<RowKey> {
+    checkouts
+        .into_iter()
+        .filter(|checkout| {
+            checkout.role == CheckoutRole::PrimaryDefault
+                && !removed_repositories.contains(&checkout.repository_key)
+        })
+        .map(|checkout| RowKey::Checkout(checkout.key))
+        .collect()
 }
 
 /// Why a managed worktree could not be removed from disk. Owned here so this
@@ -383,7 +471,15 @@ pub fn preview_removal(
 ) -> Result<RemovalReport, RemovalError> {
     let set = select_rows(state, target)?;
     let planned = planned_clearings(state, &set);
-    Ok(report_from_set(&set, planned, None))
+    let checkout_keys = set.checkout_keys();
+    let primary_suppressed = primary_suppressions(
+        state
+            .checkouts
+            .iter()
+            .filter(|checkout| checkout_keys.contains(&checkout.key)),
+        &set.repository_keys(),
+    );
+    Ok(report_from_set(&set, planned, primary_suppressed, None))
 }
 
 /// One live runtime handed to `remove`, owned for the call. The caller moves
@@ -588,9 +684,16 @@ pub fn commit(
     let (candidate, removed) = candidate_without(state, &set)?;
     let (persistence, readers_parked) = persist_stage(state, candidate, &set, runtimes, save)?;
     let clearing = clear_stage(&removed, state, &planned);
+    let removed_repositories: Vec<RepositoryKey> = removed
+        .repositories
+        .iter()
+        .map(|repository| repository.key)
+        .collect();
+    let primary_suppressed = primary_suppressions(&removed.checkouts, &removed_repositories);
     Ok(report_from_set(
         &set,
         planned,
+        primary_suppressed,
         Some(StageResults {
             killed: effects.killed,
             disk: effects.disk,
@@ -1253,6 +1356,7 @@ fn probe_disk(action: DiskAction, path: &Path) -> DiskAction {
 fn report_from_set(
     set: &RemovalSet,
     planned: Vec<ClearedItem>,
+    primary_suppressed: Vec<RowKey>,
     stages: Option<StageResults>,
 ) -> RemovalReport {
     let rows_removed = set.rows.iter().map(|row| row.row).collect();
@@ -1269,6 +1373,7 @@ fn report_from_set(
             persistence: stages.persistence,
             cleared: stages.clearing.cleared,
             clearing_failures: stages.clearing.failures,
+            primary_suppressed,
         };
     }
     let mut report = RemovalReport {
@@ -1283,6 +1388,7 @@ fn report_from_set(
         persistence: PersistenceOutcome::Planned,
         cleared: planned,
         clearing_failures: Vec::new(),
+        primary_suppressed,
     };
     for row in &set.rows {
         if let Some(runtime) = &row.runtime {
@@ -1769,6 +1875,45 @@ mod tests {
         assert_eq!(set.rows[0].runtime, None);
         assert_eq!(set.rows[0].main_worktree, None);
         assert_eq!(set.rows[0].common_dir, None);
+    }
+
+    #[test]
+    fn preview_names_the_removed_primary_and_confirm_compares_it() {
+        let f = fixture("primary-suppressed");
+        let default = preview_removal(&f.state, RemovalTarget::Checkout(f.c2)).expect("preview");
+        let branch = preview_removal(&f.state, RemovalTarget::Checkout(f.c3)).expect("preview");
+        let parent = preview_removal(&f.state, RemovalTarget::Repository(f.k)).expect("preview");
+
+        assert_eq!(default.primary_suppressed, vec![RowKey::Checkout(f.c2)]);
+        assert!(branch.primary_suppressed.is_empty());
+        assert!(
+            parent.primary_suppressed.is_empty(),
+            "a parent removal drops its children's entries instead"
+        );
+        // The same rows and paths removed as an ordinary worktree is a
+        // different action (review 24 WR-01).
+        let mut ordinary = default.clone();
+        ordinary.primary_suppressed.clear();
+        assert!(default.same_action(&default.clone()));
+        assert!(!default.same_action(&ordinary));
+        assert_eq!(
+            default.recheck_notice(&ordinary),
+            super::RECHECK_NOW_DEFAULT_NOTICE
+        );
+        assert_eq!(
+            ordinary.recheck_notice(&default),
+            super::RECHECK_NO_LONGER_DEFAULT_NOTICE
+        );
+        assert_eq!(
+            branch.recheck_notice(&default),
+            super::RECHECK_NO_LONGER_DEFAULT_NOTICE
+        );
+        assert_eq!(parent.recheck_notice(&branch), super::RECHECK_NOTICE);
+        // A report from a version without the field reads as none.
+        let mut wire = serde_json::to_value(&default).unwrap();
+        wire.as_object_mut().unwrap().remove("primary_suppressed");
+        let old: RemovalReport = serde_json::from_value(wire).unwrap();
+        assert!(old.primary_suppressed.is_empty());
     }
 
     #[test]

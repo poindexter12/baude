@@ -2,20 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v3.0
 milestone_name: Default Branch Fidelity
-current_phase: 24
-current_phase_name: Pinned Default Rows
-status: planning
-stopped_at: Phase 23 complete, ready to plan Phase 24
-last_updated: "2026-12-01T21:10:17.515Z"
-last_activity: 2026-12-01
-last_activity_desc: Phase 23 complete, transitioned to Phase 24
-state_head: c0ab98ded66d9945def6c421706e36cdb63ed5b8
+current_phase: 26
+current_phase_name: Validation and v3.0.0 Release
+current_plan: Not started
+status: executing
+stopped_at: Phase 25 complete, ready to plan Phase 26
+last_updated: "2026-12-08T14:57:57.233Z"
+last_activity: 2026-12-07
+last_activity_desc: Phase 25 complete, transitioned to Phase 26
+state_head: 4f6664b39648edae79b691f9ed0a0632f97523a4
 progress:
   total_phases: 4
-  completed_phases: 1
-  total_plans: 7
-  completed_plans: 7
-  percent: 25
+  completed_phases: 3
+  total_plans: 36
+  completed_plans: 22
+  percent: 61
 ---
 
 # Project State
@@ -25,16 +26,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** You can see at a glance which of your many coding-agent sessions needs you next and act on it from the terminal or phone.
-**Current focus:** Phase 23 — Remote-Authoritative Default Branch
+**Current focus:** Phase 24 — Pinned Default Rows
 
 ## Current Position
 
-Phase: 24 — Pinned Default Rows
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-12-01 — Phase 23 complete, transitioned to Phase 24
+Phase: 26 (Validation and v3.0.0 Release) — READY TO EXECUTE
+Current Plan: Not started
+Total Plans in Phase: 14
+Status: Ready to execute
+Last activity: 2026-12-07 — Phase 25 complete, transitioned to Phase 26
 
-Progress: [███░░░░░░░] 25%
+Progress: [██████░░░░] 61%
 
 
 ## Performance Metrics
@@ -65,6 +67,8 @@ Progress: [███░░░░░░░] 25%
 | 22.1 | 11 | - | - |
 | 22 | 8 | - | - |
 | 23 | 7 | - | - |
+| 24 | 8 | - | - |
+| 25 | 7 | - | - |
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
@@ -141,6 +145,21 @@ Progress: [███░░░░░░░] 25%
 | Phase 23 P05 | 15 min | 3 tasks | 3 files |
 | Phase 23 P06 | 26 min | 3 tasks | 4 files |
 | Phase 23 P07 | 13 min | 2 tasks | 2 files |
+| Phase 24 P01 | 16min | 3 tasks | 5 files |
+| Phase 24 P02 | 27min | 3 tasks | 2 files |
+| Phase 24 P03 | 27min | 3 tasks | 4 files |
+| Phase 24 P04 | 51min | 3 tasks | 3 files |
+| Phase 24 P06 | 26min | 3 tasks | 3 files |
+| Phase 24 P05 | 46min | 3 tasks | 3 files |
+| Phase 24 P07 | 10min | 2 tasks | 4 files |
+| Phase 24 P08 | 16min | 2 tasks | 3 files |
+| Phase 25 P01 | 23h 2m wall clock | 3 tasks | 9 files |
+| Phase 25 P02 | 53 min | 3 tasks | 3 files |
+| Phase 25 P03 | 87 min | 2 tasks | 1 files |
+| Phase 25 P04 | 1h 49m | 3 tasks | 3 files |
+| Phase 25 P05 | 37m | 3 tasks | 4 files |
+| Phase 25 P06 | 30 min | 3 tasks | 2 files |
+| Phase 25 P07 | 50 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -357,6 +376,52 @@ Recent decisions affecting current work (full log in PROJECT.md):
 - [Phase 23]: 23-06: a failed save-only save removes a managed default worktree it created before rolling back, through git::compensate_created_default_worktree
 - [Phase 23]: An unavailable repository parent shows r refresh even when its kind carries a retry capability, because r there dispatches RefreshDefault
 - [Phase 23]: README names the detached and unborn main-checkout refusal as in this version, not by phase number
+- [Phase 24]: 24-01: the default row is decided by one pure plan over one Git snapshot, applied on a clone and committed only after validate_for_save; a transition never writes a lifecycle
+- [Phase 24]: 24-01: holder arms run suppression first, then verified usability, then retention; a linked holder is usable only on an Ok reconcile_checkout of its path
+- [Phase 24]: 24-01: a missing PrimaryDefault is retained as Held Unusable only while its saved branch is the resolved default and nothing else holds it; otherwise it is demoted to ManagedBranch
+- [Phase 24]: 24-01: PIN requirements left Pending after the core rule; surfaces in 24-03 to 24-08 complete them
+- [Phase 24]: 24-02: DefaultNotice is emitted only for a demoted baude-made row whose own HEAD moved; notices are planned as DefaultTransition.notify and filled in by the apply once the resulting default is known
+- [Phase 24]: 24-02: BranchBinding::Transitions for PrimaryDefault - reconciliation and plan_reopen never re-observe a default row's drift; callers run apply_default_transition first, then reverify_transitioned_rows and record_reverified_rows, then save once
+- [Phase 24]: 24-02: a Detached refusal on a row recorded detached is consistent on every binding; record_checkout_reconciliation never writes Protected beside Launching, Running or Stopping
+- [Phase 24]: 24-03: remote authority reads config and refs only, the default local branch's upstream remote, then the anchor, then origin; no checkout HEAD picks the remote
+- [Phase 24]: 24-03: a detached main checkout resolves the default; DetachedMainHead removed
+- [Phase 24]: 24-03: open_default_worktree decides through plan_default_transition, creates only on NotCreated, adopts after a failed add, compensates at both layers
+- [Phase 24]: 24-03: head_fingerprint is stat-only; DEFAULT_RECHECK_MS 30000 is an eligibility threshold, not a wall-clock bound
+- [Phase 24]: Default-row check timing uses meta::now_unix_ms because pty::now_ms starts near zero per process
+- [Phase 24]: DefaultChoice::Recorded replaces Resolved: admission always resolves the transition's default offline over the recorded refs
+- [Phase 24]: Admission saves once against the state before ensure_repository_row and opens the default when it is the main path's row, else the admitted path's row
+- [Phase 24]: DefaultFacts::read_verified extracted in core so admission and refresh verify a linked holder without discovering again
+- [Phase 24]: A suppression lift that removed an entry clears every cached default in the TUI
+- [Phase 24]: 24-06: poll_default_rows takes no manager lock across Git; it reserves the repository, gathers and verifies unlocked, and commits to the latest live state with one save
+- [Phase 24]: 24-06: admission, reopen and checkout removal run the default-row transition under the lock as explicit user actions; removal answers drift on a saved change and blocked on a pre-replacement save failure
+- [Phase 24]: 24-06: GET /rows gains an additive default object per repository from describe_default; default_row_moved is a notice and GET /rows stays authoritative
+- [Phase 24]: 24-06: a primary_default row at the main path holds the main role for a second plain admission
+- [Phase 24]: 24-05: no surface falls back to the Main row; a repository parent or pending default dispatches on DefaultState before any checkout or runtime is used
+- [Phase 24]: 24-05: the TUI shows the description's branch on a default row only when it has a reason; the status line shows it for the selected default row
+- [Phase 24]: 24-05: Enter-to-create rolls back for every outcome before replacement and compensates only a worktree it created; a failed compensation keeps the row and marks persistence dirty
+- [Phase 24]: The PWA default row reads only repository.default for its label; roles are the fallback when no default object is served
+- [Phase 24]: The named default row shows the description's branch beside its tag and its reason under its body; a live card keeps the session's own branch
+- [Phase 24]: default_row_moved reloads through refetchRows so an in-flight GET /rows is never reused as the reload
+- [Phase 24]: 24-08: PWA shell cache bumped to baude-v9 with the phase, because 24-07 changed shell files and the project bumps on every shell change
+- [Phase 24]: 24-08: PIN-01 to PIN-05 marked complete on green gates; the live TUI, daemon and PWA comparison and the separate TUI and phone notice checks are pending human verification
+- [Phase 25]: 25-01: v1, v2 and legacy conversions save at schema 3 and load as NeedsDefaultMigration, so no load path stamps schema 4 without the default-row migration
+- [Phase 25]: 25-01: the schema 3 backup is published only whole, by hard_link, else renamex_np RENAME_EXCL or renameat2 RENAME_NOREPLACE, else the migration refuses before the name exists
+- [Phase 25]: 25-01: migration temps live in .{file}.schema4.tmp- and .{file}.schema3.bak.tmp-, swept only under the workspace lock, after a committed write and on every locked schema 4 load
+- [Phase 25]: 25-02: an Unresolved default counts as left whatever was demoted; Held and Removed count as left only after a PrimaryDefault demotion, so an already-held default with nothing to move stays Unchanged
+- [Phase 25]: 25-02: the left clauses live in the one shared MigrationReport::message, so the TUI shows the same left names and reasons the daemon logs
+- [Phase 25]: 25-02: the schema 3 golden comes from the v2.8.1 tag, commit 0c64963, built in a scratch worktree; its builder and capture test are in 25-02-SUMMARY.md
+- [Phase 25]: 25-03: a name ending in .schema3.bak is a Backup only when its prefix classifies as a derived State name; otherwise the existing rules apply, so look-alikes stay Ambiguous
+- [Phase 25]: 25-03: the scanner judges every derived backup with read_schema3_backup, and a listed backup with no entry at read time is StateUnreadable
+- [Phase 25]: 25-04: the TUI seeds its default cache from the migration report and draws the one announcement from a status-notice slot whose TTL starts at the first frame step_with reports drawn
+- [Phase 25]: 25-04: every restore error goes through note_restore_error and is queued ahead of the announcement
+- [Phase 25]: 25-04: a failed Phase B release is tracked by session id and skipped, because the killed PTY stays marked gated
+- [Phase 25]: 25-05: migration_left holds only repositories left with no default row; held and unresolved ones keep their reason in default.reason
+- [Phase 25]: 25-05: publish_default is the one published insert, so it alone clears the migration note
+- [Phase 25]: 25-05: migration_failure_for_test is consulted ahead of the scheduled save fault so an ordering test faults only the migration write
+- [Phase 25]: Plan 25-06: the two-loaders test re-executes the test binary, because a second load in one process hits the process-wide lock cache and proves nothing
+- [Phase 25]: Plan 25-06: the StopAfterLink crash case relaunches once with a stop after the backup step, because the post-commit sweep also removes backup temps and hid a Kept path that skipped its own sweep
+- [Phase 25]: Plan 25-06: persist::park_until_killed is the one ready-then-sleep park every test seam shares
+- [Phase 25]: Plan 25-07: the released v2.8.1 run is Phase 26 success criterion 5, with per-binary observations and stops defined; filter, gate.sh and gate.sh --linux all exit 0 on fb17237
 
 ### Pending Todos
 
@@ -370,8 +435,8 @@ Open questions for v3.0, settle in discuss-phase before planning:
 
 - [Phase 23] DEFR-05 corrects a stale remote HEAD "when the repository is added or refreshed", which means asking the remote even when a HEAD is recorded. "Refreshed" is undefined. If it means every startup, each repository adds a network call to a first frame already measured at 5,537 ms, and an SSH agent that raises a GUI approval prompt (1Password) is not stopped by `BatchMode` or `GIT_TERMINAL_PROMPT=0`. Decide whether refresh is startup, an explicit action, or admission only.
 - [Phase 23] DEFR-02 records only a verified answer. When the remote names a branch with no local remote-tracking ref (never fetched), verification fails; decide whether that falls through to DEFR-03 or refuses. baude does not fetch.
-- [Phase 24] `resolve_default_branch` (`baude-core/src/git.rs`) still refuses a detached main checkout up front with `DetachedMainHead`, which ties resolution to the main checkout's state. Decide whether a detached main checkout counts as "off the default branch" under PIN-02.
-- [Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.
+- ~~[Phase 24] `resolve_default_branch` refuses a detached main checkout up front with `DetachedMainHead`.~~ Resolved in 24-03: a detached main checkout counts as off the default branch and resolves by the HEAD-independent remote order; `DetachedMainHead` is removed. The README text that still says a detached main is refused is rewritten in 24-08.
+- ~~[Phase 24] `admit_repository_follows_a_git_switch_in_the_unmanaged_primary` in `baude/src/app.rs` pins today's follow behavior and must be inverted, not deleted.~~ Resolved in 24-04: inverted as `admit_repository_keeps_a_switched_main_checkout_as_main_and_moves_the_default`.
 - [Phase 25] MIGR-04 needs no change to old binaries: the v2.x loader already returns `LoadError::UnsupportedVersion` for an unknown schema (`baude-core/src/persist.rs`, pinned by the schema 99 test). Confirm v2.8.1 stops on that error rather than starting with blank state and saving over the migrated file.
 
 Carried from earlier milestones:
@@ -462,8 +527,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T21:55:50.423Z
-Stopped at: Phase 23 complete, ready to plan Phase 24
+Last session: 2026-12-07T05:39:17.322Z
+Stopped at: Phase 25 complete, ready to plan Phase 26
 Resume file: None
 
 ## Operator Next Steps

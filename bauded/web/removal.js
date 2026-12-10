@@ -15,6 +15,17 @@
 
   const ROW_KINDS = ["repository", "checkout", "standalone"];
 
+  // Words the TUI shows too. The authority is baude-core/src/removal.rs:
+  // PRIMARY_SUPPRESSED_HEADING, PRIMARY_SUPPRESSED_NOTE and the three
+  // RECHECK_* notices. Change them there first, then here.
+  const PRIMARY_SUPPRESSED_HEADING = "default checkout removed";
+  const PRIMARY_SUPPRESSED_NOTE = "baude will not recreate it until its folder is opened again";
+  const RECHECK_NOTICE = "rows changed since the preview; review the refreshed confirmation";
+  const RECHECK_NOW_DEFAULT_NOTICE =
+    "this row is now the repository's default; review the refreshed confirmation";
+  const RECHECK_NO_LONGER_DEFAULT_NOTICE =
+    "this row is no longer the repository's default; review the refreshed confirmation";
+
   function hasOwn(object, key) {
     return Object.prototype.hasOwnProperty.call(object, key);
   }
@@ -187,12 +198,31 @@
     const alreadyRemoved = asArray(source.already_removed);
     const cleared = asArray(source.cleared);
 
+    // A row named with its branch, the same way in every section that names
+    // it, as the TUI's row_label does. Raw text: renderConfirmation escapes.
+    const withBranch = (row) => (row.branch ? `${row.label} ⎇ ${row.branch}` : row.label);
     const sections = [
       {
         label: "rows dropped",
         count: rows.length,
-        lines: rows.map((row) => (row.branch ? `${row.label} ⎇ ${row.branch}` : row.label)),
+        lines: rows.map(withBranch),
       },
+    ];
+    // Removing the repository's default checkout records that the user
+    // removed it, which rows and paths alone cannot show. A report from a
+    // daemon too old to send the field reads as none.
+    const primaries = asArray(source.primary_suppressed);
+    if (primaries.length > 0) {
+      sections.push({
+        label: PRIMARY_SUPPRESSED_HEADING,
+        count: primaries.length,
+        lines: [
+          ...primaries.map((rowKey) => withBranch(rowName(rowKey, index))),
+          PRIMARY_SUPPRESSED_NOTE,
+        ],
+      });
+    }
+    sections.push(
       {
         label: "runtimes killed",
         count: killed.length,
@@ -206,7 +236,7 @@
       },
       { label: "paths deleted", count: deleted.length, lines: orNone(paths(deleted)) },
       { label: "paths kept", count: kept.length, lines: orNone(paths(kept)) },
-    ];
+    );
     if (alreadyRemoved.length > 0) {
       sections.push({
         label: "already removed",
@@ -304,6 +334,21 @@
     }
     if (isRecord(parsed) && hasOwn(parsed, "rows_removed")) return { report: parsed, text: null };
     return { report: null, text };
+  }
+
+  // The notice for a 409: why the confirmation came back with `fresh` in
+  // place of `previewed`. Decided as RemovalReport::recheck_notice in
+  // baude-core/src/removal.rs decides it: a removed default the preview did
+  // not promise first, then one it promised and the run no longer performs,
+  // otherwise the rows changed. Raw text; the caller's notify shows it.
+  function recheckNotice(fresh, previewed) {
+    const primaries = (report) => (isObject(report) ? asArray(report.primary_suppressed) : []);
+    const now = primaries(fresh);
+    const before = primaries(previewed);
+    const missingFrom = (list) => (rowKey) => !list.some((other) => keyEquals(other, rowKey));
+    if (now.some(missingFrom(before))) return RECHECK_NOW_DEFAULT_NOTICE;
+    if (before.some(missingFrom(now))) return RECHECK_NO_LONGER_DEFAULT_NOTICE;
+    return RECHECK_NOTICE;
   }
 
   // One display string per report.clearing_failures entry. Those happen after
@@ -418,6 +463,7 @@
     pruneTombstones,
     applySnapshot,
     parseDriftBody,
+    recheckNotice,
     clearingFailures,
     removalNotice,
     sessionRequestOutcome,

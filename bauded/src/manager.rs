@@ -12,6 +12,10 @@ use serde::Serialize;
 use tokio::sync::{broadcast, Notify};
 
 use baude_core::backend;
+use baude_core::default_row::{
+    self, DefaultNotice, DefaultOutcome, DefaultRow, DefaultState, DefaultTransitionError,
+    HeadFingerprint,
+};
 use baude_core::git;
 use baude_core::lifecycle::{self, CollisionReport, LifecycleOutcome, RepositoryReservations};
 use baude_core::meta::{now_unix_ms, ClaudeMeta, HookEvent};
@@ -179,10 +183,35 @@ fn route_plain_admission(
 pub const EVENTS_CAPACITY: usize = 64;
 
 /// A daemon-wide event, published to every `GET /events` subscriber.
+///
+/// SSE drops the oldest events for a subscriber that falls more than
+/// [`EVENTS_CAPACITY`] behind, so an event is a notice, never the record:
+/// `GET /rows` is authoritative for what exists and for the default row.
 #[derive(Clone, Debug)]
 pub enum DaemonEvent {
     /// One committed `POST /removals`, carrying the report that call returned.
     RowsRemoved(RemovalReport),
+    /// PIN-03: a baude-made default worktree was switched away and is now an
+    /// ordinary managed branch row. Published only after the one save that
+    /// committed that demotion wrote, or failed after replacement, never for
+    /// a refused or rolled-back transition, and never for a main-checkout
+    /// switch or the user's own worktree.
+    DefaultRowMoved(DefaultRowMovedEvent),
+}
+
+/// The data of a `default_row_moved` event.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DefaultRowMovedEvent {
+    pub repository_key: u64,
+    /// The demoted row, now `managed_branch`.
+    pub checkout_key: u64,
+    /// The short branch the worktree is now on, `null` when detached.
+    pub branch: Option<String>,
+    /// The resolved default branch, short.
+    pub default_branch: String,
+    /// `DefaultNotice::message` for the repository's display name, the one
+    /// wording the TUI and the PWA show too. It never carries Git stderr.
+    pub message: String,
 }
 
 impl DaemonEvent {
@@ -190,6 +219,7 @@ impl DaemonEvent {
     pub fn name(&self) -> &'static str {
         match self {
             DaemonEvent::RowsRemoved(_) => "rows_removed",
+            DaemonEvent::DefaultRowMoved(_) => "default_row_moved",
         }
     }
 
@@ -197,6 +227,7 @@ impl DaemonEvent {
     pub fn data(&self) -> serde_json::Result<String> {
         match self {
             DaemonEvent::RowsRemoved(report) => serde_json::to_string(report),
+            DaemonEvent::DefaultRowMoved(moved) => serde_json::to_string(moved),
         }
     }
 }
@@ -284,6 +315,9 @@ pub struct RemovalInFlight {
     rows: Vec<RowKey>,
     #[cfg(test)]
     pause: Option<RemovalPauseForTest>,
+    /// The repository the reservation holds, whose cached default a
+    /// committed removal drops.
+    repository: Option<RepositoryKey>,
     /// Held, never read: dropping the value releases the repository.
     _repository_reservation: Option<lifecycle::RepositoryReservation>,
     /// Held, never read: dropping the value releases the standalone row.
@@ -610,6 +644,277 @@ pub enum RefreshCommitRefusal {
     Busy,
 }
 
+/// One default-row poll pass (phase 24, CONTEXT FU-5): notice a `git switch`
+/// or any other change to a repository's default-row inputs and run the
+/// shared transition for it. Returns how many repositories it applied, that
+/// is, gathered, committed and published, whether or not their state changed.
+///
+/// No Git runs under the manager lock here. `rows()` and every request take
+/// that lock, so they must never wait on Git (review 24-06 HIGH). Nor does
+/// the pass hold the repository reservation across its Git work: removal,
+/// admission, activation and reopen take that reservation and refuse a
+/// busy repository, so a background pass holding it would refuse users for
+/// no action of theirs (review 24 WR-03). Per repository:
+///
+/// 1. With no lock, stat its [`default_row::head_fingerprint`]. A repository
+///    whose fingerprint equals its cache entry's and whose entry is younger
+///    than [`default_row::DEFAULT_RECHECK_MS`] is skipped.
+/// 2. Under a brief lock, skip it when a reservation holds it now, and
+///    otherwise read its reservation generation.
+/// 3. With the lock released and nothing held, gather the facts through
+///    [`default_row::gather_default_facts`] with the saved main worktree and
+///    common directory, which refuses a main folder now holding another
+///    repository (review 24-06 cycle 2 HIGH). An error records a failure
+///    memo, applies nothing and is logged.
+/// 4. Under a brief lock, stage the transition on a clone of the state
+///    ([`Manager::stage_default_facts`]); nothing live changes.
+/// 5. When the staged result re-roled a row stored `Protected` with a cause
+///    a fresh reconcile can lift, run
+///    [`default_row::reverify_transitioned_rows`] on the clone, again with
+///    the lock released.
+/// 6. Under the lock, reserve the repository only if its generation has not
+///    moved since step 2
+///    ([`lifecycle::RepositoryReservations::reserve_unchanged_since`]), and
+///    then [`Manager::commit_default_facts`] applies the same facts and the
+///    verification results to the latest live state and saves once;
+///    publication follows the rule documented there.
+///
+/// A user action that reserved the repository after step 2, whether it
+/// still holds it or has already committed, makes step 6 discard the facts
+/// and leave the repository due, so facts gathered before a committed
+/// removal or admission never undo it, and the next pass gathers afresh.
+/// No pass runs while persistence is blocked, because nothing it decided
+/// could be saved.
+///
+/// An eligible repository that no reservation holds is gathered in every
+/// completed pass. The default-row thread sleeps after its work rather than
+/// on a fixed beat, so no wall-clock bound is promised.
+pub fn poll_default_rows(shared: &Shared) -> usize {
+    let candidates = {
+        let manager = lock(shared);
+        if manager.persistence_blocked {
+            return 0;
+        }
+        manager.default_row_candidates()
+    };
+    let mut applied = 0;
+    for candidate in candidates {
+        let fingerprint = default_row::head_fingerprint(&candidate.common_dir);
+        if !candidate.due(&fingerprint, now_unix_ms()) {
+            continue;
+        }
+        let generation = {
+            let manager = lock(shared);
+            if manager.persistence_blocked {
+                break;
+            }
+            if manager
+                .repository_reservations
+                .is_reserved(candidate.repository)
+            {
+                continue;
+            }
+            manager
+                .repository_reservations
+                .generation(candidate.repository)
+        };
+        #[cfg(test)]
+        default_poll_pause(shared, DefaultPollPoint::Gathering);
+        let facts = match default_row::gather_default_facts(
+            &candidate.main_worktree,
+            &candidate.common_dir,
+        ) {
+            Ok(facts) => facts,
+            Err(error) => {
+                lock(shared).refuse_default_unless_moved(
+                    candidate.repository,
+                    generation,
+                    fingerprint,
+                    &error,
+                );
+                continue;
+            }
+        };
+        #[cfg(test)]
+        default_poll_pause(shared, DefaultPollPoint::Gathered);
+        let staged = {
+            let mut manager = lock(shared);
+            match manager.stage_default_facts(candidate.repository, &facts) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    manager.refuse_default_unless_moved(
+                        candidate.repository,
+                        generation,
+                        fingerprint,
+                        &error,
+                    );
+                    continue;
+                }
+            }
+        };
+        let verified = if staged.protected.is_empty() {
+            Vec::new()
+        } else {
+            #[cfg(test)]
+            default_poll_pause(shared, DefaultPollPoint::Verifying);
+            default_row::reverify_transitioned_rows(
+                &staged.state,
+                candidate.repository,
+                &staged.outcome,
+            )
+        };
+        let mut manager = lock(shared);
+        let reservation = match manager
+            .repository_reservations
+            .reserve_unchanged_since(candidate.repository, generation)
+        {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                // A user action reserved the repository after the gather:
+                // these facts may predate what it committed. Leave the
+                // repository due, or drop its entry if it is gone; the next
+                // pass gathers afresh.
+                manager.forget_default_row(candidate.repository);
+                continue;
+            }
+        };
+        let committed = manager.commit_default_facts(
+            candidate.repository,
+            fingerprint,
+            &facts,
+            &verified,
+            &reservation,
+        );
+        drop(reservation);
+        drop(manager);
+        if matches!(committed, DefaultCommit::Published { .. }) {
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Test-only: where a poll pass parks, so a test can act before the
+/// gather, between the gather and the staging lock, or while the pass
+/// verifies a protected row.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultPollPoint {
+    Gathering,
+    Gathered,
+    Verifying,
+}
+
+/// Park the calling pass at `point` when a test armed it there. The gate is
+/// read under the lock and waited on with it released.
+#[cfg(test)]
+fn default_poll_pause(shared: &Shared, point: DefaultPollPoint) {
+    let pause = lock(shared)
+        .default_poll_pause_for_test
+        .as_ref()
+        .filter(|(at, _)| *at == point)
+        .map(|(_, pause)| pause.clone());
+    if let Some(pause) = pause {
+        pause.enter_and_wait();
+    }
+}
+
+/// One repository's published default row: what the last transition
+/// decided, the fingerprint it was decided under, and when, in Unix
+/// milliseconds. A failure memo keeps the previous `row` and records the new
+/// fingerprint, so the same fingerprint is not gathered again until it
+/// changes or [`default_row::DEFAULT_RECHECK_MS`] passes.
+#[derive(Clone, Debug)]
+struct DefaultCacheEntry {
+    fingerprint: HeadFingerprint,
+    row: Option<DefaultRow>,
+    checked_at_ms: u64,
+}
+
+/// What a poll pass reads under the lock to decide, with the lock released,
+/// whether a repository is due: its saved paths and its cache entry's
+/// fingerprint and age.
+#[derive(Clone, Debug)]
+pub struct DefaultCandidate {
+    pub repository: RepositoryKey,
+    pub common_dir: PathBuf,
+    pub main_worktree: PathBuf,
+    pub cached: Option<HeadFingerprint>,
+    pub checked_at_ms: Option<u64>,
+}
+
+impl DefaultCandidate {
+    /// No entry, a changed fingerprint, or an entry older than
+    /// DEFAULT_RECHECK_MS.
+    fn due(&self, fingerprint: &HeadFingerprint, now_ms: u64) -> bool {
+        match (&self.cached, self.checked_at_ms) {
+            (Some(cached), Some(at)) => {
+                cached != fingerprint
+                    || now_ms.saturating_sub(at) >= default_row::DEFAULT_RECHECK_MS
+            }
+            _ => true,
+        }
+    }
+}
+
+/// A transition applied to a clone of the state, never to the live state,
+/// with the touched rows stored `Protected` with a cause a fresh reconcile
+/// can lift, which the caller re-verifies with the lock released.
+pub struct StagedDefault {
+    state: RepositoryState,
+    outcome: DefaultOutcome,
+    protected: Vec<CheckoutKey>,
+}
+
+/// What committing one transition did.
+#[derive(Debug)]
+pub(crate) enum DefaultCommit {
+    /// Committed and published; `changed` says whether the state changed
+    /// and its one save ran.
+    Published { changed: bool },
+    /// Validation refused the transition or its verified re-check; nothing
+    /// changed and a failure memo was recorded.
+    Refused(DefaultTransitionError),
+    /// The one save failed before replacement; the state and the live
+    /// session branches were rolled back and nothing was published.
+    SaveFailed(persist::SaveError),
+}
+
+/// What [`Manager::transition_default_locked`] did.
+#[derive(Debug)]
+pub(crate) enum DefaultLocked {
+    /// The repository row is gone.
+    Missing,
+    /// Another reservation holds the repository; nothing ran.
+    Busy,
+    /// The facts could not be gathered, the identity check included; a
+    /// failure memo was recorded and nothing changed.
+    Unreadable,
+    /// The transition ran through [`Manager::commit_default_facts`].
+    Committed(DefaultCommit),
+}
+
+/// Whether `row`'s stored lifecycle is a protection a fresh, verified
+/// reconcile can lift, the rule `reverify_transitioned_rows` applies.
+fn lifts_on_reconcile(row: &SavedCheckout) -> bool {
+    matches!(
+        row.lifecycle(),
+        CheckoutLifecycle::Protected(
+            UnavailableCause::IdentityChanged
+                | UnavailableCause::BranchChanged { .. }
+                | UnavailableCause::Detached
+        )
+    )
+}
+
+/// The daemon's one migration log line: `state migration: ` and the
+/// report's message, verbatim, which counts what moved and what was left,
+/// names the backup and gives each left repository's reason (D-ANNOUNCE,
+/// D-LEFT).
+fn migration_log_line(report: &baude_core::migration::MigrationReport) -> String {
+    format!("state migration: {}", report.message())
+}
+
 /// Lock the manager, recovering from poisoning (a panicked handler must not
 /// take the whole daemon's session list with it).
 pub fn lock(shared: &Shared) -> MutexGuard<'_, Manager> {
@@ -682,9 +987,48 @@ pub struct Manager {
     remote_query_bound: std::time::Duration,
     /// The default-branch refreshes running now, by repository.
     default_refreshes: DefaultRefreshSlots,
+    /// Each repository's published default row (phase 24). Written only by
+    /// `publish_default` and the failure memo, made due by
+    /// `forget_default_row`; `rows()` reads it and nothing else.
+    default_rows: HashMap<RepositoryKey, DefaultCacheEntry>,
+    /// The reason of every repository the v3 state migration demoted or
+    /// left with no default row, with its kind, served as the `GET /rows`
+    /// `migration` note. A held or removed default the migration demoted is
+    /// recorded as demoted; a gather failure that left no default row is
+    /// recorded as left. An unresolved repository is not recorded: its
+    /// `default.reason` already says why. Filled only by
+    /// `seed_migrated_defaults`; `publish_default` drops a repository's
+    /// entry only when the published default differs from the cached one,
+    /// so a recheck that republishes the same row keeps the note.
+    migration_notes: HashMap<RepositoryKey, (baude_core::migration::MigrationNoteKind, String)>,
+    /// Test-only: where the next poll passes park, and the gate they wait on.
+    #[cfg(test)]
+    default_poll_pause_for_test: Option<(DefaultPollPoint, RemovalPauseForTest)>,
+    /// Test-only: every default-row failure the daemon logged, in order.
+    #[cfg(test)]
+    default_row_log_for_test: Vec<String>,
+    /// Test-only: the last migration's report and the persistence status at
+    /// the moment the migration arm finished, before any recovery, reopen
+    /// or closing save could change either. A degraded write is real only
+    /// until the next successful save clears it, so this is where a test
+    /// reads it (review L112@82942f6).
+    #[cfg(test)]
+    last_migration_for_test: Option<(baude_core::migration::MigrationReport, PersistenceStatus)>,
+    /// Test-only: a write failure for the migration's own write and no
+    /// other save. Consulted by the migration arm ahead of the scheduled
+    /// fault. Both exist because the scheduled fault goes to whichever save
+    /// asks first: a test of save ordering needs a fault only the
+    /// migration's write can consume, so a recovery save moved ahead of the
+    /// migration is not faulted and shows up as a schema 4 write, while the
+    /// degraded-save test keeps the scheduled one (review L101@2c4a1bd).
+    #[cfg(test)]
+    pub(crate) migration_failure_for_test: Option<persist::AtomicFailure>,
+    /// Test-only: how many metadata passes `poll` has run.
+    #[cfg(test)]
+    meta_polls_for_test: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct PersistenceStatus {
     pub enabled: bool,
     pub blocked: bool,
@@ -726,6 +1070,14 @@ fn reconcile_legacy_session(saved: &persist::SavedSession) -> LegacyReconciliati
 /// Deliberately absent: any conversation identifier, the owned runtime, the
 /// lifecycle, and any `removable` flag. Removal eligibility is core's, through
 /// the preview report, and a second daemon-computed answer could disagree.
+///
+/// Each repository carries `default` (phase 24): the same
+/// [`default_row::DefaultDescription`] the TUI renders, projected by
+/// [`DefaultRowView`], or `null` when no transition has run and no checkout
+/// holds the `primary_default` role. It is additive: the TUI remote client
+/// parses rows without denying unknown fields. `GET /rows` is authoritative
+/// for the default row; the `default_row_moved` event and the refresh
+/// endpoint's answer are notices only.
 #[derive(Serialize, Clone)]
 pub struct RowsView {
     pub repositories: Vec<RepositoryRowView>,
@@ -740,6 +1092,71 @@ pub struct RepositoryRowView {
     pub path: String,
     pub health: RepositoryHealth,
     pub checkouts: Vec<CheckoutRowView>,
+    /// The repository's default row; see [`DefaultRowView`].
+    pub default: Option<DefaultRowView>,
+    /// Why the v3 state migration demoted this repository's default or
+    /// left it with no default row; see [`MigrationNoteView`]. A client
+    /// draws `migration · demoted` or `migration · left as it was`, chosen
+    /// by `state`, and the reason under the repository heading. The key is
+    /// present only for such a repository, and gone once a published
+    /// default differs from the one the migration found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration: Option<MigrationNoteView>,
+}
+
+/// The `migration` object of a `GET /rows` repository entry.
+///
+/// - `state`: `left` or `demoted`, from `MigrationNoteKind::state`.
+/// - `reason`: the public text the migration recorded, never Git's stderr.
+///
+/// An unresolved repository carries no note: its `default.reason` already
+/// says why.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct MigrationNoteView {
+    pub state: &'static str,
+    pub reason: String,
+}
+
+/// The `default` object of a `GET /rows` repository entry: the flat wire
+/// form of [`default_row::DefaultDescription`], the one value every surface
+/// projects (PIN-05).
+///
+/// - `state`: `checkout`, `not_created`, `held`, `unresolved` or `removed`.
+/// - `checkout_key` and `path`: the checkout the description names, when it
+///   names one. For `checkout` that is the default checkout; for `held` and
+///   `unresolved` it is a retained `primary_default` row that is not a
+///   usable default.
+/// - `branch`: the short resolved default branch; `null` for `unresolved`
+///   and `removed`, and for a detached default checkout.
+/// - `reason`: for `held`, `HeldReason`'s text; for `unresolved`,
+///   `DefaultBranchUnavailable::public_message()`. Neither ever carries Git
+///   or ssh stderr.
+///
+/// A client labels exactly the checkout named here `default`, or draws one
+/// pending default line when none is named and the state is `not_created`,
+/// `held` or `unresolved`, and labels no other row `default` whatever its
+/// role. For the named checkout it shows this `branch` and `reason`, never
+/// the checkout row's own saved `branch` as the default branch, which can be
+/// stale for a retained row (review 24-01 cycle 2 HIGH).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRowView {
+    pub state: DefaultState,
+    pub checkout_key: Option<u64>,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl From<default_row::DefaultDescription> for DefaultRowView {
+    fn from(description: default_row::DefaultDescription) -> Self {
+        Self {
+            state: description.state,
+            checkout_key: description.checkout.map(CheckoutKey::get),
+            branch: description.branch,
+            path: description.path.map(|path| path.display().to_string()),
+            reason: description.reason,
+        }
+    }
 }
 
 /// A checkout child entry of `GET /rows`.
@@ -1116,6 +1533,18 @@ impl Manager {
             startup_timing: crate::timing::StartupTiming::new(0),
             remote_query_bound: git::REMOTE_QUERY_BOUND,
             default_refreshes: DefaultRefreshSlots::new(MAX_CONCURRENT_DEFAULT_REFRESHES),
+            default_rows: HashMap::new(),
+            migration_notes: HashMap::new(),
+            #[cfg(test)]
+            default_poll_pause_for_test: None,
+            #[cfg(test)]
+            default_row_log_for_test: Vec::new(),
+            #[cfg(test)]
+            last_migration_for_test: None,
+            #[cfg(test)]
+            migration_failure_for_test: None,
+            #[cfg(test)]
+            meta_polls_for_test: 0,
         }
     }
 
@@ -1155,13 +1584,91 @@ impl Manager {
         restored
     }
 
+    /// Install what the loader read, then recover and reopen.
+    ///
+    /// A schema 3 file migrates here, in `restore`, single-threaded, before
+    /// the shared manager, the poll threads and the listener exist
+    /// (bauded/src/main.rs), and before every recovery and reopen, each of
+    /// which can save. On success the default cache is seeded from the
+    /// report, each repository under the fingerprint taken before its
+    /// gather, so the first `GET /rows` is right without a poll and reopen
+    /// makes no repeat gather for a seeded repository. Seeding avoids a
+    /// repeat gather only while a repository is unchanged: the poll still
+    /// enumerates every repository, and gathers one whose HEAD fingerprint
+    /// changed, whose entry went stale, or that the migration did not seed.
     fn restore_loaded(
         &mut self,
         loaded: std::result::Result<LoadOutcome, persist::LoadError>,
     ) -> usize {
         self.repository_state = match loaded {
             Ok(LoadOutcome::Missing) => RepositoryState::default(),
-            Ok(LoadOutcome::Legacy(state) | LoadOutcome::Current(state)) => state.state,
+            Ok(LoadOutcome::Current(state)) => state.state,
+            // A v2 file migrates here, before every recovery and reopen can
+            // save. The core writes the staged file itself to the path the
+            // loader read, so restore_at's root needs no separate write path.
+            Ok(LoadOutcome::NeedsDefaultMigration(source)) => {
+                #[cfg(test)]
+                let migrated = {
+                    let failure = self
+                        .migration_failure_for_test
+                        .take()
+                        .or_else(|| self.scheduled_atomic_failure_for_test());
+                    baude_core::migration::migrate_default_rows_for_test(&source, failure)
+                };
+                #[cfg(not(test))]
+                let migrated = baude_core::migration::migrate_default_rows(&source);
+                match migrated {
+                    // A degraded write replaced the file: the migration
+                    // succeeded, and dirty with the error records the step
+                    // that failed after replacement. That state is real only
+                    // until the next successful save, which clears both, so
+                    // tests read it from the boundary record below
+                    // (review L112@82942f6).
+                    Ok(report) => {
+                        if let Some(degraded) = &report.degraded {
+                            self.persistence_dirty = true;
+                            self.persistence_error = Some(degraded.clone());
+                        }
+                        self.seed_migrated_defaults(&report);
+                        // One line replaces per-row notices: no
+                        // default_row_moved event is published for a
+                        // migration (RESEARCH Anti-Patterns).
+                        let line = migration_log_line(&report);
+                        eprintln!("{line}");
+                        #[cfg(test)]
+                        {
+                            self.default_row_log_for_test.push(line);
+                            self.last_migration_for_test =
+                                Some((report.clone(), self.persistence_status()));
+                        }
+                        report.state
+                    }
+                    // Memory keeps the loaded rows, nothing is seeded and no
+                    // note is recorded, and the arm returns before every
+                    // recovery, so restore's closing save refuses. The hint
+                    // says the file is still at schema 3 only when that is
+                    // known, and then names the file the loader read, which
+                    // is the legacy un-suffixed file when no primary state
+                    // file exists (review L34@fdd35d1, L36@2c4a1bd).
+                    Err(error) => {
+                        self.repository_state = source.file().state.clone();
+                        self.persistence_blocked = true;
+                        let text = if error.still_schema3() {
+                            format!(
+                                "{error}; {} is still at schema 3 and the next start retries the migration",
+                                source.source_path().display()
+                            )
+                        } else {
+                            format!(
+                                "{error}; restart bauded to load the state file as it is on disk"
+                            )
+                        };
+                        eprintln!("daemon persistence blocked: {text}");
+                        self.persistence_error = Some(text);
+                        return 0;
+                    }
+                }
+            }
             Err(error) => {
                 self.persistence_blocked = true;
                 self.persistence_error = Some(error.to_string());
@@ -1539,7 +2046,8 @@ impl Manager {
             ));
         }
         let target = previewed.target;
-        let repository_reservation = match self.removal_target_repository(target) {
+        let repository = self.removal_target_repository(target);
+        let repository_reservation = match repository {
             Some(repository) => Some(
                 self.repository_reservations
                     .reserve(repository)
@@ -1558,16 +2066,42 @@ impl Manager {
             ),
             RemovalTarget::Repository(_) | RemovalTarget::Checkout(_) => None,
         };
+        // Phase 24, review 24-04 cycles 2 and 3 HIGH applied to the daemon:
+        // a checkout removal runs the default-row transition under its own
+        // reservation first, so a switch the poll has not seen yet changes
+        // the roles before the report is recomputed and `suppress_primary`
+        // is never written for a row that is no longer the default. A
+        // changed state answers drift with the fresh report. Unreadable
+        // facts or a refused transition changed nothing, so the removal
+        // proceeds and a broken repository can still be removed. A save
+        // that failed before replacement rolled the roles back: refuse,
+        // deleting and suppressing nothing.
+        if let (RemovalTarget::Checkout(_), Some(repository), Some(reservation)) =
+            (target, repository, repository_reservation.as_ref())
+        {
+            match self.transition_default_locked(repository, Some(reservation)) {
+                DefaultLocked::Committed(DefaultCommit::Published { changed: true }) => {
+                    let fresh = self
+                        .preview_removal(target)
+                        .map_err(RemoveRowsError::Removal)?;
+                    return Err(RemoveRowsError::Drift(Box::new(fresh)));
+                }
+                DefaultLocked::Committed(DefaultCommit::SaveFailed(error)) => {
+                    return Err(RemoveRowsError::Blocked(error));
+                }
+                _ => {}
+            }
+        }
         // The report is recomputed under the lock. Only what the run would
-        // do is compared; `cleared` and `already_removed` are filesystem
-        // probes that would make the recheck flap on advisory state.
+        // do is compared, through core's one rule, removed primaries
+        // included: a poll that made the row the default again since the
+        // preview changes nothing the transition above can see, but the run
+        // would record a removed primary the preview never promised (review
+        // 24 WR-01).
         let fresh = self
             .preview_removal(target)
             .map_err(RemoveRowsError::Removal)?;
-        if fresh.rows_removed != previewed.rows_removed
-            || fresh.runtimes_killed != previewed.runtimes_killed
-            || fresh.paths_deleted != previewed.paths_deleted
-        {
+        if !fresh.same_action(previewed) {
             return Err(RemoveRowsError::Drift(Box::new(fresh)));
         }
         // Taken while the removed rows' sessions are still registered. Only
@@ -1622,6 +2156,7 @@ impl Manager {
             runtimes,
             consumed,
             rows: fresh.rows_removed.clone(),
+            repository,
             #[cfg(test)]
             pause: self.removal_pause_for_test.clone(),
             _repository_reservation: repository_reservation,
@@ -1654,13 +2189,14 @@ impl Manager {
             mut runtimes,
             consumed,
             rows,
+            repository,
             #[cfg(test)]
                 pause: _,
             _repository_reservation,
             _standalone_reservation,
         } = inflight;
         let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.commit_removal(prepared, stage2, &mut runtimes, &consumed)
+            self.commit_removal(prepared, stage2, &mut runtimes, &consumed, repository)
         }));
         match finished {
             Ok(result) => result,
@@ -1741,6 +2277,7 @@ impl Manager {
         stage2: SlowStageOutcome,
         runtimes: &mut Vec<RowRuntime>,
         consumed: &[u64],
+        repository: Option<RepositoryKey>,
     ) -> std::result::Result<RemovalReport, RemoveRowsError> {
         let effects = match stage2 {
             Ok(Ok(effects)) => effects,
@@ -1870,6 +2407,12 @@ impl Manager {
         // `SavedDegraded`: the replacement committed. No other exit of this
         // method or of `begin_removal` publishes.
         self.publish(DaemonEvent::RowsRemoved(report.clone()));
+        // A committed removal may have written suppression entries, a
+        // removed primary among them, so the repository's cached default is
+        // gathered afresh by the next pass.
+        if let Some(repository) = repository {
+            self.forget_default_row(repository);
+        }
         Ok(report)
     }
 
@@ -2150,6 +2693,16 @@ impl Manager {
                             session_id: self.session_id_for_checkout(checkout.key),
                         })
                         .collect(),
+                    // From the published cache entry only: no Git here.
+                    default: default_row::describe_default(
+                        state,
+                        repository.key,
+                        self.default_rows
+                            .get(&repository.key)
+                            .and_then(|entry| entry.row.as_ref()),
+                    )
+                    .map(DefaultRowView::from),
+                    migration: self.migration_note_view(repository.key),
                 }
             })
             .collect();
@@ -2390,12 +2943,56 @@ impl Manager {
         name: Option<&str>,
     ) -> MutationResult<SessionInfo> {
         let info = self.admit(repo, worktree, name)?;
-        if self.persist {
-            if let Some(admitted) = self.stored_row_path(info.id) {
-                self.lift_admission_suppression(&admitted);
-            }
+        if !self.persist {
+            return Ok(info);
         }
-        Ok(info)
+        if let Some(admitted) = self.stored_row_path(info.id) {
+            self.lift_admission_suppression(&admitted);
+        }
+        // The one default-row hook for both admission routes (review 24-06
+        // HIGH): after `admit` returned, so its reservation, the plain
+        // path's or the one inside `activate_branch_worktree`, is dropped,
+        // and after the suppression lift, which the transition must see.
+        let Some(repository) = self.runtime_repository(info.id) else {
+            return Ok(info);
+        };
+        // The lift may have changed this repository's suppression facts.
+        self.forget_default_row(repository);
+        let failure = match self.transition_default_locked(repository, None) {
+            DefaultLocked::Committed(DefaultCommit::Published { .. }) => None,
+            DefaultLocked::Committed(DefaultCommit::Refused(error)) => Some(error.to_string()),
+            DefaultLocked::Committed(DefaultCommit::SaveFailed(error)) => {
+                Some(format!("state not saved: {error}"))
+            }
+            DefaultLocked::Busy => Some("repository busy".to_owned()),
+            DefaultLocked::Unreadable => Some("facts unreadable".to_owned()),
+            DefaultLocked::Missing => Some("repository row missing".to_owned()),
+        };
+        if let Some(failure) = failure {
+            // The admission stays committed; the next pass retries, because
+            // the entry of a failed or skipped transition is left due.
+            self.forget_default_row(repository);
+            eprintln!(
+                "default row {}: the admission transition did not apply: {failure}",
+                self.repository_display_name(repository)
+            );
+        }
+        // Re-read, so the POST response carries any branch the transition
+        // re-observed and agrees with a following GET.
+        Ok(self.info(info.id).unwrap_or(info))
+    }
+
+    /// The repository of the checkout row that owns live session `id`.
+    fn runtime_repository(&self, id: u64) -> Option<RepositoryKey> {
+        let key = self
+            .runtime_checkouts
+            .iter()
+            .find_map(|(key, runtime)| (*runtime == id).then_some(*key))?;
+        self.repository_state
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.key == key)
+            .map(|checkout| checkout.repository_key)
     }
 
     /// The path stored on the row that owns live session `id`: a standalone
@@ -2757,8 +3354,11 @@ impl Manager {
     /// git discovery returned nothing for. The third condition is required,
     /// not cosmetic: `RepositoryState::validate` rejects a second `Main` in
     /// one repository, so a second plain session on the same main checkout
-    /// would otherwise fail every later save. `PrimaryDefault` is never
-    /// assigned here.
+    /// would otherwise fail every later save. A `PrimaryDefault` row of the
+    /// repository at the main worktree path holds the main role too, because
+    /// the default-row transition demotes it to `Main` when the main
+    /// checkout leaves the default branch. `PrimaryDefault` itself is
+    /// assigned only by that transition, never here.
     fn admitted_checkout_role(
         &self,
         repository_key: RepositoryKey,
@@ -2766,8 +3366,12 @@ impl Manager {
     ) -> CheckoutRole {
         let is_main_worktree = snapshot
             .is_some_and(|snapshot| snapshot.selected_worktree.path == snapshot.main_worktree);
+        let main_path = snapshot.map(|snapshot| PersistedPath::from_path(&snapshot.main_worktree));
         let main_role_taken = self.repository_state.checkouts.iter().any(|checkout| {
-            checkout.repository_key == repository_key && checkout.role == CheckoutRole::Main
+            checkout.repository_key == repository_key
+                && (checkout.role == CheckoutRole::Main
+                    || (checkout.role == CheckoutRole::PrimaryDefault
+                        && main_path.as_ref() == Some(&checkout.observed_path)))
         });
         if is_main_worktree && !main_role_taken {
             CheckoutRole::Main
@@ -4265,6 +4869,25 @@ impl Manager {
             Ok(reservation) => reservation,
             Err(outcome) => return Ok(outcome),
         };
+        // Phase 24: the shared default-row transition runs before the
+        // reconcile, under this reopen guard, when the repository's inputs
+        // changed, its entry is stale or it has none; restore reaches this
+        // for every active row, and a restart after a main-checkout switch
+        // then reconciles the row as main on its new branch.
+        if self.default_row_due(checkout.repository_key) {
+            if let DefaultLocked::Committed(DefaultCommit::SaveFailed(error)) =
+                self.transition_default_locked(checkout.repository_key, Some(&_reservation))
+            {
+                return Err(MutationError::Persistence(error));
+            }
+        }
+        let checkout = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|row| row.key == checkout_key)
+            .cloned()
+            .ok_or_else(|| anyhow!("retained checkout {} is missing", checkout_key.get()))?;
         let runtime = self.runtime_checkouts.get(&checkout_key).and_then(|id| {
             self.sessions
                 .iter()
@@ -4701,6 +5324,10 @@ impl Manager {
     }
 
     pub fn poll(&mut self) {
+        #[cfg(test)]
+        {
+            self.meta_polls_for_test += 1;
+        }
         self.reconcile_early_targeted_resume_exits();
         let mut changed = false;
         let idle = self.auto_archive_ms;
@@ -4926,6 +5553,579 @@ impl Manager {
 /// registry while it stops runtimes and deletes worktrees. The message is
 /// the whole body a client is shown, `repository busy: <main checkout>` or
 /// `folder busy: <folder>`. The session comes back if the removal fails.
+/// The default row (phase 24 plan 06): the daemon half of the shared rule.
+impl Manager {
+    /// Every repository a poll pass may check, in `first_seen_order`, with
+    /// its saved paths and its cache entry's fingerprint and age.
+    pub fn default_row_candidates(&self) -> Vec<DefaultCandidate> {
+        let mut repositories: Vec<&SavedRepository> =
+            self.repository_state.repositories.iter().collect();
+        repositories.sort_by_key(|saved| (saved.first_seen_order, saved.key));
+        repositories
+            .into_iter()
+            .map(|saved| {
+                let entry = self.default_rows.get(&saved.key);
+                DefaultCandidate {
+                    repository: saved.key,
+                    common_dir: saved.observed_common_dir.to_path_buf(),
+                    main_worktree: saved.observed_main_worktree.to_path_buf(),
+                    cached: entry.map(|entry| entry.fingerprint.clone()),
+                    checked_at_ms: entry.map(|entry| entry.checked_at_ms),
+                }
+            })
+            .collect()
+    }
+
+    /// Make `repository`'s cache entry due, so the next pass gathers it
+    /// afresh, while keeping the row it last published, so `GET /rows`
+    /// never falls back to an unverified role in between (review 24 WR-02).
+    /// Called where the daemon writes or lifts the repository's suppression
+    /// entries, commits a removal in it, or finishes a refresh of it. A
+    /// repository no longer in state loses its entry.
+    pub fn forget_default_row(&mut self, repository: RepositoryKey) {
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if known {
+            self.mark_default_due(repository);
+        } else {
+            self.default_rows.remove(&repository);
+        }
+    }
+
+    /// Make `repository`'s cache entry due for the next pass, keeping the
+    /// row it last published.
+    fn mark_default_due(&mut self, repository: RepositoryKey) {
+        if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = 0;
+        }
+    }
+
+    /// The display name `GET /rows` gives `repository`: its main worktree's
+    /// folder name, or the full path for a root.
+    fn repository_display_name(&self, repository: RepositoryKey) -> String {
+        match self.repository_path(repository) {
+            Some(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            None => format!("repository {}", repository.get()),
+        }
+    }
+
+    /// The poll's failure path under the generation rule its commit follows
+    /// (review 24 iteration 2 WR-03). When a user action reserved
+    /// `repository` since the pass read `generation`, the failure may be one
+    /// that action caused, and a memo would overwrite the due mark it left:
+    /// the entry is forgotten instead, which keeps it due, or drops it when
+    /// the repository is gone. Otherwise the failure is memoized.
+    fn refuse_default_unless_moved(
+        &mut self,
+        repository: RepositoryKey,
+        generation: u64,
+        fingerprint: HeadFingerprint,
+        error: &dyn std::fmt::Display,
+    ) {
+        let moved = self.repository_reservations.is_reserved(repository)
+            || self.repository_reservations.generation(repository) != generation;
+        if moved {
+            self.forget_default_row(repository);
+        } else {
+            self.refuse_default(repository, fingerprint, error);
+        }
+    }
+
+    /// Record a failure memo for `repository`: the previous row is kept and
+    /// the new fingerprint and time are recorded, so the same fingerprint is
+    /// not gathered again until it changes or DEFAULT_RECHECK_MS passes. The
+    /// error is logged once per new fingerprint, naming the repository.
+    /// Nothing `GET /rows` serves changes. A repository no longer in state
+    /// gets no memo and loses its entry, as in `forget_default_row`.
+    fn refuse_default(
+        &mut self,
+        repository: RepositoryKey,
+        fingerprint: HeadFingerprint,
+        error: &dyn std::fmt::Display,
+    ) {
+        let known = self
+            .repository_state
+            .repositories
+            .iter()
+            .any(|saved| saved.key == repository);
+        if !known {
+            self.default_rows.remove(&repository);
+            return;
+        }
+        let previous = self.default_rows.get(&repository);
+        let new = previous.is_none_or(|entry| entry.fingerprint != fingerprint);
+        let row = previous.and_then(|entry| entry.row.clone());
+        self.default_rows.insert(
+            repository,
+            DefaultCacheEntry {
+                fingerprint,
+                row,
+                checked_at_ms: now_unix_ms(),
+            },
+        );
+        if new {
+            let line = format!(
+                "default row {}: {error}",
+                self.repository_display_name(repository)
+            );
+            eprintln!("{line}");
+            #[cfg(test)]
+            self.default_row_log_for_test.push(line);
+        }
+    }
+
+    /// The live session id and branch of every row of `repository` that
+    /// owns a runtime, so a rolled-back transition can put them back.
+    fn live_default_branches(&self, repository: RepositoryKey) -> Vec<(u64, Option<String>)> {
+        self.repository_state
+            .checkouts
+            .iter()
+            .filter(|row| row.repository_key == repository)
+            .filter_map(|row| self.runtime_checkouts.get(&row.key).copied())
+            .filter_map(|id| {
+                self.sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| (id, session.branch.clone()))
+            })
+            .collect()
+    }
+
+    fn restore_live_default_branches(&mut self, before: Vec<(u64, Option<String>)>) {
+        for (id, branch) in before {
+            if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+                session.branch = branch;
+            }
+        }
+    }
+
+    /// Keep each re-observed row's live session branch in step with Git,
+    /// because every save writes a live session's branch over its row's.
+    fn sync_live_default_branches(&mut self, reobserved: &[(CheckoutKey, Option<String>)]) {
+        for (key, branch) in reobserved {
+            if let Some(id) = self.runtime_checkouts.get(key).copied() {
+                if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+                    session.branch = branch.clone();
+                }
+            }
+        }
+    }
+
+    /// Apply `facts` for `repository` to a clone of the state and return it
+    /// with the touched rows that need the verified re-check. Changes
+    /// nothing live and takes no reservation. Checks
+    /// only that the repository row still exists: its identity was proven
+    /// by `gather_default_facts` against the saved main worktree and common
+    /// directory (review 24-06 cycle 2 HIGH).
+    pub fn stage_default_facts(
+        &self,
+        repository: RepositoryKey,
+        facts: &default_row::DefaultFacts,
+    ) -> std::result::Result<StagedDefault, DefaultTransitionError> {
+        let mut state = self.repository_state.clone();
+        let outcome = default_row::apply_default_transition(&mut state, repository, facts)?;
+        let mut touched: Vec<CheckoutKey> = Vec::new();
+        let keys = outcome
+            .changes
+            .iter()
+            .map(|change| change.checkout)
+            .chain(outcome.reobserved.iter().map(|(key, _)| *key))
+            .chain(outcome.adopted);
+        for key in keys {
+            if !touched.contains(&key) {
+                touched.push(key);
+            }
+        }
+        let protected = touched
+            .into_iter()
+            .filter(|key| {
+                state.checkouts.iter().any(|row| {
+                    row.key == *key && row.repository_key == repository && lifts_on_reconcile(row)
+                })
+            })
+            .collect();
+        Ok(StagedDefault {
+            state,
+            outcome,
+            protected,
+        })
+    }
+
+    /// Commit a staged transition to the latest live state under the lock,
+    /// with the reservation the caller holds: apply the same `facts`, which
+    /// no reservation-taking mutation of this repository has overtaken,
+    /// because the caller held the reservation across the gather or took it
+    /// only if nobody reserved the repository since the gather; record the
+    /// `verified` results of `reverify_transitioned_rows`, set each
+    /// re-observed row's live session branch, and save once when the state
+    /// changed. Rows of other repositories written meanwhile are kept,
+    /// because the apply runs over the live state, not the staged clone.
+    ///
+    /// The publication rule, the TUI's too (reviews 24-06 cycles 2 and 3
+    /// HIGH): nothing is published, cached or broadcast until the single
+    /// final save for that transition, including the protection lift, has
+    /// written. The entry and its notices are published through
+    /// [`Self::publish_default`] only when the state is unchanged, when that
+    /// one save wrote, or when it failed after replacement, which also sets
+    /// `persistence_dirty`. A failure before replacement restores the state
+    /// and the live session branches as they were before this commit, sets
+    /// `persistence_dirty`, publishes nothing and leaves the previous cache
+    /// entry exactly as it was, old fingerprint included, so `GET /rows`
+    /// never serves rolled-back state and the next pass retries. A demotion
+    /// is never durable without its verified lift, so no pending-recheck
+    /// record is needed.
+    pub(crate) fn commit_default_facts(
+        &mut self,
+        repository: RepositoryKey,
+        fingerprint: HeadFingerprint,
+        facts: &default_row::DefaultFacts,
+        verified: &[(
+            CheckoutKey,
+            std::result::Result<(), git::ReconciliationUnavailable>,
+        )],
+        _reservation: &lifecycle::RepositoryReservation,
+    ) -> DefaultCommit {
+        let state_before = self.repository_state.clone();
+        let live_before = self.live_default_branches(repository);
+        let outcome = match default_row::apply_default_transition(
+            &mut self.repository_state,
+            repository,
+            facts,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, &error);
+                return DefaultCommit::Refused(error);
+            }
+        };
+        self.sync_live_default_branches(&outcome.reobserved);
+        let verified: Vec<_> = verified
+            .iter()
+            .filter(|(key, _)| {
+                self.repository_state
+                    .checkouts
+                    .iter()
+                    .any(|row| row.key == *key && row.repository_key == repository)
+            })
+            .cloned()
+            .collect();
+        if let Err(error) =
+            default_row::record_reverified_rows(&mut self.repository_state, &verified)
+        {
+            self.repository_state = state_before;
+            self.restore_live_default_branches(live_before);
+            self.refuse_default(repository, fingerprint, &error);
+            return DefaultCommit::Refused(error);
+        }
+        let changed = self.repository_state != state_before;
+        if changed {
+            match self.save_checked() {
+                Ok(()) => {}
+                Err(error) if error.replacement_committed() => {
+                    // The durable file holds the new state.
+                    self.persistence_dirty = true;
+                    eprintln!(
+                        "default row {}: state saved degraded: {error}",
+                        self.repository_display_name(repository)
+                    );
+                }
+                Err(error) => {
+                    self.repository_state = state_before;
+                    self.restore_live_default_branches(live_before);
+                    self.persistence_dirty = true;
+                    let line = format!(
+                        "default row {}: the change was not saved: {error}",
+                        self.repository_display_name(repository)
+                    );
+                    eprintln!("{line}");
+                    #[cfg(test)]
+                    self.default_row_log_for_test.push(line);
+                    return DefaultCommit::SaveFailed(error);
+                }
+            }
+        }
+        let entry = DefaultCacheEntry {
+            fingerprint,
+            row: Some(outcome.default_row.clone()),
+            checked_at_ms: now_unix_ms(),
+        };
+        self.publish_default(repository, entry, &outcome.notices);
+        DefaultCommit::Published { changed }
+    }
+
+    /// Whether `repository`'s cached default is due for a fresh gather: no
+    /// entry, a changed fingerprint, or an entry older than
+    /// DEFAULT_RECHECK_MS. Stats files only.
+    fn default_row_due(&self, repository: RepositoryKey) -> bool {
+        let Some(common_dir) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .map(|saved| saved.observed_common_dir.to_path_buf())
+        else {
+            return false;
+        };
+        match self.default_rows.get(&repository) {
+            None => true,
+            Some(entry) => {
+                entry.fingerprint != default_row::head_fingerprint(&common_dir)
+                    || now_unix_ms().saturating_sub(entry.checked_at_ms)
+                        >= default_row::DEFAULT_RECHECK_MS
+            }
+        }
+    }
+
+    /// Run the whole transition for `repository` under the manager lock:
+    /// gather, stage, verify and commit with one save, published by the
+    /// rule on [`Self::commit_default_facts`].
+    ///
+    /// The documented exception to the unlocked rule of
+    /// [`poll_default_rows`]: admission, reopen and removal are explicit
+    /// user actions that already run discovery and reconcile under the
+    /// lock, so their transition does too.
+    ///
+    /// `held` is the caller's reservation of `repository`, as reopen and
+    /// removal pass theirs, so nothing re-reserves. With none, one is taken
+    /// here; a busy repository is logged and its cache entry is left due,
+    /// so the next pass retries.
+    pub(crate) fn transition_default_locked(
+        &mut self,
+        repository: RepositoryKey,
+        held: Option<&lifecycle::RepositoryReservation>,
+    ) -> DefaultLocked {
+        let Some((main_worktree, common_dir)) = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == repository)
+            .map(|saved| {
+                (
+                    saved.observed_main_worktree.to_path_buf(),
+                    saved.observed_common_dir.to_path_buf(),
+                )
+            })
+        else {
+            return DefaultLocked::Missing;
+        };
+        let own;
+        let reservation = match held {
+            Some(reservation) => reservation,
+            None => match self.repository_reservations.reserve(repository) {
+                Ok(reservation) => {
+                    own = reservation;
+                    &own
+                }
+                Err(_) => {
+                    self.forget_default_row(repository);
+                    eprintln!(
+                        "default row {}: repository busy; the next pass retries",
+                        self.repository_display_name(repository)
+                    );
+                    return DefaultLocked::Busy;
+                }
+            },
+        };
+        let fingerprint = default_row::head_fingerprint(&common_dir);
+        let facts = match default_row::gather_default_facts(&main_worktree, &common_dir) {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, &error);
+                return DefaultLocked::Unreadable;
+            }
+        };
+        let staged = match self.stage_default_facts(repository, &facts) {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.refuse_default(repository, fingerprint, &error);
+                return DefaultLocked::Committed(DefaultCommit::Refused(error));
+            }
+        };
+        let verified = if staged.protected.is_empty() {
+            Vec::new()
+        } else {
+            default_row::reverify_transitioned_rows(&staged.state, repository, &staged.outcome)
+        };
+        DefaultLocked::Committed(self.commit_default_facts(
+            repository,
+            fingerprint,
+            &facts,
+            &verified,
+            reservation,
+        ))
+    }
+
+    /// Test-only: park every poll pass from now on at `point` until the
+    /// returned gate is released. Once released the gate stays open.
+    #[cfg(test)]
+    pub(crate) fn pause_default_poll_for_test(
+        &mut self,
+        point: DefaultPollPoint,
+    ) -> RemovalPauseForTest {
+        let pause = RemovalPauseForTest::default();
+        self.default_poll_pause_for_test = Some((point, pause.clone()));
+        pause
+    }
+
+    /// Test-only: how many metadata passes `poll` has run.
+    #[cfg(test)]
+    pub(crate) fn meta_polls_for_test(&self) -> usize {
+        self.meta_polls_for_test
+    }
+
+    /// Test-only: every default-row failure logged so far.
+    #[cfg(test)]
+    pub(crate) fn default_row_log_for_test(&self) -> Vec<String> {
+        self.default_row_log_for_test.clone()
+    }
+
+    /// Test-only: the durable rows as the manager holds them now.
+    #[cfg(test)]
+    pub(crate) fn repository_state_for_test(&self) -> RepositoryState {
+        self.repository_state.clone()
+    }
+
+    /// Test-only: the last migration's report and the persistence status
+    /// recorded at the migration arm.
+    #[cfg(test)]
+    pub(crate) fn last_migration_for_test(
+        &self,
+    ) -> Option<(baude_core::migration::MigrationReport, PersistenceStatus)> {
+        self.last_migration_for_test.clone()
+    }
+
+    /// Test-only: when `repository`'s cache entry was last checked.
+    #[cfg(test)]
+    pub(crate) fn default_checked_at_for_test(&self, repository: RepositoryKey) -> Option<u64> {
+        self.default_rows
+            .get(&repository)
+            .map(|entry| entry.checked_at_ms)
+    }
+
+    /// Test-only: make `repository`'s cache entry `by_ms` older.
+    #[cfg(test)]
+    pub(crate) fn age_default_row_for_test(&mut self, repository: RepositoryKey, by_ms: u64) {
+        if let Some(entry) = self.default_rows.get_mut(&repository) {
+            entry.checked_at_ms = entry.checked_at_ms.saturating_sub(by_ms);
+        }
+    }
+
+    /// Test-only: run the reconcile a reopen would run for the runtime-less
+    /// row `key`, record it through core lifecycle authority and save, so
+    /// a test can store the protection a switched row carries.
+    #[cfg(test)]
+    pub(crate) fn protect_checkout_for_test(&mut self, key: CheckoutKey) {
+        let row = self
+            .repository_state
+            .checkouts
+            .iter()
+            .find(|row| row.key == key)
+            .cloned()
+            .expect("the checkout exists");
+        let common = self
+            .repository_state
+            .repositories
+            .iter()
+            .find(|saved| saved.key == row.repository_key)
+            .map(|saved| saved.observed_common_dir.to_path_buf())
+            .expect("its repository exists");
+        let result = git::reconcile_checkout(
+            &common,
+            &row.observed_path.to_path_buf(),
+            row.observed_branch.as_deref(),
+        )
+        .map(|_| ());
+        lifecycle::record_checkout_reconciliation(&mut self.repository_state, key, &result)
+            .expect("record the reconcile");
+        self.save_checked().expect("save the protection");
+    }
+
+    /// Seed the default cache from a migration that wrote: one entry per
+    /// repository the migration looked at, its row as the migration decided
+    /// it and the fingerprint taken before the migration's gather, checked
+    /// now. Called only on `Ok`, so nothing is served for a migration that
+    /// was not written. Publishes no event.
+    fn seed_migrated_defaults(&mut self, report: &baude_core::migration::MigrationReport) {
+        for migrated in &report.repositories {
+            // A demoted default always gets a note; a left one only when
+            // the migration left it with no default row, because an
+            // unresolved row already carries its reason.
+            if let Some((kind, reason)) = migrated.outcome.note() {
+                let noted = match kind {
+                    baude_core::migration::MigrationNoteKind::Demoted => true,
+                    baude_core::migration::MigrationNoteKind::Left => {
+                        migrated.outcome.row().is_none()
+                    }
+                };
+                if noted {
+                    self.migration_notes
+                        .insert(migrated.repository, (kind, reason.to_owned()));
+                }
+            }
+            self.default_rows.insert(
+                migrated.repository,
+                DefaultCacheEntry {
+                    fingerprint: migrated.fingerprint.clone(),
+                    row: migrated.outcome.row().cloned(),
+                    checked_at_ms: now_unix_ms(),
+                },
+            );
+        }
+    }
+
+    /// The `GET /rows` migration note for `repository`: read from
+    /// `migration_notes` alone, so `rows` stays a pure read.
+    fn migration_note_view(&self, repository: RepositoryKey) -> Option<MigrationNoteView> {
+        self.migration_notes
+            .get(&repository)
+            .map(|(kind, reason)| MigrationNoteView {
+                state: kind.state(),
+                reason: reason.clone(),
+            })
+    }
+
+    /// The one place a cache entry and its notices become visible. Called
+    /// only by [`Self::commit_default_facts`], after its save rule allowed it.
+    /// Each notice becomes one `default_row_moved` event, worded by
+    /// `DefaultNotice::message` for the name `GET /rows` gives the
+    /// repository. The caller holds the manager lock, so no reader sees the
+    /// entry before the event is queued, as with `rows_removed`.
+    fn publish_default(
+        &mut self,
+        repository: RepositoryKey,
+        entry: DefaultCacheEntry,
+        notices: &[DefaultNotice],
+    ) {
+        // A migration note lasts until the published default differs from
+        // the cached one; an unchanged recheck republishes the same row and
+        // keeps it, as the TUI does.
+        let changed = self
+            .default_rows
+            .get(&repository)
+            .is_none_or(|previous| previous.row != entry.row);
+        if changed {
+            self.migration_notes.remove(&repository);
+        }
+        self.default_rows.insert(repository, entry);
+        let name = self.repository_display_name(repository);
+        for notice in notices {
+            self.publish(DaemonEvent::DefaultRowMoved(DefaultRowMovedEvent {
+                repository_key: notice.repository.get(),
+                checkout_key: notice.checkout.get(),
+                branch: notice.branch.clone(),
+                default_branch: notice.default_branch.clone(),
+                message: notice.message(&name),
+            }));
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionBusy(pub String);
 
@@ -5805,7 +7005,23 @@ mod tests {
                 runtime: Some(other_runtime),
             } if other_checkout != checkout && other_runtime != runtime
         ));
-        assert_eq!(manager.repository_state.checkouts.len(), 2);
+        // Phase 24: the reopen above ran the default-row transition, which
+        // adopted the unrowed main checkout on `main` as the user's default
+        // row, so a third row exists, never managed by baude and with no
+        // runtime.
+        assert_eq!(manager.repository_state.checkouts.len(), 3);
+        let adopted: Vec<_> = manager
+            .repository_state
+            .checkouts
+            .iter()
+            .filter(|row| row.role == CheckoutRole::PrimaryDefault)
+            .collect();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(
+            adopted[0].observed_path.to_path_buf(),
+            repo.canonicalize().unwrap()
+        );
+        assert!(!adopted[0].managed_by_baude);
         assert_eq!(manager.runtime_checkouts.len(), 2);
         manager.kill_all_and_reap_for_test();
         let linked: Vec<_> = manager
